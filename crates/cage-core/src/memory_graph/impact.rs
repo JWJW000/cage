@@ -311,7 +311,6 @@ fn trace_impact_from_index(
     }
 }
 
-/// Batch lookup acquiring the code-graph cache lock ONCE per worktree pair with zero index clones.
 pub(crate) fn find_direct_dependency_pair(
     root: &Path,
     files_a: &[String],
@@ -391,7 +390,6 @@ pub(crate) fn collect_git_changed_files(
     }
 
     if let Some(base) = base_ref.map(str::trim).filter(|s| !s.is_empty()) {
-        // Prevent flag injection via base_ref
         if base.starts_with('-') || base.contains('\n') || base.contains('\r') {
             return Err(CageError::SafetyBlocked("非法的 Git 基准分支名称".into()));
         }
@@ -492,8 +490,6 @@ pub fn analyze_git_diff_impact_with_options(
             staged_only,
         ));
     }
-    // Invalidate BOTH this project's detail cache and code-graph cache so warm `MEMORY_DETAIL_CACHE`
-    // never skips `analyze_code_architecture` and causes a spurious NotFound crash (FM-6).
     let target_key = cache_key_for_root(&canon_root);
     crate::memory::invalidate_project_memory_cache(&target_key);
     let detail = crate::memory::inspect_project_memory(project_path)?;
@@ -531,8 +527,6 @@ fn empty_diff_impact_report(
     }
 }
 
-/// Reuse an already-built `ProjectMemoryDetail` and pre-collected git diff entries (used by `ci check`
-/// so `memory` and `impact` share a single full-repo inspection and code-graph parse).
 pub(crate) fn analyze_git_diff_impact_with_detail(
     detail: &ProjectMemoryDetail,
     label_ref: String,
@@ -802,8 +796,6 @@ pub(crate) fn analyze_git_diff_impact_with_detail(
         .take(15)
         .collect();
 
-    // Detect broken references when deleted/renamed files are cited in verified memory docs.
-    // For renames (`R`), check the OLD path (not the new path!) so stale docs are flagged and updated docs aren't false-positived.
     let mut stale_doc_hints: Vec<DocGapHint> = Vec::new();
     let deleted_or_renamed: HashSet<String> = raw_changed
         .iter()

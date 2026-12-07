@@ -160,7 +160,6 @@ pub fn is_writable_memory_doc(path: &Path) -> bool {
         if fname.starts_with('.') {
             return false;
         }
-        // Reject common build/dependency/manifest `.txt` files so memory tools cannot mutate them.
         return !matches!(
             fname.as_str(),
             "cmakelists.txt"
@@ -266,8 +265,6 @@ pub fn validate_writable_project_root(project_path: &str) -> Result<PathBuf> {
     Ok(root_canon)
 }
 
-/// Reject symlinks at every intermediate component under `root` and guarantee the target path
-/// remains strictly inside `root` (never permitting escapes into `~/.claude`, `~/.gemini`, etc.).
 pub(crate) fn ensure_repo_relative_memory_path_confined(
     root: &Path,
     rel: &str,
@@ -326,8 +323,6 @@ pub(crate) fn ensure_repo_relative_memory_path_confined(
     Ok(cur)
 }
 
-/// Read an optional UTF-8 regular file with `O_NOFOLLOW` and a hard byte cap.
-/// Returns `Ok(None)` when the path does not exist, and `Err(SafetyBlocked)` on symlinks or oversize files.
 pub(crate) fn read_confined_text_capped(path: &Path, max_bytes: usize) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -387,8 +382,6 @@ pub(crate) fn read_confined_text_capped(path: &Path, max_bytes: usize) -> Result
         .map_err(|_| CageError::SafetyBlocked(format!("文档包含非 UTF-8 内容：{}", path.display())))
 }
 
-/// Rejects direct or intermediate symlink targets and ensures the canonical path stays confined inside either
-/// `project_path` (when a local directory) or a known user agent-memory root (`~/.claude`, `~/.codex`, etc.).
 pub(crate) fn ensure_writable_memory_path_confined(
     project_path: &str,
     target: &Path,
@@ -496,8 +489,6 @@ pub(crate) fn ensure_writable_memory_path_confined(
                     target.display()
                 )));
             }
-            // Project-scoped edits may target the repo itself or this repo's own Claude auto-memory dir,
-            // never unrelated global agent instructions (`~/.claude/CLAUDE.md`, `~/.codex/`, `~/.agents/`).
             if let Some(home) = dirs::home_dir() {
                 let claude_projects = home.join(".claude").join("projects");
                 if let Ok(canon_cp) = fs::canonicalize(&claude_projects) {
@@ -550,7 +541,6 @@ pub(crate) fn ensure_writable_memory_path_confined(
     )))
 }
 
-/// Cross-process advisory file lock + intra-process mutex around JSON state ledger RMW.
 pub(crate) fn with_state_file_lock<T, F: FnOnce() -> Result<T>>(
     target_file: &Path,
     f: F,

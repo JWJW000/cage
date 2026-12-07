@@ -14,8 +14,6 @@ const HOOK_END_MARKER: &str = "# CAGE-MEMORY-HOOK-END";
 pub(super) const PRE_COMMIT_START_MARKER: &str = "# CAGE-PRE-COMMIT-HOOK-START";
 pub(super) const PRE_COMMIT_END_MARKER: &str = "# CAGE-PRE-COMMIT-HOOK-END";
 
-/// Verify a linked-worktree `.git` file's bidirectional backlink:
-/// `<gitdir>/gitdir` must be a non-symlink regular file resolving back to `<root_canon>/.git`.
 fn verify_gitdir_backlink(root_canon: &Path, gitdir_canon: &Path) -> bool {
     let expected_dot_git = root_canon.join(".git");
     let backlink_file = gitdir_canon.join("gitdir");
@@ -86,11 +84,6 @@ fn ensure_no_symlink_components_under(base_canon: &Path, candidate: &Path) -> Re
     Ok(())
 }
 
-/// Resolve and confine the effective Git hooks directory for `root`:
-/// - Requires `<root>/.git` directly in `root` (no parent walk into an enclosing repo)
-/// - Rejects symlinked `.git`, forged `.git/commondir`, forged `gitdir:` without bidirectional backlink,
-///   symlinked `hooks` directories, and external `core.hooksPath`
-/// - Allows valid repository-local hooks (`<repo>/.git/hooks`, `<repo>/.husky`, etc.) and verified linked-worktree `<git-common-dir>/hooks`.
 fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
     let root_canon = fs::canonicalize(root)?;
     let dot_git = root_canon.join(".git");
@@ -185,25 +178,8 @@ fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
         }
     }
 
-    // Do not override `core.hooksPath` here: `rev-parse --git-path hooks` must observe the
-    // repository's real configured hooksPath so external paths are detected and rejected.
-    let hooks_out = std::process::Command::new("git")
-        .current_dir(&root_canon)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "rev-parse",
-            "--git-path",
-            "hooks",
-        ])
+    let hooks_out = crate::system::safe_git_cmd_preserving_hooks_path(&root_canon)
+        .args(["rev-parse", "--git-path", "hooks"])
         .output()?;
     if !hooks_out.status.success() {
         return Ok(None);
@@ -298,8 +274,6 @@ fn read_hook_file_nofollow(hook_path: &Path) -> Result<Option<String>> {
     })
 }
 
-/// Ensure an existing hook file uses a POSIX shell shebang (or has no shebang) before splicing
-/// shell snippets into it, so Python `pre-commit`, Node, or Ruby hooks are never corrupted.
 fn ensure_posix_shell_hook(existing: &str, hook_path: &Path) -> Result<()> {
     let cleaned_bom = existing.trim_start_matches('\u{FEFF}');
     let Some(first_line) = cleaned_bom.lines().next() else {
@@ -344,8 +318,6 @@ fn ensure_posix_shell_hook(existing: &str, hook_path: &Path) -> Result<()> {
     )))
 }
 
-/// Atomically write an executable Git hook with `0o755` applied to the temp file BEFORE rename
-/// (no post-rename non-executable window and no symlink-following `chmod`).
 fn atomic_write_executable_hook(path: &Path, content: &str) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {

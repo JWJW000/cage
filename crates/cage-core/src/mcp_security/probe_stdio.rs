@@ -31,7 +31,6 @@ pub(super) struct TempFileGuard {
 }
 
 impl TempFileGuard {
-    /// Atomically create a private (`0600`, `O_EXCL | O_NOFOLLOW`) temporary file.
     pub(super) fn create_private(prefix: &str, ext: &str) -> Result<(Self, fs::File)> {
         let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
         for attempt in 0..8u32 {
@@ -66,7 +65,6 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Read up to `max_bytes` of a single `\n`-terminated line from `br`, preventing unbounded OOM.
 pub(super) fn read_bounded_line<R: BufRead>(
     br: &mut R,
     out: &mut String,
@@ -102,7 +100,6 @@ pub(super) fn read_bounded_line<R: BufRead>(
             br.consume(len);
             total += len;
             if total > max_bytes {
-                // Drain until newline or EOF so the stream stays framed, without storing excess bytes.
                 loop {
                     let more = br.fill_buf()?;
                     if more.is_empty() {

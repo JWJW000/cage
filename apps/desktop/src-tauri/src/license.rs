@@ -13,7 +13,7 @@ const HTTP_STATUS_MARKER: &str = "\n__CAGE_HTTP_STATUS__:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LicenseState {
-    pub plan: String, // "free" | "pro" | "pro_eval"
+    pub plan: String,
     pub active: bool,
     pub masked_key: Option<String>,
     pub instance_id: Option<String>,
@@ -265,7 +265,6 @@ fn activate_license_at(save_path: Option<&Path>, raw_key: &str) -> Result<Licens
     let now = Utc::now();
     let masked = mask_key(key);
 
-    // Offline local evaluation key for testing Pro flows prior to configuring Creem API key
     if key.to_ascii_uppercase().starts_with("CAGE-EVAL-") {
         let state = LicenseState {
             plan: "pro_eval".into(),
@@ -507,7 +506,6 @@ mod tests {
 
     #[test]
     fn parse_creem_activation_rejects_non_2xx_and_null_instance_and_inactive_status() {
-        // Non-2xx status must be rejected even if JSON has status=active
         assert!(
             parse_creem_activation_response(403, r#"{"status":"active","instance":{"id":"i1"}}"#)
                 .is_err()
@@ -515,7 +513,6 @@ mod tests {
         assert!(
             parse_creem_activation_response(500, r#"{"error":"internal"}"#).is_err()
         );
-        // 200 with instance: null or status: inactive/expired must be rejected
         assert!(
             parse_creem_activation_response(200, r#"{"status":"inactive","instance":null}"#).is_err()
         );
@@ -530,7 +527,6 @@ mod tests {
             parse_creem_activation_response(200, r#"{"status":"active","error":"revoked"}"#)
                 .is_err()
         );
-        // Valid 200 active responses succeed
         assert_eq!(
             parse_creem_activation_response(200, r#"{"status":"active","instance":{"id":"inst-42"}}"#)
                 .unwrap(),

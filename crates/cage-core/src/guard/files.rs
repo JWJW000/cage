@@ -100,9 +100,6 @@ pub(super) fn resolve_deepest_existing_canonical(raw_path: &str, cwd: Option<&st
         }
     };
 
-    // Walk component-by-component expanding symlinks (including dangling symlinks and
-    // `symlink/..` prefixes) in POSIX order so non-existent targets still resolve to
-    // their true destination before guardrail checks.
     let mut queue: VecDeque<std::ffi::OsString> = VecDeque::new();
     let mut is_abs = false;
     for comp in expanded.components() {

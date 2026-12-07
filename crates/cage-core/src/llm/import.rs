@@ -678,7 +678,6 @@ pub(super) fn extract_models_from_settings(settings: &Value) -> Vec<String> {
     out
 }
 
-/// Strip BOM and JSONC `//` / `/* */` comments outside quoted strings while preserving UTF-8 bytes.
 pub(crate) fn strip_json_comments(input: &str) -> String {
     let s = input.trim_start_matches('\u{feff}');
     let bytes = s.as_bytes();

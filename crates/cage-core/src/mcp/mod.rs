@@ -48,7 +48,7 @@ pub struct ManagedMcpServer {
     pub risk_flags: Vec<String>,
     pub estimated_tokens: u32,
     pub tool_count_est: u32,
-    pub health: String, // "online" | "offline" | "disabled" | "unknown"
+    pub health: String,
     #[serde(default)]
     pub tokens_measured: bool,
     #[serde(default)]
@@ -67,7 +67,7 @@ pub struct McpServerSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_path: Option<String>,
     pub name: String,
-    pub transport: String, // "stdio" | "http" | "sse" | "http/sse"
+    pub transport: String,
     pub enabled: bool,
     pub command: Option<String>,
     pub args: Vec<String>,
@@ -80,7 +80,7 @@ pub struct McpServerSpec {
 pub struct SkillRuleItem {
     pub name: String,
     pub source: String,
-    pub kind: String, // "skill" | "rule"
+    pub kind: String,
     pub path: String,
     pub size_bytes: u64,
     pub estimated_tokens: u32,

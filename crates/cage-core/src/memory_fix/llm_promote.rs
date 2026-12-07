@@ -309,8 +309,6 @@ pub(super) fn parse_rewrite_draft_json(
     })
 }
 
-/// Insert a bullet under `heading` outside Markdown code fences and `<!-- CAGE:SYNC:... -->`
-/// blocks, preserving the existing file's CRLF/LF line endings.
 pub(super) fn insert_bullet_into_memory_section(
     existing: &str,
     heading: &str,
@@ -559,8 +557,6 @@ pub(super) fn promote_memory_to_doc_in(
     Ok(res)
 }
 
-/// Atomically promotes a candidate rule into `target_rel_path` AND optionally syncs sibling
-/// canonical rule targets under ONE single `MemoryUndoEntry`.
 pub(crate) fn promote_candidate_with_optional_sync_in(
     bak_dir: &Path,
     project_path: &str,

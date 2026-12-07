@@ -130,7 +130,6 @@ pub(crate) fn advance_markdown_fence(trimmed: &str, open_fence: &mut Option<(cha
     }
 }
 
-/// Strip any existing managed sync wrapper markers outside Markdown code fences so nested sync never recurses.
 fn strip_existing_sync_markers(raw: &str) -> String {
     let mut out = Vec::new();
     let mut open_fence: Option<(char, usize)> = None;
@@ -172,9 +171,6 @@ fn build_managed_block(canonical_rel: &str, canonical_body: &str, eol: &str) -> 
     )
 }
 
-/// Locate a managed `<!-- CAGE:SYNC:START ... -->` .. `<!-- CAGE:SYNC:END -->` block
-/// strictly on standalone trimmed lines outside Markdown code fences, stopping at the first
-/// matching end marker so custom user content (or later fenced examples) is never wiped.
 fn find_managed_sync_block_span(text: &str) -> Option<(usize, usize)> {
     let mut start_offset: Option<usize> = None;
     let mut open_fence: Option<(char, usize)> = None;

@@ -3,7 +3,7 @@ use super::*;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeDiffFile {
     pub path: String,
-    pub status: String, // "M" | "A" | "D" | "R" | "U"
+    pub status: String,
     pub additions: usize,
     pub deletions: usize,
     pub is_binary: bool,

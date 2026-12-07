@@ -193,7 +193,7 @@ pub(crate) fn sanitize_xml_tag_delimiters(text: &str, tag: &str) -> String {
     out
 }
 
-pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
+pub(crate) fn safe_git_cmd_preserving_hooks_path(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
         .env_remove("GIT_DIR")
@@ -208,10 +208,14 @@ pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
             "core.quotePath=false",
         ]);
+    cmd
+}
+
+pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
+    let mut cmd = safe_git_cmd_preserving_hooks_path(dir);
+    cmd.args(["-c", "core.hooksPath=/dev/null"]);
     cmd
 }
 
@@ -268,10 +272,6 @@ pub(crate) fn resolve_git_toplevel(dir: &Path) -> Option<PathBuf> {
     resolve_git_toplevel_checked(dir).ok().flatten()
 }
 
-/// Discover all active `filter.*.{clean,smudge,process,required}` keys across all Git config scopes
-/// (including `[include]` / `[includeIf]` and worktree config) using locale-independent NUL-delimited
-/// `--list -z` so worktree-touching Git commands can disable them via `-c <key>=` (or `=false` for
-/// `.required`). Fails closed on non-UTF-8 bytes, `=`, or control chars in filter keys.
 pub(crate) fn collect_git_filter_disable_args(root: &Path) -> Result<Vec<String>> {
     let out = safe_git_cmd(root)
         .args(["config", "--includes", "--list", "-z"])
@@ -429,7 +429,7 @@ pub struct SystemMetrics {
 pub struct InstalledApp {
     pub id: String,
     pub name: String,
-    pub kind: String, // "ide" | "terminal"
+    pub kind: String,
     pub bundle_id: String,
     pub app_path: String,
 }

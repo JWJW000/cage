@@ -101,7 +101,6 @@ pub(super) fn collect_recent_jsonl_files(
                     stack.push((p, depth + 1));
                 }
             } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                // Fast pre-cutoff mtime check BEFORE canonicalize/re-stat on 1000+ historical transcripts
                 let Some(mt) = meta.modified().ok().map(DateTime::<Utc>::from) else {
                     continue;
                 };
@@ -823,7 +822,6 @@ pub(super) fn scan_opencode_recent_sessions(
     ) else {
         return Vec::new();
     };
-    // Skip spawning sqlite3 when neither opencode.db nor its WAL has been modified since cutoff.
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
     let newest_mtime = [file_mtime_utc(&db_path), file_mtime_utc(&wal_path)]
         .into_iter()

@@ -789,7 +789,6 @@ fn phase21_rename_diff_multi_star_include_and_bare_repo_worktree_prune() {
     run_git(&repo, &["add", "src", ".worktreeinclude", ".gitignore"]);
     run_git(&repo, &["commit", "-q", "-m", "init"]);
 
-    // Rename + modify another file so batched diff path runs too
     run_git(&repo, &["mv", "src/old_mod.rs", "src/new_mod.rs"]);
     fs::write(repo.join("src/extra.rs"), "pub fn extra() { let _ = 1; }\n").unwrap();
     let diff_rep = inspect_worktree_diff(&repo.display().to_string(), None, false).unwrap();

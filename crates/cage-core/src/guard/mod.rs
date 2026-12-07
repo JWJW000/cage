@@ -67,7 +67,7 @@ pub struct HookStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentHookInfo {
-    pub agent_id: String, // "claude" | "cursor" | "gemini" | "codex"
+    pub agent_id: String,
     pub agent_name: String,
     pub config_path: String,
     pub config_exists: bool,
@@ -105,8 +105,8 @@ pub struct GuardRuleInfo {
     pub name: String,
     pub description: String,
     pub pattern: String,
-    pub default_mode: String, // "block" | "warn"
-    pub current_mode: String, // "block" | "warn" | "off"
+    pub default_mode: String,
+    pub current_mode: String,
     pub is_custom: bool,
 }
 

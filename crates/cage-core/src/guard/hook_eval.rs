@@ -1053,8 +1053,6 @@ pub(crate) fn evaluate_hook_payload_with_event_in(
         None
     };
 
-    // Non-bypassable invariant: deterministic Block rules ALWAYS fire on executable payloads,
-    // even if event_hint or JSON event field claims PermissionRequest / approval_wait / Stop.
     let force_block = pre_eval
         .as_ref()
         .is_some_and(|e| e.verdict.decision == GuardDecision::Block);
@@ -1223,7 +1221,6 @@ pub(crate) fn evaluate_permission_request_hook_in(
         }
     };
 
-    // 1. Deterministic Block rules & budget circuit breaker ALWAYS take precedence and cannot be bypassed interactively.
     if verdict.decision == GuardDecision::Block {
         write_guard_log(&GuardEvent {
             timestamp: Utc::now(),
@@ -1372,10 +1369,6 @@ pub(crate) fn evaluate_permission_request_hook_in(
                     ));
                 }
                 crate::approval::ApprovalDecision::Timeout => {
-                    // If Desktop explicitly answered Timeout, it already showed the interactive
-                    // approval notification; avoid firing a duplicate passive alert.
-                    // If the socket itself went silent/hung without replying, fall through to
-                    // record the missed passive AttentionEvent below.
                     if msg.reason.as_deref() == Some("桌面端审批超时") {
                         return Ok((false, None, verdict));
                     }

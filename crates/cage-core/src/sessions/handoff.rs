@@ -179,7 +179,6 @@ pub(super) fn add_cage_git_exclude_if_applicable(target_path: &Path) {
     let Ok(repo_canon) = fs::canonicalize(repo_dir) else {
         return;
     };
-    // Verify `repo_dir` is itself the Git worktree toplevel so ancestor repos are never mutated.
     let Ok(top_out) = crate::system::safe_git_cmd(&repo_canon)
         .args(["rev-parse", "--show-toplevel"])
         .output()

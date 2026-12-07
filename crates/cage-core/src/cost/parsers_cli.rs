@@ -78,9 +78,6 @@ pub(super) fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Fast O(1) prefix filter for OMP JSONL lines whose top-level `"type"` is printed first.
-/// Returns `true` ONLY when the line is guaranteed to be ignored by `parse_omp_jsonl`
-/// (i.e. neither `session`, `model_change`, nor an assistant `message`).
 #[inline]
 fn is_ignorable_omp_prefix(raw: &[u8]) -> bool {
     if let Some(rest) = raw.strip_prefix(b"{\"type\":\"") {
@@ -125,7 +122,6 @@ pub(super) fn bytes_as_cow_str(raw: &[u8]) -> Cow<'_, str> {
     }
 }
 
-/// Lenient `Option<u64>` matching `serde_json::Value::as_u64()` (ignores non-integer/negative types).
 #[derive(Default)]
 pub(super) struct LenientU64(pub(super) Option<u64>);
 
@@ -171,7 +167,6 @@ impl<'de> Deserialize<'de> for LenientU64 {
     }
 }
 
-/// Lenient `Option<Cow<'a, str>>` matching `serde_json::Value::as_str()` (ignores non-string types).
 #[derive(Default)]
 pub(super) struct LenientStr<'a>(pub(super) Option<Cow<'a, str>>);
 
@@ -230,7 +225,6 @@ impl<'de: 'a, 'a> Deserialize<'de> for LenientStr<'a> {
     }
 }
 
-/// Lenient timestamp matching `parse_optional_timestamp_value_utc` without allocating `serde_json::Value`.
 #[derive(Default)]
 pub(super) struct FlexibleTimestamp(pub(super) Option<DateTime<Utc>>);
 
@@ -283,7 +277,6 @@ impl<'de> Deserialize<'de> for FlexibleTimestamp {
     }
 }
 
-/// Lenient object wrapper matching `Value::as_object()` (returns `None` on non-object JSON types).
 pub(super) struct LenientObj<T>(pub(super) Option<T>);
 
 impl<T> Default for LenientObj<T> {
@@ -333,8 +326,6 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for LenientObj<T> {
     }
 }
 
-/// Reads a single line up to `max_bytes`. Returns `None` on EOF/error, `Some(true)` if the line
-/// fit within `max_bytes`, or `Some(false)` if an oversized line was skipped to prevent OOM.
 pub(super) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     out: &mut String,
@@ -732,8 +723,6 @@ pub(super) fn normalize_non_cached_input(
     }
 }
 
-/// Strip opaque local proxy/account prefixes (e.g. `mwbt8q...:auto/glm-5.4` -> `glm-5.4`,
-/// `custom-local:newapi-5wjw/gemini-3.8-flash-high` -> `gemini-3.8-flash-high`).
 pub(super) fn normalize_model_name(raw: &str) -> String {
     let mut s = raw.trim();
     if s.is_empty() {
@@ -745,7 +734,6 @@ pub(super) fn normalize_model_name(raw: &str) -> String {
         }
     }
     if let Some((prefix, after_colon)) = s.split_once(':') {
-        // Keep Ollama tag suffixes like `qwen2.5:14b`, strip long provider IDs like `mwbt8q...:model`
         let looks_like_size_tag = after_colon
             .chars()
             .next()

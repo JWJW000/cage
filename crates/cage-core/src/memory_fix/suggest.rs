@@ -184,14 +184,11 @@ pub fn compute_suggested_fix(
     None
 }
 
-/// Checks whether a matched token/command span is locally negated or prohibited
-/// (e.g., "禁止运行 `npm run build`", "never use `npm run dev`", "`npm run build` 已废弃").
 pub(crate) fn is_command_negated_in_line(line: &str, start: usize, end: usize) -> bool {
     let mut pre_start = start.saturating_sub(42);
     while pre_start > 0 && !line.is_char_boundary(pre_start) {
         pre_start -= 1;
     }
-    // Limit prefix to the current clause (after last comma/semicolon/period) so a prior positive clause isn't misread
     let raw_prefix = &line[pre_start..start.min(line.len())];
     let clause_prefix = raw_prefix
         .rsplit(['；', ';', '。', '，', ','])
@@ -332,7 +329,6 @@ fn find_fuzzy_path_candidates(norm: &str, rel_paths: &HashSet<String>) -> Vec<(S
         }
 
         if generic_base {
-            // Generic basenames like `src`, `index.ts`, `mod.rs` must never match unrelated subtrees!
             if c_base != target_base {
                 continue;
             }
@@ -425,7 +421,6 @@ fn is_boundary_char(b: u8) -> bool {
     !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.'))
 }
 
-/// Replaces occurrences of `old_tok` in `line` ONLY at strict token boundaries and skips negated spans.
 pub(super) fn replace_token_bounded(line: &str, old_tok: &str, new_tok: &str) -> Option<String> {
     if old_tok.is_empty() || old_tok == new_tok {
         return None;

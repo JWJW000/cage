@@ -16,8 +16,6 @@ pub fn runtime_policy_snapshot_path() -> Option<PathBuf> {
     })
 }
 
-/// Sanitized subset of `CageConfig` safe for read-only exposure inside Seatbelt sandboxes
-/// (strictly excludes LLM API keys and credentials).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub(super) struct RuntimePolicySnapshot {
@@ -330,8 +328,6 @@ pub fn load_config() -> CageConfig {
     match read_config_file_bounded_nofollow(&path, MAX_CONFIG_FILE_BYTES) {
         Ok(text) => parse_config_json(&text).unwrap_or_default(),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            // Inside Seatbelt sandbox, `config.json` is intentionally unreadable (protects LLM API keys).
-            // Fall back to sanitized read-only `runtime-policy-snapshot.json` so guard rules remain enforced!
             if let Some(snap_path) = runtime_policy_snapshot_path() {
                 if let Ok(snap_text) =
                     read_config_file_bounded_nofollow(&snap_path, MAX_CONFIG_FILE_BYTES)

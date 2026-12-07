@@ -25,7 +25,6 @@ fn resolves_endpoints_across_all_four_protocols_and_hash_escape() {
         "https://open.bigmodel.cn/api/paas/v4/chat/completions"
     );
 
-    // `#` suffix forces verbatim URL without appending `/v1/chat/completions`
     p.base_url = "https://custom.relay.local/my/completions#".into();
     assert_eq!(
         resolve_chat_endpoint(&p, "m1"),
@@ -192,7 +191,6 @@ fn sanitizes_headers_and_rejects_unsafe_curl_urls() {
 
 #[test]
 fn phase5_llm_hardening_hosts_utf8_comments_fallback_and_validation() {
-    // 1. Exact loopback & IPv6 host_of / is_local_endpoint checks
     assert_eq!(host_of("http://[::1]:11434/v1"), "::1");
     assert_eq!(host_of("https://user:pass@api.openai.com/v1"), "api.openai.com");
     assert!(is_local_endpoint("http://127.0.0.1:11434/v1"));
@@ -203,14 +201,12 @@ fn phase5_llm_hardening_hosts_utf8_comments_fallback_and_validation() {
     assert!(!is_local_endpoint("https://127.0.0.1@attacker.example/v1"));
     assert!(!is_local_endpoint("https://attacker.example/?x=http://127.0.0.1"));
 
-    // 2. Reject userinfo@ in sanitize_http_url and strip query in display URL
     assert!(sanitize_http_url("https://user:pass@api.openai.com/v1").is_err());
     assert_eq!(
         redact_display_url("https://generativelanguage.googleapis.com/v1beta/models?key=secret"),
         "https://generativelanguage.googleapis.com/v1beta/models"
     );
 
-    // 3. Validate model_id when interpolated into URL path templates
     let mut gem = LlmProviderConfig {
         id: "gem".into(),
         name: "Gemini".into(),
@@ -234,7 +230,6 @@ fn phase5_llm_hardening_hosts_utf8_comments_fallback_and_validation() {
     gem.endpoint_override = "https://relay.example/v1/{model}/chat".into();
     assert!(validate_model_id_for_url(&gem, "gpt-4o{1,2}").is_err());
 
-    // 4. strip_json_comments preserves CJK UTF-8 inside strings without mojibake
     let jsonc = r#"{
         // comment with 中文
         "name": "智谱 GLM · 测试" /* inline */
@@ -243,7 +238,6 @@ fn phase5_llm_hardening_hosts_utf8_comments_fallback_and_validation() {
     let parsed: Value = serde_json::from_str(&stripped).unwrap();
     assert_eq!(parsed["name"].as_str(), Some("智谱 GLM · 测试"));
 
-    // 5. extract_non_null_error_field ignores `"error": null` but catches real errors
     let ok_null_err = json!({"code": 0, "message": "success", "error": null, "choices": []});
     assert!(extract_non_null_error_field(&ok_null_err).is_none());
     let fake_ant = format!("{}{}", "sk-ant-api03-", "LeakedKey123456789012345678901234");
@@ -251,7 +245,6 @@ fn phase5_llm_hardening_hosts_utf8_comments_fallback_and_validation() {
     let msg = extract_non_null_error_field(&real_err).unwrap();
     assert!(!msg.contains("LeakedKey123456789012345678901234"));
 
-    // 6. resolve_role_target skips enabled provider with empty models and finds next provider
     let hub = LlmHubConfig {
         providers: vec![
             LlmProviderConfig {

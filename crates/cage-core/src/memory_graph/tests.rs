@@ -186,8 +186,6 @@ use std::collections::HashSet;
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "init"]);
 
-        // Warm `MEMORY_DETAIL_CACHE` first, then modify `src/core.rs` without touching AGENTS.md:
-        // Previously this crashed with NotFound because CODE_GRAPH_CACHE was evicted without evicting MEMORY_DETAIL_CACHE (FM-6)!
         let _ = crate::memory::inspect_project_memory(&root.display().to_string()).unwrap();
         fs::write(root.join("src/core.rs"), "pub fn core_api() -> u32 { 2 }\n").unwrap();
 

@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Evaluate monotonic tightening vs relaxation rules for a repo `.cage.toml`.
 fn compute_effective_policy(
     raw: &RepoPolicySpec,
     trusted: bool,
@@ -259,8 +258,6 @@ pub fn inspect_repo_policy(project_path: &str) -> Result<RepoPolicyReport> {
     }
 }
 
-/// Inspect a pre-read `.cage.toml` byte blob (e.g. from the staged Git index) against
-/// the canonical repository's trust store and global config, preventing index/worktree split bypasses.
 pub(crate) fn inspect_repo_policy_bytes(
     project_path: &str,
     raw_bytes: Option<Vec<u8>>,
@@ -708,8 +705,6 @@ fn load_effective_policy_from_roots(
                 }
             },
             _ => {
-                // If the outermost policy file itself is malformed or a blocked symlink,
-                // do not promote a nested `.cage.toml` as primary; keep nested broken files ignored.
                 if idx == 0 && is_genuine_git_root(&r) {
                     return None;
                 }
@@ -729,9 +724,9 @@ pub fn load_blocked_patterns_for_cwd(cwd: &str) -> Vec<String> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyCheckItem {
-    pub kind: String,     // "command" | "write" | "mcp"
+    pub kind: String,
     pub target: String,
-    pub decision: String, // "allow" | "warn" | "approve" | "block"
+    pub decision: String,
     pub rule_id: Option<String>,
     pub reason: String,
 }
@@ -741,7 +736,7 @@ pub struct PolicyCheckReport {
     pub project_path: String,
     pub trust_state: String,
     pub policy_exists: bool,
-    pub overall_decision: String, // "allow" | "warn" | "approve" | "block"
+    pub overall_decision: String,
     pub checks: Vec<PolicyCheckItem>,
 }
 

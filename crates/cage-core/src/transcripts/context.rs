@@ -70,7 +70,6 @@ pub(super) fn extract_head_session_id(path: &Path, agent_id: &str) -> Option<Str
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
         }
-        // Fallback for valid Gemini session JSON files larger than 32 KB (truncated prefix)
         static GEMINI_SID_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
         let re = GEMINI_SID_RE.get_or_init(|| {
             regex::Regex::new(r#""(?:sessionId|id)"\s*:\s*"([^"\\]{1,128})""#)

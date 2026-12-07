@@ -214,8 +214,6 @@ fn replay_claude_jsonl(
             if let Some(ref m) = model {
                 last_model = Some(m.clone());
             }
-            // Coalesce assistant text chunks per `msg_id` before running full-turn redaction so
-            // multi-line secrets split across chunks are caught (`tool_result` blocks redact inline).
             let (raw_text, tools) = extract_claude_content_text_and_tools(
                 msg.get("content").unwrap_or(&Value::Null),
                 redact,

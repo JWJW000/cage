@@ -189,3 +189,11 @@ export function canonicalAgentKey(raw: string): string {
   if (s === "roo" || s === "roo code") return "roo";
   return s;
 }
+
+export function approvalDedupKey(agent: string, project: string): string {
+  return `${canonicalAgentKey(agent)}::${project.trim().toLowerCase()}`;
+}
+
+export function canResumeSessionAgent(agentId: string): boolean {
+  return agentId === "claude" || agentId === "codex" || agentId === "opencode";
+}

@@ -74,12 +74,8 @@ pub(super) fn search_raw_docs_for_query(
     (hits, total_chunks)
 }
 
-pub(super) fn redact_secrets_preserving_lines(text: &str) -> String {
-    crate::guard::redact_secrets_preserving_lines(text)
-}
-
 pub(super) fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
-    let safe_content = redact_secrets_preserving_lines(&doc.content);
+    let safe_content = crate::guard::redact_secrets_preserving_lines(&doc.content);
     let lines: Vec<&str> = safe_content.lines().collect();
     let mut sections = Vec::new();
     let mut cur_heading = String::new();

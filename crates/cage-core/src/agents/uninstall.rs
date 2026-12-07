@@ -184,18 +184,16 @@ fn is_protected_runtime_brew_formula(formula: &str) -> bool {
     )
 }
 
+const BREW_PREFIXES: &[&str] = &["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"];
+
 pub(super) fn extract_brew_prefix_and_formula_from_path(
     real_path: &Path,
 ) -> Option<(&'static str, String)> {
     let s = real_path.to_string_lossy();
-    let (prefix, rest) = if let Some(r) = s.strip_prefix("/opt/homebrew/Cellar/") {
-        ("/opt/homebrew", r)
-    } else if let Some(r) = s.strip_prefix("/usr/local/Cellar/") {
-        ("/usr/local", r)
-    } else {
-        let r = s.strip_prefix("/home/linuxbrew/.linuxbrew/Cellar/")?;
-        ("/home/linuxbrew/.linuxbrew", r)
-    };
+    let (prefix, rest) = BREW_PREFIXES.iter().find_map(|&p| {
+        let cellar_prefix = format!("{p}/Cellar/");
+        s.strip_prefix(&cellar_prefix).map(|r| (p, r))
+    })?;
     let parts: Vec<&str> = rest.split('/').collect();
     if parts.len() != 4 || parts[2] != "bin" || parts[1].is_empty() || parts[3].is_empty() {
         return None;
@@ -739,19 +737,12 @@ pub(super) fn execute_agent_uninstall_in(
                 let resolved = fs::canonicalize(&bin_path).unwrap_or_else(|_| bin_path.clone());
                 if let Some((prefix, formula)) = extract_brew_prefix_and_formula_from_path(&resolved)
                 {
-                    let preferred_brew = format!("{prefix}/bin/brew");
-                    let brew_bin = if Path::new(&preferred_brew).is_file() {
-                        preferred_brew.as_str()
-                    } else if Path::new("/opt/homebrew/bin/brew").is_file() {
-                        "/opt/homebrew/bin/brew"
-                    } else if Path::new("/usr/local/bin/brew").is_file() {
-                        "/usr/local/bin/brew"
-                    } else if Path::new("/home/linuxbrew/.linuxbrew/bin/brew").is_file() {
-                        "/home/linuxbrew/.linuxbrew/bin/brew"
-                    } else {
-                        "brew"
-                    };
-                    let mut cmd = Command::new(brew_bin);
+                    let brew_bin = std::iter::once(prefix)
+                        .chain(BREW_PREFIXES.iter().copied())
+                        .map(|p| format!("{p}/bin/brew"))
+                        .find(|cand| Path::new(cand).is_file())
+                        .unwrap_or_else(|| "brew".to_string());
+                    let mut cmd = Command::new(&brew_bin);
                     cmd.args(["uninstall", "--", &formula]);
                     let ok = run_pkg_uninstall_cmd(&mut cmd, std::time::Duration::from_secs(90));
                     if ok {

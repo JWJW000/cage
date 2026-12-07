@@ -994,7 +994,6 @@ pub(crate) fn spawn_approval_admin_listener_with_token_file_at(
     app: Option<AppHandle>,
     admin_token: Arc<String>,
 ) -> cage_core::Result<thread::JoinHandle<()>> {
-    // Bind socket FIRST so a secondary/racing instance NEVER clobbers an active instance's token file.
     let listener = bind_approval_listener_at(&sock_path)?;
     if let Err(err) = cage_core::approval::write_approval_admin_token(token_path, &admin_token) {
         drop(listener);

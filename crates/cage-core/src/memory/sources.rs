@@ -898,7 +898,7 @@ pub(super) fn read_markdown_doc(
     })
 }
 
-fn is_safe_git_ignore_query_path(raw: &str) -> bool {
+pub(super) fn is_safe_repo_relative_path(raw: &str) -> bool {
     if raw.is_empty() || raw.contains(['\0', '\r', '\n']) {
         return false;
     }
@@ -925,7 +925,7 @@ pub(super) fn batch_check_gitignored(root: &Path, paths: &[String]) -> HashSet<S
     let mut seen_q: HashSet<String> = HashSet::new();
     for p in paths {
         let norm = p.strip_prefix("./").unwrap_or(p);
-        if !is_safe_git_ignore_query_path(norm) {
+        if !is_safe_repo_relative_path(norm) {
             continue;
         }
         if seen_q.insert(norm.to_string()) {

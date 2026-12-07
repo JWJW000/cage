@@ -209,8 +209,6 @@ pub(super) fn strip_known_secret_prefix(trimmed: &str) -> (&str, bool) {
     (trimmed, false)
 }
 
-/// Remove placeholder marker substrings (case-insensitively) and check if high-entropy
-/// secret material remains — defeating bypasses like `<real_secret>_dummy` or `example_<real_secret>`.
 pub(super) fn has_residual_real_secret_material(trimmed: &str, structured: bool) -> bool {
     let (body, detected_structured) = strip_known_secret_prefix(trimmed);
     let is_structured = structured || detected_structured;
@@ -1016,10 +1014,6 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
         let mut suppressed = false;
         while let Some(prev) = out.last_mut() {
             if hit.start < prev.end {
-                // Never allow a narrower inner match (e.g. accidental base64 substring inside
-                // a PEM Private Key or JWT) to shrink an enclosing match. When a generic CAGE-012
-                // assignment encloses a specific CAGE-010/011 token (e.g. `api_key="pfx_ghp_..."`),
-                // upgrade attribution to the higher-priority rule while keeping the full span.
                 if prev.start <= hit.start && prev.end >= hit.end {
                     if prio(&hit.rule_id) < prio(&prev.rule_id)
                         && (prev.rule_id == "CAGE-012"

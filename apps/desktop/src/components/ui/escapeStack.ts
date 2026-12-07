@@ -23,7 +23,6 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
   let bestIdx = -1;
   let bestPriority = -Infinity;
   for (let i = 0; i < stack.length; i++) {
-    // >= ensures LIFO within equal priority
     if (stack[i].priority >= bestPriority) {
       bestPriority = stack[i].priority;
       bestIdx = i;

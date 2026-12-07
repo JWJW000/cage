@@ -2,7 +2,7 @@ import { Download } from "lucide-react";
 import { InspectorDrawer } from "../../components/ui/InspectorDrawer";
 import { MacToggle } from "../../components/ui/MacToggle";
 import type { SessionReplayReport, StatusSnapshot } from "../../types";
-import { fmtMoney, fmtTokens } from "../../utils";
+import { canResumeSessionAgent, fmtMoney, fmtTokens } from "../../utils";
 import { roleLabel } from "./types";
 
 interface ReplayDrawerProps {
@@ -84,7 +84,7 @@ export function SessionReplayDrawer({
                 </span>
               )}
             </div>
-            {(onOpenHandoff || onResumeSession) && (
+            {(onOpenHandoff || (onResumeSession && canResumeSessionAgent(activeReplay.agent_id))) && (
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 {onOpenHandoff && (
                   <button
@@ -96,16 +96,15 @@ export function SessionReplayDrawer({
                     交接摘要
                   </button>
                 )}
-                {onResumeSession &&
-                  ["claude", "codex", "opencode"].includes(activeReplay.agent_id) && (
-                    <button
-                      type="button"
-                      className="btn primary sm"
-                      onClick={() => onResumeSession(activeReplay.session_id)}
-                    >
-                      继续会话
-                    </button>
-                  )}
+                {onResumeSession && canResumeSessionAgent(activeReplay.agent_id) && (
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    onClick={() => onResumeSession(activeReplay.session_id)}
+                  >
+                    继续会话
+                  </button>
+                )}
               </div>
             )}
           </div>

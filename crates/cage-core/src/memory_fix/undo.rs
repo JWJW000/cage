@@ -423,12 +423,11 @@ pub(crate) fn undo_memory_edit_checked_in_with_state(
         if !pre_snapshots.is_empty() {
             for snap in &mut pre_snapshots {
                 let target = PathBuf::from(&snap.target_path);
-                snap.post_sha256 = Some(
-                    match read_confined_text_capped(&target, 4 * 1024 * 1024) {
-                        Ok(Some(after_raw)) => sha256_text(&after_raw),
-                        _ => ABSENT_FILE_SHA256.to_string(),
-                    },
-                );
+                snap.post_sha256 = match read_confined_text_capped(&target, 4 * 1024 * 1024) {
+                    Ok(Some(after_raw)) => Some(sha256_text(&after_raw)),
+                    Ok(None) => Some(ABSENT_FILE_SHA256.to_string()),
+                    Err(_) => None,
+                };
             }
             let stamp = Utc::now().timestamp_nanos_opt().unwrap_or(0);
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);

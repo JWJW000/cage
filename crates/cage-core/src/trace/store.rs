@@ -263,7 +263,6 @@ pub fn read_tool_traces_at(path: &Path, limit: usize) -> Vec<ToolTraceEvent> {
         return Vec::new();
     };
 
-    // Preserve reverse file order on equal timestamps so newer recoveries always precede older errors
     let mut indexed: Vec<(usize, ToolTraceEvent)> = raw
         .lines()
         .enumerate()

@@ -752,7 +752,6 @@ pub(crate) fn redact_display_url(raw: &str) -> String {
     redact_url_credentials(no_query)
 }
 
-/// Extract canonical `(scheme, host, port)` origin from an HTTP/HTTPS URL.
 pub(crate) fn canonical_url_origin(raw: &str) -> Option<(String, String, u16)> {
     let s = raw.trim().trim_end_matches('#');
     let (scheme_raw, rest) = s.split_once("://")?;

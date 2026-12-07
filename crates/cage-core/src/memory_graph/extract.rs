@@ -158,8 +158,6 @@ pub(super) struct TsPathAlias {
     target_prefix: String,
 }
 
-/// Discover Rust workspace member crates (`crate_ident -> relative_src_dir`) so cross-crate
-/// imports like `use cage_core::memory;` resolve into deterministic dependency edges.
 pub(super) fn load_rust_workspace_crates(
     root_canon: &Path,
     rel_set: &HashSet<String>,
@@ -201,7 +199,6 @@ pub(super) fn load_rust_workspace_crates(
     map
 }
 
-/// Lightly strip `//` and `/* */` comments from tsconfig.json so `serde_json` can parse `paths`.
 pub(crate) fn strip_jsonc_comments(raw: &str) -> String {
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let mut out = Vec::with_capacity(raw.len());
@@ -341,8 +338,6 @@ pub(super) fn load_tsconfig_aliases(root_canon: &Path, rel_set: &HashSet<String>
     aliases
 }
 
-/// Extract leading Rust module names from a `use` tail such as `{foo::{a, b}, bar::baz, qux as q};`
-/// or `foo::bar;`.
 fn extract_rust_use_segments(tail: &str) -> Vec<String> {
     let trimmed = tail.trim().trim_end_matches(';').trim();
     let mut out = Vec::new();

@@ -54,7 +54,6 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
         if let Some(txt) = crate::system::read_file_capped_nofollow(sp, 2 * 1024 * 1024) {
             let idx = indexed_sources.len() + 1;
             indexed_sources.push((idx, s));
-            // Redact full text BEFORE truncating so secrets straddling char 3000 cannot leak.
             let redacted_full = crate::guard::redact_secrets_in_text(&txt);
             let excerpt: String = redacted_full.chars().take(3000).collect();
             let updated = s.updated_at.as_deref().unwrap_or("未知");
@@ -178,19 +177,7 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
                     a.iter()
                         .filter_map(|x| x.as_str())
                         .map(str::trim)
-                        .filter(|p| {
-                            !p.is_empty()
-                                && !p.contains(['\0', '\r', '\n'])
-                                && !Path::new(p).is_absolute()
-                                && !Path::new(p).components().any(|c| {
-                                    matches!(
-                                        c,
-                                        std::path::Component::ParentDir
-                                            | std::path::Component::RootDir
-                                            | std::path::Component::Prefix(_)
-                                    )
-                                })
-                        })
+                        .filter(|p| super::sources::is_safe_repo_relative_path(p))
                         .map(|p| PathCheck {
                             path: crate::guard::redact_secrets_in_text(p),
                             exists: true,

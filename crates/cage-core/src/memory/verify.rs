@@ -190,8 +190,7 @@ pub(super) fn extract_facts_from_doc(
             })
             .collect();
 
-        let safe_raw_line = safe_lines.get(idx).copied().unwrap_or(all_lines[idx]);
-        let has_secret_on_line = safe_raw_line != all_lines[idx];
+        let has_secret_on_line = safe_raw != all_lines[idx];
         let editable = is_writable_memory_doc(Path::new(&doc.path));
         let suggested_fix = if ctx.include_suggested_fix
             && editable
@@ -236,7 +235,7 @@ pub(super) fn extract_facts_from_doc(
             importance,
             editable,
             suggested_fix,
-            raw_line: Some(safe_raw_line.to_string()),
+            raw_line: Some(safe_raw.to_string()),
             file_sha256: Some(doc_sha256.clone()),
         });
     }

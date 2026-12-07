@@ -500,9 +500,9 @@ pub(super) fn extract_normalized_entries(spec: &SourceSpec) -> Result<Vec<(Strin
 
 pub(super) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(CageError::SafetyBlocked(format!(
-                "拒绝覆盖符号链接形态的配置文件：{}",
+                "拒绝覆盖符号链接或非普通文件形态的配置文件：{}",
                 path.display()
             )));
         }

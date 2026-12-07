@@ -18,14 +18,13 @@ use std::path::Path;
 
 pub(super) fn collect_doc_expected_absent_paths(doc: &RawSourceDoc, path_re: &Regex) -> HashSet<String> {
     let mut out = HashSet::new();
-    let mut in_code_fence = false;
+    let mut open_fence: Option<(char, usize)> = None;
     for raw_line in doc.content.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
+        if crate::memory_sync::advance_markdown_fence(trimmed, &mut open_fence) {
             continue;
         }
-        if in_code_fence || trimmed.is_empty() {
+        if open_fence.is_some() || trimmed.is_empty() {
             continue;
         }
         if describes_expected_absent_path(trimmed) {

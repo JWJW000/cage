@@ -12,7 +12,7 @@ pub use hooks::{
 };
 pub(crate) use hooks::resolve_git_dir_pub;
 pub use sync::{apply_canonical_rule_sync, preview_canonical_rule_sync};
-pub(crate) use sync::stage_canonical_rule_sync_from_body;
+pub(crate) use sync::{advance_markdown_fence, stage_canonical_rule_sync_from_body};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleSyncTargetPreview {

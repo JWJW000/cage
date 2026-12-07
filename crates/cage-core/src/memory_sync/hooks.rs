@@ -189,6 +189,13 @@ fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
     // repository's real configured hooksPath so external paths are detected and rejected.
     let hooks_out = std::process::Command::new("git")
         .current_dir(&root_canon)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
         .args([
             "--no-optional-locks",
             "-c",
@@ -250,7 +257,10 @@ fn read_hook_file_nofollow(hook_path: &Path) -> Result<Option<String>> {
                 )));
             }
             if !meta.is_file() {
-                return Ok(None);
+                return Err(CageError::SafetyBlocked(format!(
+                    "安全护栏：拒绝读写非普通文件 Git 钩子 {}",
+                    hook_path.display()
+                )));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -265,7 +275,10 @@ fn read_hook_file_nofollow(hook_path: &Path) -> Result<Option<String>> {
     }
     let file = opts.open(hook_path)?;
     if !file.metadata()?.is_file() {
-        return Ok(None);
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：拒绝读写非普通文件 Git 钩子 {}",
+            hook_path.display()
+        )));
     }
     let mut bytes = Vec::new();
     file.take((MAX_HOOK_FILE_BYTES as u64).saturating_add(1))
@@ -335,9 +348,9 @@ fn ensure_posix_shell_hook(existing: &str, hook_path: &Path) -> Result<()> {
 /// (no post-rename non-executable window and no symlink-following `chmod`).
 fn atomic_write_executable_hook(path: &Path, content: &str) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(CageError::SafetyBlocked(format!(
-                "安全护栏：拒绝覆写符号链接 Git 钩子 {}",
+                "安全护栏：拒绝覆写符号链接或非普通文件 Git 钩子 {}",
                 path.display()
             )));
         }

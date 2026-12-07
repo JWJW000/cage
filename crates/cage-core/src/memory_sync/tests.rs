@@ -463,3 +463,34 @@ fn phase23_sync_closes_unclosed_fence_idempotently_and_preserves_fenced_marker_e
         render_synced_target_content(Some(&synced_ex), "AGENTS.md", fenced_example, false);
     assert_eq!(synced_ex, synced_ex2);
 }
+
+#[cfg(unix)]
+#[test]
+fn phase26_git_hook_rejects_fifo_target() {
+    use std::ffi::CString;
+    let base = std::env::temp_dir().join(format!(
+        "cage_msync_p26_fifo_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&base)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    let hooks_dir = base.join(".git/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_fifo = hooks_dir.join("post-commit");
+    let c_fifo = CString::new(hook_fifo.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o700) };
+    assert_eq!(rc, 0);
+
+    let res = install_memory_git_hook(base.to_str().unwrap(), false);
+    assert!(
+        matches!(res, Err(crate::CageError::SafetyBlocked(_))),
+        "FIFO post-commit hook must fail closed with SafetyBlocked, got: {res:?}"
+    );
+    let _ = fs::remove_dir_all(&base);
+}

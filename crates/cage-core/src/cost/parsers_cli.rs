@@ -1610,10 +1610,10 @@ pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -
         let legacy_sql = if table_names.contains("session") {
             "SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, s.directory \
              FROM message m LEFT JOIN session s ON s.id = m.session_id \
-             WHERE json_extract(m.data, '$.role') = 'assistant'"
+             WHERE (CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END) = 'assistant'"
         } else {
             "SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, NULL AS directory \
-             FROM message m WHERE json_extract(m.data, '$.role') = 'assistant'"
+             FROM message m WHERE (CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END) = 'assistant'"
         };
         let Some(rows) = run_sqlite_json_checked(db_path, legacy_sql) else {
             return false;
@@ -1699,7 +1699,7 @@ pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -
     let msg_count_expr = if table_names.contains("session_message") {
         "COALESCE((SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id AND m.type = 'assistant'), 1)"
     } else if table_names.contains("message") {
-        "COALESCE((SELECT COUNT(*) FROM message m WHERE m.session_id = s.id AND json_extract(m.data, '$.role') = 'assistant'), 1)"
+        "COALESCE((SELECT COUNT(*) FROM message m WHERE m.session_id = s.id AND (CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END) = 'assistant'), 1)"
     } else {
         "1"
     };

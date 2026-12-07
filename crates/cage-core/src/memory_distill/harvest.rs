@@ -75,14 +75,13 @@ pub(super) fn build_existing_rule_entries(canon_str: &str) -> Vec<ExistingRuleEn
         if !matches!(doc.kind.as_str(), "instruction" | "doc") || doc.is_historical_archive {
             continue;
         }
-        let mut in_fence = false;
+        let mut open_fence: Option<(char, usize)> = None;
         for line in doc.content.lines() {
             let t = line.trim();
-            if t.starts_with("```") {
-                in_fence = !in_fence;
+            if crate::memory_sync::advance_markdown_fence(t, &mut open_fence) {
                 continue;
             }
-            if in_fence || t.is_empty() || t.starts_with('#') || t.starts_with("<!--") {
+            if open_fence.is_some() || t.is_empty() || t.starts_with('#') || t.starts_with("<!--") {
                 continue;
             }
             let norm = normalize_for_dedup(t);

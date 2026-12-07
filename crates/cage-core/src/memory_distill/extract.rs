@@ -567,10 +567,10 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
             .replace('_', "\\_");
         let queries = [
             format!(
-                "SELECT s.id AS sid, json_extract(m.data, '$.role') AS role, SUBSTR(COALESCE(json_extract(m.data, '$.text'), json_extract(m.data, '$.content'), ''), 1, 8000) AS body FROM session_v2 s JOIN message m ON m.session_id = s.id WHERE s.directory = '{escaped_proj}' OR s.directory LIKE '{like_proj}/%' ESCAPE '\\' ORDER BY m.time_created DESC LIMIT 60;"
+                "SELECT s.id AS sid, CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END AS role, SUBSTR(COALESCE(CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.text') END, CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.content') END, ''), 1, 8000) AS body FROM session_v2 s JOIN message m ON m.session_id = s.id WHERE s.directory = '{escaped_proj}' OR s.directory LIKE '{like_proj}/%' ESCAPE '\\' ORDER BY m.time_created DESC LIMIT 60;"
             ),
             format!(
-                "SELECT s.id AS sid, json_extract(m.data, '$.role') AS role, SUBSTR(COALESCE(json_extract(m.data, '$.text'), json_extract(m.data, '$.content'), ''), 1, 8000) AS body FROM session s JOIN message m ON m.session_id = s.id WHERE s.directory = '{escaped_proj}' OR s.directory LIKE '{like_proj}/%' ESCAPE '\\' ORDER BY m.time_created DESC LIMIT 60;"
+                "SELECT s.id AS sid, CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END AS role, SUBSTR(COALESCE(CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.text') END, CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.content') END, ''), 1, 8000) AS body FROM session s JOIN message m ON m.session_id = s.id WHERE s.directory = '{escaped_proj}' OR s.directory LIKE '{like_proj}/%' ESCAPE '\\' ORDER BY m.time_created DESC LIMIT 60;"
             ),
         ];
         for sql in &queries {

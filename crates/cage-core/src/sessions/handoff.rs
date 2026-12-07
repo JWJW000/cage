@@ -3,7 +3,6 @@ use crate::{CageError, Result};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 const MAX_GIT_EXCLUDE_BYTES: u64 = 256 * 1024;
@@ -70,15 +69,8 @@ fn collect_live_git_context(project_path: &Path) -> (Option<String>, Vec<String>
     if !project_path.is_dir() {
         return (None, vec![]);
     }
-    let is_git = Command::new("git")
-        .current_dir(project_path)
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "rev-parse",
-            "--is-inside-work-tree",
-        ])
+    let is_git = crate::system::safe_git_cmd(project_path)
+        .args(["rev-parse", "--is-inside-work-tree"])
         .output()
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
         .unwrap_or(false);
@@ -86,16 +78,8 @@ fn collect_live_git_context(project_path: &Path) -> (Option<String>, Vec<String>
         return (None, vec![]);
     }
 
-    let branch = Command::new("git")
-        .current_dir(project_path)
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
-        ])
+    let branch = crate::system::safe_git_cmd(project_path)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -196,15 +180,8 @@ pub(super) fn add_cage_git_exclude_if_applicable(target_path: &Path) {
         return;
     };
     // Verify `repo_dir` is itself the Git worktree toplevel so ancestor repos are never mutated.
-    let Ok(top_out) = Command::new("git")
-        .current_dir(&repo_canon)
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "rev-parse",
-            "--show-toplevel",
-        ])
+    let Ok(top_out) = crate::system::safe_git_cmd(&repo_canon)
+        .args(["rev-parse", "--show-toplevel"])
         .output()
     else {
         return;
@@ -220,15 +197,8 @@ pub(super) fn add_cage_git_exclude_if_applicable(target_path: &Path) {
         return;
     }
 
-    let Ok(out) = Command::new("git")
-        .current_dir(&repo_canon)
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "rev-parse",
-            "--git-common-dir",
-        ])
+    let Ok(out) = crate::system::safe_git_cmd(&repo_canon)
+        .args(["rev-parse", "--git-common-dir"])
         .output()
     else {
         return;

@@ -40,7 +40,7 @@ pub(super) fn extract_facts_from_doc(
         .clone()
         .unwrap_or_else(|| sha256_text(&doc.content));
     let mut out = Vec::new();
-    let mut in_code_fence = false;
+    let mut open_fence: Option<(char, usize)> = None;
     let mut in_injected_block = false;
     let mut current_heading = String::new();
     let mut seen_contents: HashSet<String> = HashSet::new();
@@ -49,20 +49,18 @@ pub(super) fn extract_facts_from_doc(
     for (idx, raw_line) in all_lines.iter().enumerate() {
         let line_num = idx + 1;
         let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
+        if crate::memory_sync::advance_markdown_fence(trimmed, &mut open_fence) {
             continue;
         }
-        if !in_code_fence && trimmed.starts_with("<!--") && trimmed.contains(":START") {
+        if open_fence.is_none() && trimmed.starts_with("<!--") && trimmed.contains(":START") {
             if !trimmed.contains(":END") {
-                let mut scan_fence = false;
+                let mut scan_fence: Option<(char, usize)> = None;
                 let has_closing_end = all_lines[idx + 1..].iter().any(|l| {
                     let lt = l.trim();
-                    if lt.starts_with("```") {
-                        scan_fence = !scan_fence;
+                    if crate::memory_sync::advance_markdown_fence(lt, &mut scan_fence) {
                         return false;
                     }
-                    !scan_fence && lt.starts_with("<!--") && lt.contains(":END")
+                    scan_fence.is_none() && lt.starts_with("<!--") && lt.contains(":END")
                 });
                 if has_closing_end {
                     in_injected_block = true;
@@ -70,11 +68,11 @@ pub(super) fn extract_facts_from_doc(
             }
             continue;
         }
-        if !in_code_fence && trimmed.starts_with("<!--") && trimmed.contains(":END") {
+        if open_fence.is_none() && trimmed.starts_with("<!--") && trimmed.contains(":END") {
             in_injected_block = false;
             continue;
         }
-        if in_code_fence
+        if open_fence.is_some()
             || in_injected_block
             || trimmed.is_empty()
             || trimmed.starts_with('|')

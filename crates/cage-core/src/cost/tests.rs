@@ -1603,3 +1603,48 @@ fn phase25_expired_5h_block_returns_ok_status_and_finite_sparkline() {
     assert_eq!(blk.status, "ok", "expired 5h block must report status=ok, got {}", blk.status);
     assert!(blk.sparkline.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn phase26_opencode_sqlite_skips_malformed_json_rows() {
+    let base = TempDirGuard::new("cage_p26_oc_malformed");
+    let now_ms = Utc::now().timestamp_millis();
+
+    let legacy_db = base.0.join("legacy.db");
+    let valid_json = serde_json::json!({
+        "role": "assistant",
+        "modelID": "claude-sonnet-4-5",
+        "tokens": { "input": 1200, "output": 300 }
+    })
+    .to_string()
+    .replace('\'', "''");
+    exec_sqlite(
+        &legacy_db,
+        &format!(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT); \
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT); \
+             INSERT INTO session VALUES ('s1', '/tmp/proj'); \
+             INSERT INTO message VALUES ('m-bad', 's1', {now_ms}, {now_ms}, '{{broken_json'); \
+             INSERT INTO message VALUES ('m-ok', 's1', {now_ms}, {now_ms}, '{valid_json}');"
+        ),
+    );
+    let mut evs = Vec::new();
+    assert!(parsers_cli::parse_opencode_sqlite(&legacy_db, &mut evs));
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].input_tokens, 1200);
+
+    let v2_db = base.0.join("v2.db");
+    exec_sqlite(
+        &v2_db,
+        &format!(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_created INTEGER, time_updated INTEGER); \
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT); \
+             INSERT INTO session_v2 VALUES ('s2', '/tmp/proj', 'claude-sonnet-4-5', 900, 100, 0, 0, {now_ms}, {now_ms}); \
+             INSERT INTO message VALUES ('m-bad', 's2', '{{broken_json'); \
+             INSERT INTO message VALUES ('m-ok', 's2', '{valid_json}');"
+        ),
+    );
+    let mut v2_evs = Vec::new();
+    assert!(parsers_cli::parse_opencode_sqlite(&v2_db, &mut v2_evs));
+    assert_eq!(v2_evs.len(), 1);
+    assert_eq!(v2_evs[0].input_tokens, 900);
+}

@@ -201,6 +201,8 @@ pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
         .args([
             "--no-optional-locks",
             "-c",

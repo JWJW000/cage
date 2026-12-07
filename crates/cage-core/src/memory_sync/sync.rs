@@ -102,7 +102,7 @@ fn pick_canonical_rel(root: &Path, requested: Option<&str>) -> (String, Vec<Stri
     (chosen, available)
 }
 
-fn advance_markdown_fence(trimmed: &str, open_fence: &mut Option<(char, usize)>) -> bool {
+pub(crate) fn advance_markdown_fence(trimmed: &str, open_fence: &mut Option<(char, usize)>) -> bool {
     let fence_char = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
     let fence_len = fence_char
         .map(|fc| trimmed.chars().take_while(|c| *c == fc).count())

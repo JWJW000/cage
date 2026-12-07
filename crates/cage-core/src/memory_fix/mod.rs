@@ -338,7 +338,10 @@ pub(crate) fn read_confined_text_capped(path: &Path, max_bytes: usize) -> Result
                 )));
             }
             if !meta.is_file() {
-                return Ok(None);
+                return Err(CageError::SafetyBlocked(format!(
+                    "安全护栏：拒绝读取非普通文件文档 {}",
+                    path.display()
+                )));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -364,7 +367,10 @@ pub(crate) fn read_confined_text_capped(path: &Path, max_bytes: usize) -> Result
         Err(e) => return Err(CageError::Io(e)),
     };
     if !file.metadata()?.is_file() {
-        return Ok(None);
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：拒绝读取非普通文件文档 {}",
+            path.display()
+        )));
     }
     let mut bytes = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
@@ -589,9 +595,9 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
     #[cfg(unix)]
     let existing_mode = match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(CageError::SafetyBlocked(format!(
-                    "安全护栏：拒绝原子覆写符号链接目标 {}",
+                    "安全护栏：拒绝原子覆写符号链接或非普通文件目标 {}",
                     path.display()
                 )));
             }
@@ -602,9 +608,9 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
     };
     #[cfg(not(unix))]
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(CageError::SafetyBlocked(format!(
-                "安全护栏：拒绝原子覆写符号链接目标 {}",
+                "安全护栏：拒绝原子覆写符号链接或非普通文件目标 {}",
                 path.display()
             )));
         }

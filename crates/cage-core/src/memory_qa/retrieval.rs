@@ -103,7 +103,7 @@ pub(super) fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
     let mut sections = Vec::new();
     let mut cur_heading = String::new();
     let mut buf: Vec<(usize, &str)> = Vec::new();
-    let mut in_code = false;
+    let mut open_fence: Option<(char, usize)> = None;
     let mut in_sync_block = false;
     let core = is_core_memory_doc(doc);
 
@@ -143,14 +143,17 @@ pub(super) fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
     for (idx, &line) in lines.iter().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_code = !in_code;
-        }
+        let is_fence = crate::memory_sync::advance_markdown_fence(trimmed, &mut open_fence);
+        let in_code = is_fence || open_fence.is_some();
         if !in_code && trimmed.starts_with("<!-- CAGE:SYNC:START") && trimmed.ends_with("-->") {
-            if lines[idx + 1..]
-                .iter()
-                .any(|l| l.trim() == "<!-- CAGE:SYNC:END -->")
-            {
+            let mut scan_fence: Option<(char, usize)> = None;
+            if lines[idx + 1..].iter().any(|l| {
+                let lt = l.trim();
+                if crate::memory_sync::advance_markdown_fence(lt, &mut scan_fence) {
+                    return false;
+                }
+                scan_fence.is_none() && lt == "<!-- CAGE:SYNC:END -->"
+            }) {
                 in_sync_block = true;
             }
             continue;

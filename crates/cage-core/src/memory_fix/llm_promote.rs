@@ -311,7 +311,7 @@ pub(super) fn parse_rewrite_draft_json(
 
 /// Insert a bullet under `heading` outside Markdown code fences and `<!-- CAGE:SYNC:... -->`
 /// blocks, preserving the existing file's CRLF/LF line endings.
-fn insert_bullet_into_memory_section(
+pub(super) fn insert_bullet_into_memory_section(
     existing: &str,
     heading: &str,
     bullet_line: &str,
@@ -325,17 +325,16 @@ fn insert_bullet_into_memory_section(
     }
 
     let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
-    let mut in_fence = false;
+    let mut open_fence: Option<(char, usize)> = None;
     let mut in_sync = false;
     let mut sec_idx: Option<usize> = None;
 
     for (i, l) in lines.iter().enumerate() {
         let t = l.trim();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            in_fence = !in_fence;
+        if crate::memory_sync::advance_markdown_fence(t, &mut open_fence) {
             continue;
         }
-        if !in_fence {
+        if open_fence.is_none() {
             if t.starts_with("<!-- CAGE:SYNC:START") {
                 in_sync = true;
                 continue;
@@ -353,14 +352,13 @@ fn insert_bullet_into_memory_section(
 
     if let Some(sec_i) = sec_idx {
         let mut insert_at = lines.len();
-        let mut fence = false;
+        let mut fence: Option<(char, usize)> = None;
         for (i, l) in lines.iter().enumerate().skip(sec_i + 1) {
             let trimmed = l.trim();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                fence = !fence;
+            if crate::memory_sync::advance_markdown_fence(trimmed, &mut fence) {
                 continue;
             }
-            if !fence {
+            if fence.is_none() {
                 if trimmed.starts_with("<!-- CAGE:SYNC:START") {
                     insert_at = i;
                     break;

@@ -906,3 +906,42 @@ fn phase24_force_undo_records_recoverable_pre_undo_snapshot_in_history() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase26_promote_respects_commonmark_nested_and_tilde_fences() {
+    let doc = "# Guide\n````md\n```sh\necho hi\n```\n## Rules\nfake\n````\n~~~md\n## Rules\ntilde-fake\n~~~\n## Rules\n- real rule\n";
+    let (updated, line_no) = llm_promote::insert_bullet_into_memory_section(
+        doc,
+        "## Rules",
+        "- promoted rule",
+    );
+    assert_eq!(line_no, 15, "must insert under real ## Rules after fences, got:\n{updated}");
+    assert!(updated.ends_with("- real rule\n- promoted rule\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn phase26_confined_read_and_atomic_write_reject_fifo() {
+    use std::ffi::CString;
+    let root = std::env::temp_dir().join(format!(
+        "cage_mfix_p26_fifo_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let fifo = root.join("AGENTS.md");
+    let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0);
+
+    assert!(matches!(
+        read_confined_text_capped(&fifo, 4096),
+        Err(CageError::SafetyBlocked(_))
+    ));
+    assert!(matches!(
+        atomic_write_text(&fifo, "# overwrite"),
+        Err(CageError::SafetyBlocked(_))
+    ));
+    assert!(fs::symlink_metadata(&fifo).is_ok());
+    let _ = fs::remove_dir_all(&root);
+}

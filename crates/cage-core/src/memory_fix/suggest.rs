@@ -503,13 +503,12 @@ pub fn find_cross_file_occurrences(
         let Some(content) = crate::system::read_file_capped_nofollow(&f, 2 * 1024 * 1024) else {
             continue;
         };
-        let mut in_code_fence = false;
+        let mut open_fence: Option<(char, usize)> = None;
         for (idx, line) in content.lines().enumerate() {
-            if line.trim_start().starts_with("```") {
-                in_code_fence = !in_code_fence;
+            if crate::memory_sync::advance_markdown_fence(line.trim(), &mut open_fence) {
                 continue;
             }
-            if in_code_fence {
+            if open_fence.is_some() {
                 continue;
             }
             if let Some(new_line) = replace_token_bounded(line, old_tok, new_tok) {

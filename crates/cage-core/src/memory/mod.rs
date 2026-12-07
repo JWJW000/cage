@@ -564,12 +564,22 @@ fn collect_repo_docs_fingerprint_parts(root: &Path, include_graph_report: bool) 
     for rel in [
         "AGENTS.md",
         "CLAUDE.md",
+        "CLAUDE.local.md",
         "GEMINI.md",
         "PROJECT_MEMORY.md",
         "MEMORY.md",
         "LESSONS.md",
+        "KNOWLEDGE.md",
+        "RUNBOOK.md",
+        "DELIVERY.md",
+        "HANDOFF.md",
+        "SOUL.md",
+        "CONTEXT.md",
+        "CONVENTIONS.md",
         "ARCHITECTURE.md",
         "DECISIONS.md",
+        "DESIGN.md",
+        "TODO.md",
         "README.md",
         "GRAPH_REPORT.md",
         "Cargo.toml",
@@ -578,6 +588,7 @@ fn collect_repo_docs_fingerprint_parts(root: &Path, include_graph_report: bool) 
         ".windsurfrules",
         ".clinerules",
         ".cursor/rules",
+        ".trae/rules",
         ".agent/rules",
         ".github/copilot-instructions.md",
         "docs",
@@ -591,7 +602,7 @@ fn collect_repo_docs_fingerprint_parts(root: &Path, include_graph_report: bool) 
             parts.push(format!("{rel}:{mt}"));
         }
     }
-    for sub in ["docs", ".cursor/rules", ".agent/rules"] {
+    for sub in ["docs", ".cursor/rules", ".trae/rules", ".agent/rules"] {
         let dir = root.join(sub);
         if fs::symlink_metadata(&dir)
             .ok()
@@ -621,6 +632,75 @@ fn collect_repo_docs_fingerprint_parts(root: &Path, include_graph_report: bool) 
                 parts.push(format!("{sub}/{rel}:{mt}"));
             }
         }
+    }
+    let nested_inst_names = [
+        "PROJECT_MEMORY.md",
+        "MEMORY.md",
+        "CLAUDE.md",
+        "CLAUDE.local.md",
+        "AGENTS.md",
+        "GEMINI.md",
+        "LESSONS.md",
+        "KNOWLEDGE.md",
+        "RUNBOOK.md",
+        "DELIVERY.md",
+        "HANDOFF.md",
+        "SOUL.md",
+        "CONTEXT.md",
+        "CONVENTIONS.md",
+        ".cursorrules",
+        ".windsurfrules",
+        ".clinerules",
+    ];
+    let mut nested_entries: Vec<(String, u128)> = Vec::new();
+    let walker = walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(3)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            !matches!(
+                n.as_ref(),
+                ".git"
+                    | "node_modules"
+                    | "target"
+                    | "dist"
+                    | ".venv"
+                    | "__pycache__"
+                    | ".pytest_cache"
+                    | "vendor"
+                    | "third_party"
+                    | "external"
+            )
+        });
+    for entry in walker.flatten() {
+        if entry.depth() < 2 || !entry.file_type().is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy();
+        if !nested_inst_names
+            .iter()
+            .any(|cand| fname.eq_ignore_ascii_case(cand))
+        {
+            continue;
+        }
+        let mt = file_mtime_nanos(entry.path());
+        if mt > 0 {
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| fname.into_owned());
+            nested_entries.push((rel, mt));
+            if nested_entries.len() >= 128 {
+                break;
+            }
+        }
+    }
+    nested_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, mt) in nested_entries {
+        parts.push(format!("nested/{rel}:{mt}"));
     }
     if include_graph_report {
         parts.push(format!("root:{}", file_mtime_nanos(root)));
@@ -664,9 +744,37 @@ pub(super) fn project_cache_fingerprint(root: &Path) -> String {
                 let dir_mt = file_mtime_nanos(&mem_dir);
                 if dir_mt > 0 {
                     parts.push(format!("cmem:{cand}:{dir_mt}"));
-                    let main_mt = file_mtime_nanos(&mem_dir.join("MEMORY.md"));
-                    if main_mt > 0 {
-                        parts.push(format!("cmem-md:{cand}:{main_mt}"));
+                    if fs::symlink_metadata(&mem_dir)
+                        .ok()
+                        .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                    {
+                        if let Ok(rd) = fs::read_dir(&mem_dir) {
+                            let mut md_files: Vec<(String, u128)> = Vec::new();
+                            for entry in rd.flatten().take(128) {
+                                let ep = entry.path();
+                                if !ep
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                                {
+                                    continue;
+                                }
+                                if fs::symlink_metadata(&ep)
+                                    .ok()
+                                    .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+                                {
+                                    let mt = file_mtime_nanos(&ep);
+                                    if mt > 0 {
+                                        let name = entry.file_name().to_string_lossy().into_owned();
+                                        md_files.push((name, mt));
+                                    }
+                                }
+                            }
+                            md_files.sort_by(|a, b| a.0.cmp(&b.0));
+                            for (name, mt) in md_files {
+                                parts.push(format!("cmem-f:{cand}:{name}:{mt}"));
+                            }
+                        }
                     }
                 }
             }

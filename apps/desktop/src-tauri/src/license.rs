@@ -63,15 +63,13 @@ fn load_license_from(path: &Path) -> LicenseState {
     if state.active {
         if state.plan.trim().is_empty() || state.plan.trim().eq_ignore_ascii_case("free") {
             state.active = false;
-            state.message = "License file is invalid; activate a valid Pro key.".into();
+            state.message = "本地授权状态无效，请重新激活".into();
         } else {
             match state.offline_grace_until {
                 Some(grace) if Utc::now() <= grace => {}
                 _ => {
                     state.active = false;
-                    state.message =
-                        "Offline verification grace window expired; click Re-verify when online."
-                            .into();
+                    state.message = "离线授权已过期，请重新输入授权码激活".into();
                 }
             }
         }

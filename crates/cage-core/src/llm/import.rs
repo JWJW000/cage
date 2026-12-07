@@ -178,7 +178,10 @@ pub fn import_local_sources(picks: &[LocalImportPick]) -> Result<LocalImportResu
                     .llm_hub
                     .providers
                     .iter()
-                    .position(|h| h.id == p.id || h.name.eq_ignore_ascii_case(&p.name))
+                    .position(|h| {
+                        h.id.eq_ignore_ascii_case(&p.id)
+                            || h.name.eq_ignore_ascii_case(&p.name)
+                    })
                 {
                     let keep_id = cfg.llm_hub.providers[pos].id.clone();
                     p.id = keep_id;
@@ -197,6 +200,10 @@ pub fn import_local_sources(picks: &[LocalImportPick]) -> Result<LocalImportResu
         }
 
         cfg.normalize_llm_hub_fields();
+        if imported_count > 0 {
+            let validated = crate::config::validate_and_normalize_config(cfg)?;
+            *cfg = validated;
+        }
         let res = LocalImportResult {
             imported_count,
             skipped_count,
@@ -218,7 +225,9 @@ fn to_masked_candidate(e: &RawImportEntry, have: &[LlmProviderConfig]) -> LocalI
                 existing_name = Some(h.name.clone());
                 break;
             }
-            if h.id == e.provider.id || h.name.eq_ignore_ascii_case(&e.provider.name) {
+            if h.id.eq_ignore_ascii_case(&e.provider.id)
+                || h.name.eq_ignore_ascii_case(&e.provider.name)
+            {
                 status = "conflict".into();
                 existing_name = Some(h.name.clone());
             }
@@ -281,6 +290,22 @@ pub(super) fn validate_import_entry(entry: &mut RawImportEntry) {
     if entry.skip_reason.is_some() {
         return;
     }
+    let p = &entry.provider;
+    let has_ctrl = p.id.chars().any(|c| c.is_control())
+        || p.name.chars().any(|c| c.is_control())
+        || p.preset.chars().any(|c| c.is_control())
+        || p.source_tag.chars().any(|c| c.is_control())
+        || p.website.chars().any(|c| c.is_control())
+        || p.custom_headers
+            .iter()
+            .any(|h| h.key.chars().any(|c| c.is_control()) || h.value.chars().any(|c| c.is_control()))
+        || p.models
+            .iter()
+            .any(|m| m.id.chars().any(|c| c.is_control()) || m.display_name.chars().any(|c| c.is_control()));
+    if has_ctrl {
+        entry.skip_reason = Some("服务商配置包含非法控制字符".into());
+        return;
+    }
     if let Err(msg) = sanitize_http_url(&entry.provider.base_url) {
         entry.skip_reason = Some(msg);
         return;
@@ -305,16 +330,19 @@ pub(super) fn read_confined_import_text(
         .ok_or_else(|| "无法安全读取配置文件（过大、含非 UTF-8 内容或存在符号链接）".into())
 }
 
-fn unique_provider_id(base: &str, existing: &[LlmProviderConfig]) -> String {
+pub(super) fn unique_provider_id(base: &str, existing: &[LlmProviderConfig]) -> String {
     let slug = slugify(base);
     let root = if slug.is_empty() { "imported".into() } else { slug };
-    let taken: HashSet<&str> = existing.iter().map(|p| p.id.as_str()).collect();
-    if !taken.contains(root.as_str()) {
+    let taken: HashSet<String> = existing
+        .iter()
+        .map(|p| p.id.to_ascii_lowercase())
+        .collect();
+    if !taken.contains(&root.to_ascii_lowercase()) {
         return root;
     }
     for n in 2..999 {
         let cand = format!("{root}-{n}");
-        if !taken.contains(cand.as_str()) {
+        if !taken.contains(&cand.to_ascii_lowercase()) {
             return cand;
         }
     }

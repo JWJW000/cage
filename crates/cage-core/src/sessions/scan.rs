@@ -325,6 +325,8 @@ fn assemble_live_sessions(
                 cache_hit_pct: 0,
                 transcript_path: None,
             });
+            session_keys.push(ev_key);
+            alerted_session_idxs.insert(sessions.len() - 1);
         }
     }
 

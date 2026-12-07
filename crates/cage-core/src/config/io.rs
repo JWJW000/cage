@@ -276,6 +276,20 @@ pub(super) fn parse_config_json(text: &str) -> std::result::Result<CageConfig, S
     } else {
         cfg.normalize_llm_hub();
     }
+    for preset in &mut cfg.launch_presets {
+        let prof_raw = preset.sandbox_profile.trim();
+        if prof_raw.is_empty() {
+            preset.sandbox_profile = crate::sandbox::SandboxProfileKind::Strict.as_str().to_string();
+        } else if let Ok(prof) = crate::sandbox::SandboxProfileKind::parse(prof_raw) {
+            preset.sandbox_profile = prof.as_str().to_string();
+        }
+        let env_raw = preset.env_policy.trim();
+        if env_raw.is_empty() {
+            preset.env_policy = crate::sandbox::SandboxEnvPolicy::Scrub.as_str().to_string();
+        } else if let Ok(env_p) = crate::sandbox::SandboxEnvPolicy::parse(env_raw) {
+            preset.env_policy = env_p.as_str().to_string();
+        }
+    }
     Ok(cfg)
 }
 

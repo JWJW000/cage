@@ -665,7 +665,7 @@ pub(super) fn parse_codex_session_file(
                                     .and_then(|x| x.as_u64())
                                     .unwrap_or(0);
                                 let out = tu.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                                if inp < prev_total_inp || out < prev_total_out {
+                                if inp < prev_total_inp || cr < prev_total_cr || out < prev_total_out {
                                     prev_total_inp = 0;
                                     prev_total_cr = 0;
                                     prev_total_out = 0;

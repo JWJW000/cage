@@ -250,7 +250,11 @@ fn trace_impact_from_index(
                 .path
                 .strip_prefix("./")
                 .unwrap_or(&pc.path)
+                .trim_end_matches('/')
                 .to_ascii_lowercase();
+            if norm.is_empty() {
+                return false;
+            }
             matched_files.iter().any(|m| {
                 let mlc = m.to_ascii_lowercase();
                 mlc == norm || mlc.starts_with(&format!("{norm}/"))
@@ -753,7 +757,11 @@ pub(crate) fn analyze_git_diff_impact_with_detail(
                 .path
                 .strip_prefix("./")
                 .unwrap_or(&pc.path)
+                .trim_end_matches('/')
                 .to_ascii_lowercase();
+            if norm.is_empty() {
+                return false;
+            }
             changed_lower
                 .iter()
                 .any(|c| c == &norm || c.starts_with(&format!("{norm}/")))

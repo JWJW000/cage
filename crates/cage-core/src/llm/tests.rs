@@ -562,3 +562,32 @@ fn phase25_fetch_provider_models_does_not_disable_all_when_provider_ids_disjoint
         res.models
     );
 }
+
+#[test]
+fn phase26_import_case_insensitive_id_and_control_char_guard() {
+    let existing = vec![LlmProviderConfig {
+        id: "OpenAI".into(),
+        name: "OpenAI".into(),
+        ..Default::default()
+    }];
+    let next_id = import::unique_provider_id("openai", &existing);
+    assert_eq!(next_id, "openai-2", "case-insensitive duplicate ID must get suffix");
+
+    let mut ctrl_entry = import::RawImportEntry {
+        ref_id: "ctrl".into(),
+        from: "codex".into(),
+        provider: LlmProviderConfig {
+            id: "ok".into(),
+            name: "Bad\nName".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            ..Default::default()
+        },
+        off_reason: None,
+        skip_reason: None,
+    };
+    import::validate_import_entry(&mut ctrl_entry);
+    assert!(
+        ctrl_entry.skip_reason.is_some(),
+        "control characters in provider name must be flagged by validate_import_entry"
+    );
+}

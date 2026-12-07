@@ -575,7 +575,10 @@ fn replay_codex_jsonl(
                         .unwrap_or(0);
                     let tot_out =
                         tu.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-                    if tot_inp < prev_total_inp || tot_out < prev_total_out {
+                    if tot_inp < prev_total_inp
+                        || tot_cr < prev_total_cr
+                        || tot_out < prev_total_out
+                    {
                         prev_total_inp = 0;
                         prev_total_cr = 0;
                         prev_total_out = 0;
@@ -706,7 +709,11 @@ fn replay_opencode_session(
     } else {
         "session_message"
     };
-    let esc_sid = raw_sid.replace('\'', "''");
+    let sid = raw_sid.trim();
+    if sid.is_empty() {
+        return Err(CageError::NotFound("OpenCode 会话 ID 不能为空".into()));
+    }
+    let esc_sid = sid.replace('\'', "''");
     let sql = format!(
         "SELECT s.directory AS dir, \
          {OPENCODE_MSG_ROLE_EXPR} AS role, \
@@ -721,7 +728,7 @@ fn replay_opencode_session(
         .ok_or_else(|| CageError::Command("读取 OpenCode 会话失败".into()))?;
     if rows.is_empty() {
         return Err(CageError::NotFound(format!(
-            "未找到 OpenCode 会话：{raw_sid}"
+            "未找到 OpenCode 会话：{sid}"
         )));
     }
     let mut project = rows[0]
@@ -776,7 +783,7 @@ fn replay_opencode_session(
     } else {
         db_path.display().to_string()
     };
-    let mut full_sid = format!("opencode:{raw_sid}");
+    let mut full_sid = format!("opencode:{sid}");
     if redact {
         project = redact_secrets_in_text(&project);
         source_path = redact_secrets_in_text(&source_path);
@@ -900,7 +907,13 @@ pub(crate) fn replay_session_transcript_in(
     }
 
     if let Some(raw_sid) = trimmed.strip_prefix("opencode:") {
-        return replay_opencode_session(home, raw_sid, redact, anonymize_paths, limit);
+        let sid = raw_sid.trim();
+        if sid.is_empty() {
+            return Err(CageError::NotFound(format!(
+                "会话 ID 不能为空：{trimmed}"
+            )));
+        }
+        return replay_opencode_session(home, sid, redact, anonymize_paths, limit);
     }
 
     let (hint_agent, needle) = if let Some(rest) = trimmed.strip_prefix("claude:") {

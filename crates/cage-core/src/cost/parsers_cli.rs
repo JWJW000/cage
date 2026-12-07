@@ -785,12 +785,13 @@ pub(super) struct SqliteFlags {
 
 fn run_bounded_command(
     cmd: &mut Command,
+    stdin: Stdio,
     timeout: Duration,
     max_bytes: usize,
     include_stderr: bool,
     require_success: bool,
 ) -> Option<Vec<u8>> {
-    cmd.stdin(Stdio::null())
+    cmd.stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(if include_stderr {
             Stdio::piped()
@@ -873,7 +874,14 @@ pub(super) fn sqlite_supported_flags(bin: &str) -> SqliteFlags {
         let mut cmd = Command::new(bin);
         cmd.arg("--help");
         // macOS `/usr/bin/sqlite3 --help` prints option documentation to stderr only.
-        let text = run_bounded_command(&mut cmd, Duration::from_secs(2), 64 * 1024, true, false)
+        let text = run_bounded_command(
+            &mut cmd,
+            Stdio::null(),
+            Duration::from_secs(2),
+            64 * 1024,
+            true,
+            false,
+        )
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
         SqliteFlags {
@@ -890,7 +898,16 @@ fn run_bounded_command_stdout(
     timeout: Duration,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    run_bounded_command(cmd, timeout, max_bytes, false, true)
+    run_bounded_command(cmd, Stdio::null(), timeout, max_bytes, false, true)
+}
+
+fn run_bounded_command_with_stdin(
+    cmd: &mut Command,
+    stdin: Stdio,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    run_bounded_command(cmd, stdin, timeout, max_bytes, false, true)
 }
 
 pub(crate) fn build_hardened_sqlite_readonly_cmd(
@@ -1258,18 +1275,20 @@ pub(super) fn is_dsh_session_file(path: &Path) -> bool {
 
 pub(super) fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<UsageEvent>) {
     let content = if path.extension().and_then(|s| s.to_str()) == Some("zstd") {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
+        let Some(file) = open_cost_file_nofollow(path) else {
             return;
         };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return;
-        }
         let Some(zstd_bin) = find_zstd_bin() else {
             return;
         };
         let mut cmd = Command::new(zstd_bin);
-        cmd.args(["-dc", "--"]).arg(path);
-        let Some(bytes) = run_bounded_command_stdout(&mut cmd, Duration::from_secs(5), MAX_COST_JSON_BYTES) else {
+        cmd.arg("-dc");
+        let Some(bytes) = run_bounded_command_with_stdin(
+            &mut cmd,
+            Stdio::from(file),
+            Duration::from_secs(5),
+            MAX_COST_JSON_BYTES,
+        ) else {
             return;
         };
         String::from_utf8_lossy(&bytes).into_owned()

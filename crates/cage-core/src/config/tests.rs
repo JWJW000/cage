@@ -594,3 +594,21 @@ fn phase24_config_validates_llm_hub_urls_headers_duplicate_ids_protocols_and_cla
     assert_eq!(ok.llm_hub.max_tokens, 131_072);
     assert_eq!(ok.llm_hub.providers[0].timeout_secs, 600);
 }
+
+#[test]
+fn phase26_parse_config_json_normalizes_launch_preset_aliases() {
+    let raw = r#"{
+        "launch_presets": [
+            { "name": "ro", "agent": "claude", "sandbox_profile": "readonly", "env_policy": "" },
+            { "name": "off", "agent": "codex", "sandbox_profile": "no-net", "env_policy": "INHERIT" },
+            { "name": "def", "agent": "claude", "sandbox_profile": "", "env_policy": "scrub" }
+        ]
+    }"#;
+    let parsed = io::parse_config_json(raw).expect("parse_config_json succeeds");
+    assert_eq!(parsed.launch_presets[0].sandbox_profile, "review");
+    assert_eq!(parsed.launch_presets[0].env_policy, "scrub");
+    assert_eq!(parsed.launch_presets[1].sandbox_profile, "offline");
+    assert_eq!(parsed.launch_presets[1].env_policy, "inherit");
+    assert_eq!(parsed.launch_presets[2].sandbox_profile, "strict");
+    assert_eq!(parsed.launch_presets[2].env_policy, "scrub");
+}

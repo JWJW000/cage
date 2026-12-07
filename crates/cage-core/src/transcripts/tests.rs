@@ -896,3 +896,83 @@ fn phase24_opencode_long_json_role_centered_search_model_redact_and_tilde_replay
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase26_opencode_trimmed_sid_and_codex_cached_reset() {
+    let base = std::env::temp_dir().join(format!("cage_tr_p26_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let codex_dir = home.join(".codex/sessions/2026/12/07");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let cfg = CageConfig::default();
+
+    let lines = [
+        serde_json::json!({
+            "timestamp": "2026-12-07T10:00:00Z",
+            "type": "session_meta",
+            "payload": { "id": "cdx-cr-p26-tr", "cwd": "/tmp/cdx-p26" }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-07T10:00:01Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": { "input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 100 } }
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-07T10:00:05Z",
+            "type": "response_item",
+            "payload": { "type": "message", "role": "assistant", "content": [{ "text": "Reset turn" }] }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-07T10:00:06Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": { "input_tokens": 1000, "cached_input_tokens": 200, "output_tokens": 100 } }
+            }
+        }),
+    ];
+    fs::write(
+        codex_dir.join("rollout-p26-cr.jsonl"),
+        lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    let rep = replay_session_transcript_in(&home, &cfg, "codex:cdx-cr-p26-tr", true, false, 20)
+        .expect("codex replay succeeds");
+    assert_eq!(rep.turns.len(), 2);
+    assert_eq!(rep.turns[1].input_tokens, 800, "cached_input_tokens drop must reset cumulative counters");
+    assert_eq!(rep.turns[1].cache_read_tokens, 200);
+
+    assert!(replay_session_transcript_in(&home, &cfg, "opencode:   ", true, false, 10).is_err());
+    assert!(resolve_session_context_in(&home, "opencode:   ").is_err());
+
+    if Command::new("sqlite3").arg("--version").output().is_ok() {
+        let oc_dir = home.join(".local/share/opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        let db = oc_dir.join("opencode.db");
+        let msg = serde_json::json!({ "role": "user", "text": "hello p26" })
+            .to_string()
+            .replace('\'', "''");
+        let now_ms = Utc::now().timestamp_millis();
+        let sql = format!(
+            "CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER); \
+             CREATE TABLE message (id INTEGER, session_id TEXT, data TEXT, time_created INTEGER); \
+             INSERT INTO session VALUES ('ses_trim_p26', '/tmp/p26-oc', {now_ms}, {now_ms}); \
+             INSERT INTO message VALUES (1, 'ses_trim_p26', '{msg}', {now_ms});"
+        );
+        assert!(Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap().success());
+
+        let oc_rep = replay_session_transcript_in(&home, &cfg, "opencode:  ses_trim_p26 ", true, false, 20)
+            .expect("trimmed opencode sid must replay");
+        assert_eq!(oc_rep.session_id, "opencode:ses_trim_p26");
+
+        let ctx = resolve_session_context_in(&home, "opencode:  ses_trim_p26 ").unwrap();
+        assert_eq!(ctx.session_id, "opencode:ses_trim_p26");
+        assert_eq!(ctx.raw_id, "ses_trim_p26");
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

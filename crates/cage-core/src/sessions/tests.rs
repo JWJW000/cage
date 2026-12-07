@@ -940,3 +940,85 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase26_duplicate_approval_events_coalesce_and_codex_cr_reset_counts() {
+        let base = std::env::temp_dir().join(format!("cage_sessions_p26_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let codex_dir = base.join(".codex/sessions/2026/12/07");
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        let now = Utc::now();
+        let t1 = (now - Duration::seconds(20)).to_rfc3339();
+        let t2 = (now - Duration::seconds(10)).to_rfc3339();
+        fs::write(
+            codex_dir.join("rollout-cr-reset.jsonl"),
+            [
+                serde_json::json!({
+                    "timestamp": t1,
+                    "type": "session_meta",
+                    "payload": { "id": "cdx-cr-p26", "cwd": "/tmp/p26-cr" }
+                }),
+                serde_json::json!({
+                    "timestamp": t1,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": { "total_token_usage": { "input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 200 } }
+                    }
+                }),
+                serde_json::json!({
+                    "timestamp": t2,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": { "total_token_usage": { "input_tokens": 1000, "cached_input_tokens": 300, "output_tokens": 200 } }
+                    }
+                }),
+            ]
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let ev1 = AttentionEvent {
+            id: "ev-a1".into(),
+            timestamp: now - Duration::seconds(15),
+            event_type: AttentionKind::ApprovalWait,
+            agent: "Claude Code".into(),
+            project: "proj".into(),
+            cwd: Some("/tmp/p26-dup".into()),
+            message: "Allow tool 1".into(),
+            acknowledged: false,
+        };
+        let ev2 = AttentionEvent {
+            id: "ev-a2".into(),
+            timestamp: now - Duration::seconds(5),
+            event_type: AttentionKind::ApprovalWait,
+            agent: "Claude Code".into(),
+            project: "proj".into(),
+            cwd: Some("/tmp/p26-dup".into()),
+            message: "Allow tool 2".into(),
+            acknowledged: false,
+        };
+
+        let rep = scan_live_sessions_in(&base, now, 60, &[], &[ev1, ev2]);
+        let cdx = rep
+            .sessions
+            .iter()
+            .find(|s| s.id == "codex:cdx-cr-p26")
+            .expect("codex session");
+        assert_eq!(cdx.turns, 2, "cached_input_tokens decrease must trigger reset and count turn 2");
+
+        let attn_count = rep
+            .sessions
+            .iter()
+            .filter(|s| s.id.starts_with("attn:"))
+            .count();
+        assert_eq!(attn_count, 1, "duplicate ApprovalWait events for same agent+cwd must coalesce");
+
+        let _ = fs::remove_dir_all(&base);
+    }

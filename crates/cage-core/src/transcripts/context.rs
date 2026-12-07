@@ -503,7 +503,11 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
         return Err(CageError::NotFound("OpenCode 消息表不存在".into()));
     };
 
-    let escaped = raw_sid.trim().replace('\'', "''");
+    let sid = raw_sid.trim();
+    if sid.is_empty() {
+        return Err(CageError::NotFound("会话 ID 不能为空".into()));
+    }
+    let escaped = sid.replace('\'', "''");
     let sql = format!(
         "SELECT s.id AS sid, s.directory AS dir, \
          {OPENCODE_MSG_ROLE_EXPR} AS role, \
@@ -516,7 +520,7 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
         .ok_or_else(|| CageError::Command("查询 OpenCode 数据库失败".into()))?;
     if rows.is_empty() {
         return Err(CageError::NotFound(format!(
-            "未找到 OpenCode 会话：{raw_sid}"
+            "未找到 OpenCode 会话：{sid}"
         )));
     }
     let project_path = rows[0]
@@ -553,8 +557,8 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
     }
 
     Ok(ResolvedSessionContext {
-        session_id: format!("opencode:{raw_sid}"),
-        raw_id: raw_sid.to_string(),
+        session_id: format!("opencode:{sid}"),
+        raw_id: sid.to_string(),
         agent_id: "opencode".into(),
         agent_name: "OpenCode".into(),
         project_path,
@@ -636,7 +640,11 @@ pub(crate) fn resolve_session_context_in(
     }
 
     if let Some(raw_sid) = trimmed.strip_prefix("opencode:") {
-        return extract_opencode_session_context(home, raw_sid);
+        let sid = raw_sid.trim();
+        if sid.is_empty() {
+            return Err(CageError::NotFound("会话 ID 不能为空".into()));
+        }
+        return extract_opencode_session_context(home, sid);
     }
 
     let (hint_agent, needle) = if let Some(rest) = trimmed.strip_prefix("claude:") {

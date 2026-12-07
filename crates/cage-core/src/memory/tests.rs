@@ -756,3 +756,27 @@ fn phase25_fenced_sync_markers_do_not_drop_facts_and_project_invalidation_clears
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase26_docs_fingerprint_tracks_nested_instructions_and_extra_roots() {
+    let base = std::env::temp_dir().join(format!("cage_mem_p26_fp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("packages/api")).unwrap();
+    fs::create_dir_all(base.join(".trae/rules")).unwrap();
+    fs::write(base.join("AGENTS.md"), "# root\n").unwrap();
+
+    let fp1 = project_docs_fingerprint(&base);
+    fs::write(base.join("CLAUDE.local.md"), "# local\n").unwrap();
+    let fp2 = project_docs_fingerprint(&base);
+    assert_ne!(fp1, fp2, "CLAUDE.local.md must change project_docs_fingerprint");
+
+    fs::write(base.join(".trae/rules/r1.md"), "- rule\n").unwrap();
+    let fp3 = project_docs_fingerprint(&base);
+    assert_ne!(fp2, fp3, ".trae/rules must change project_docs_fingerprint");
+
+    fs::write(base.join("packages/api/AGENTS.md"), "# nested\n").unwrap();
+    let fp4 = project_docs_fingerprint(&base);
+    assert_ne!(fp3, fp4, "nested depth-3 AGENTS.md must change project_docs_fingerprint");
+
+    let _ = fs::remove_dir_all(&base);
+}

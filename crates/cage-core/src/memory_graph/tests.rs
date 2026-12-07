@@ -585,3 +585,28 @@ use std::collections::HashSet;
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn phase26_impact_matches_trailing_slash_directory_path_refs() {
+        let root = std::env::temp_dir().join(format!("cage_graph_p26_dirref_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/memory")).unwrap();
+        fs::write(root.join("src/memory/mod.rs"), "pub fn init_memory() {}\n").unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            "# Rules\n- Keep `src/memory/` isolated from UI crates\n",
+        )
+        .unwrap();
+
+        let rep = trace_code_impact(root.to_str().unwrap(), "src/memory/mod.rs")
+            .expect("trace_code_impact succeeds");
+        assert!(
+            rep.related_facts
+                .iter()
+                .any(|f| f.title.contains("src/memory/") || f.source_label == "AGENTS.md"),
+            "trailing-slash directory citation `src/memory/` must match src/memory/mod.rs: {:?}",
+            rep.related_facts
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }

@@ -27,6 +27,11 @@ use std::os::unix::fs::MetadataExt;
 
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 pub const MAX_APPROVAL_LINE_BYTES: usize = 64 * 1024;
+pub const APPROVAL_CLIENT_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+
+pub fn approval_client_timeout(timeout_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(timeout_secs) + APPROVAL_CLIENT_GRACE
+}
 
 static FALLBACK_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 

@@ -76,20 +76,8 @@ fn is_dotfile_literal_secret(val: &str) -> bool {
     if !crate::guard::scan_secret_dlp_hits(t).is_empty() {
         return true;
     }
-    if crate::guard::is_pure_env_var_ref(t) {
+    if crate::guard::is_pure_env_var_ref(t) || crate::guard::is_safe_angle_placeholder(t) {
         return false;
-    }
-    if t.starts_with('<') && t.ends_with('>') && t.len() >= 3 {
-        let inner = &t[1..t.len() - 1];
-        let simple_label = inner
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '));
-        let has_upper = inner.chars().any(|c| c.is_ascii_uppercase());
-        let has_lower = inner.chars().any(|c| c.is_ascii_lowercase());
-        let has_digit = inner.chars().any(|c| c.is_ascii_digit());
-        if simple_label && !(has_upper && has_lower && has_digit) {
-            return false;
-        }
     }
     let lower = t.to_ascii_lowercase();
     !(lower.contains("example")

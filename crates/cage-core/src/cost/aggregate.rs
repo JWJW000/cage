@@ -559,7 +559,6 @@ pub(crate) fn compute_active_5h_block(
     let limit = cfg.block_limit_usd.max(0.0);
     let now_ms = now.timestamp_millis();
 
-    // Build session blocks chronologically
     let mut cur_start_ms: Option<i64> = None;
     let mut cur_actual_start_ms: i64 = 0;
     let mut cur_last_ms: i64 = 0;

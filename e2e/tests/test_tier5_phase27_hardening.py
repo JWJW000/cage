@@ -1,11 +1,8 @@
 import json
 import os
-import shutil
 import stat
 import subprocess
-import tempfile
 import time
-from pathlib import Path
 
 from e2e.lib.browser import PreviewBrowserSession
 from e2e.lib.env import IsolatedE2ETestCase

@@ -12,7 +12,9 @@ pub use budget::{
     evaluate_budget_circuit_breaker, evaluate_budget_circuit_breaker_with_session,
     write_budget_cache_snapshot_full,
 };
-pub(crate) use dlp::{has_potential_secret_dlp_hit, is_pure_env_var_ref};
+pub(crate) use dlp::{
+    has_potential_secret_dlp_hit, is_pure_env_var_ref, is_safe_angle_placeholder,
+};
 pub use dlp::{mask_secret_preview, redact_secrets_in_text, scan_secret_dlp_hits, DlpMatch};
 pub(crate) use files::{
     check_repo_protected_write_for_policy, check_target_repo_protected_write,

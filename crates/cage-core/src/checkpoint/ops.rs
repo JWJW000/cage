@@ -425,7 +425,6 @@ pub fn restore_checkpoint(
                     restored_files.push(probe_clean);
                 }
             } else if changed_set.contains(probe_clean.as_str()) {
-                // Only remove files that were genuinely created AFTER this checkpoint (never `.gitignore`d `.env`!)
                 if !removed_files.contains(&probe_clean) {
                     removed_files.push(probe_clean);
                 }

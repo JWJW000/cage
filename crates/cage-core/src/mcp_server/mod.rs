@@ -740,8 +740,7 @@ fn enforce_mcp_server_policy_with_cfg(
         matches!(
             crate::approval::request_interactive_approval(
                 &req,
-                std::time::Duration::from_secs(timeout_secs)
-                    + std::time::Duration::from_millis(750),
+                crate::approval::approval_client_timeout(timeout_secs),
             ),
             Ok(Some(r)) if r.decision == crate::approval::ApprovalDecision::Allow
         )
@@ -757,7 +756,7 @@ fn enforce_mcp_server_policy_with_cfg(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn enforce_mcp_server_policy_with_cwd(
     tool_name: &str,
     args: &Value,
@@ -842,7 +841,7 @@ pub(crate) fn execute_tool_from_gateway(
         .unwrap_or_else(|| Err(CageError::NotFound(format!("Unknown MCP tool: {name}"))))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
+#[cfg(test)]
+fn execute_tool(name: &str, args: &Value) -> Result<String> {
     execute_tool_from_gateway(name, args, None)
 }

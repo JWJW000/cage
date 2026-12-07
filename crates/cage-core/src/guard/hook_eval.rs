@@ -695,7 +695,7 @@ pub(super) fn evaluate_hook_rules_value(
                                         matches!(
                                             crate::approval::request_interactive_approval(
                                                 &req,
-                                                std::time::Duration::from_secs(timeout_secs),
+                                                crate::approval::approval_client_timeout(timeout_secs),
                                             ),
                                             Ok(Some(r))
                                                 if r.decision
@@ -1378,8 +1378,7 @@ pub(crate) fn evaluate_permission_request_hook_in(
             created_at: now,
             expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
         };
-        let timeout = std::time::Duration::from_secs(timeout_secs)
-            + std::time::Duration::from_millis(750);
+        let timeout = crate::approval::approval_client_timeout(timeout_secs);
         let resp = match sock_path {
             Some(sp) => crate::approval::request_interactive_approval_at(sp, &req, timeout),
             None => crate::approval::request_interactive_approval(&req, timeout),

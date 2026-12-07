@@ -448,6 +448,27 @@ fn is_benign_url_without_creds(trimmed: &str, lower: &str) -> bool {
     }
 }
 
+pub(crate) fn is_safe_angle_placeholder(trimmed: &str) -> bool {
+    if !(trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 3) {
+        return false;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let simple_label = inner
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '));
+    if !simple_label {
+        return false;
+    }
+    let has_upper = inner.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = inner.chars().any(|c| c.is_ascii_lowercase());
+    let has_digit = inner.chars().any(|c| c.is_ascii_digit());
+    let (_, is_structured) = strip_known_secret_prefix(inner);
+    let looks_like_real_secret = (has_upper && has_lower && has_digit)
+        || is_high_entropy_alpha_token(inner)
+        || has_residual_real_secret_material(inner, is_structured);
+    !looks_like_real_secret
+}
+
 fn is_placeholder_or_benign_min_with_opts(
     token: &str,
     require_complexity: bool,
@@ -487,22 +508,7 @@ fn is_placeholder_or_benign_min_with_opts(
         return true;
     }
     let (_, is_structured) = strip_known_secret_prefix(trimmed);
-    let is_closed_angle_placeholder = trimmed.starts_with('<')
-        && trimmed.ends_with('>')
-        && trimmed.len() >= 3
-        && {
-            let inner = &trimmed[1..trimmed.len() - 1];
-            let has_upper = inner.chars().any(|c| c.is_ascii_uppercase());
-            let has_lower = inner.chars().any(|c| c.is_ascii_lowercase());
-            let has_digit = inner.chars().any(|c| c.is_ascii_digit());
-            let simple_label = inner
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '));
-            let looks_like_real_secret = (has_upper && has_lower && has_digit)
-                || is_high_entropy_alpha_token(inner)
-                || has_residual_real_secret_material(inner, is_structured);
-            simple_label && !looks_like_real_secret
-        };
+    let is_closed_angle_placeholder = is_safe_angle_placeholder(trimmed);
     let is_clean_rel_path = (trimmed.starts_with("./")
         || trimmed.starts_with("../")
         || trimmed.starts_with("~/"))
@@ -578,8 +584,6 @@ fn is_placeholder_or_benign_min_with_opts(
         "•••",
     ] {
         if lower.contains(needle) {
-            // Do NOT blindly suppress if genuine high-entropy secret material remains after removing
-            // the placeholder token (prevents appending `dummy`/`example` to bypass DLP).
             if has_residual_real_secret_material(trimmed, is_structured) {
                 has_residual_secret = true;
                 break;
@@ -995,7 +999,6 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
         }
     }
 
-    // Prioritize specific rules (CAGE-010/011) over generic CAGE-012 on overlapping spans
     let prio = |id: &str| match id {
         "CAGE-010" => 0u8,
         "CAGE-011" => 1u8,

@@ -89,17 +89,6 @@ pub(super) fn canonical_project_key(project_path: &str) -> String {
         .to_string()
 }
 
-/// Look up a recently harvested candidate's suggested Markdown line (covers both deterministic & AI harvest runs).
-pub fn lookup_cached_candidate_line(candidate_id: &str) -> Option<String> {
-    let path = state_store_path()?;
-    with_state_file_lock(&path, || {
-        let store = load_state_in(&path);
-        Ok(store.cached_lines.get(candidate_id).cloned())
-    })
-    .ok()
-    .flatten()
-}
-
 pub fn lookup_cached_candidate_line_for_project(
     project_path: &str,
     candidate_id: &str,

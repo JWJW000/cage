@@ -298,7 +298,6 @@ fn decode_utf16_if_applicable(bytes: &[u8]) -> Option<String> {
             .collect();
         return Some(String::from_utf16_lossy(&units));
     }
-    // Heuristic for BOM-less UTF-16LE/BE ASCII-heavy text (e.g. Windows UTF-16 JSON/config)
     let even_sample_len = bytes.len().min(512) & !1;
     let sample = &bytes[..even_sample_len];
     if sample.len() >= 8 {
@@ -357,24 +356,25 @@ pub(super) fn scan_blob_bytes_for_secrets(
     if is_media_or_archive_extension(rel) {
         return;
     }
-    // Extract printable ASCII runs (>= 16 chars) across NUL/binary bytes to defeat NUL-byte smuggling
     let mut extracted = String::new();
+    let flush_run = |buf: &mut String, out: &mut String| {
+        if buf.trim().len() >= 16 {
+            out.push_str(buf);
+            out.push('\n');
+        }
+        buf.clear();
+    };
+    let is_printable_ascii = |b: u8| (0x20..=0x7E).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t');
+
     let mut run = String::new();
     for &b in bytes {
-        if (0x20..=0x7E).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t') {
+        if is_printable_ascii(b) {
             run.push(b as char);
         } else {
-            if run.trim().len() >= 16 {
-                extracted.push_str(&run);
-                extracted.push('\n');
-            }
-            run.clear();
+            flush_run(&mut run, &mut extracted);
         }
     }
-    if run.trim().len() >= 16 {
-        extracted.push_str(&run);
-        extracted.push('\n');
-    }
+    flush_run(&mut run, &mut extracted);
     for offset in 0..=1usize {
         if bytes.len() <= offset + 1 {
             continue;
@@ -388,23 +388,13 @@ pub(super) fn scan_blob_bytes_for_secrets(
                 } else {
                     (pair[1], pair[0])
                 };
-                if zero_b == 0
-                    && ((0x20..=0x7E).contains(&ascii_b)
-                        || matches!(ascii_b, b'\n' | b'\r' | b'\t'))
-                {
+                if zero_b == 0 && is_printable_ascii(ascii_b) {
                     u16_run.push(ascii_b as char);
                 } else {
-                    if u16_run.trim().len() >= 16 {
-                        extracted.push_str(&u16_run);
-                        extracted.push('\n');
-                    }
-                    u16_run.clear();
+                    flush_run(&mut u16_run, &mut extracted);
                 }
             }
-            if u16_run.trim().len() >= 16 {
-                extracted.push_str(&u16_run);
-                extracted.push('\n');
-            }
+            flush_run(&mut u16_run, &mut extracted);
         }
     }
     if !extracted.is_empty() {

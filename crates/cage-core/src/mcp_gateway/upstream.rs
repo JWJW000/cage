@@ -275,8 +275,6 @@ impl PersistentStdioClient {
             "method": "notifications/initialized"
         }));
 
-        // Paginate `tools/list` via `nextCursor` (up to 10 pages) and reuse `mcp_security::parse_tools_from_result`
-        // so Gateway schema hashing and poisoning checks match `mcp_security::probe_stdio` 100% identically!
         let mut snapshots: Vec<McpToolInfo> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors: HashSet<String> = HashSet::new();

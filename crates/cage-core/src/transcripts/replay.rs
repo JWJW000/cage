@@ -1174,8 +1174,8 @@ fn replay_cursor_session(
 }
 
 /// Replay a session turn-by-turn with cost & cache-waste forensics.
-/// `session_ref` may be a canonical ID (`claude:<id>`, `codex:<id>`, `opencode:<id>`),
-/// a bare session UUID/prefix, or a direct transcript file path.
+/// `session_ref` may be a canonical ID (`claude:<id>`, `codex:<id>`, `gemini:<id>`,
+/// `opencode:<id>`, `cursor:<id>`), a bare session UUID/prefix, or a direct transcript file path.
 pub fn replay_session_transcript(
     session_ref: &str,
     redact: bool,

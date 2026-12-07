@@ -758,7 +758,7 @@ impl GatewayRuntime {
                 expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
             };
             let approved = if self.interactive_approval {
-                let timeout = Duration::from_secs(timeout_secs) + Duration::from_millis(750);
+                let timeout = crate::approval::approval_client_timeout(timeout_secs);
                 let resp = match self.approval_sock_override.as_deref() {
                     Some(sp) => crate::approval::request_interactive_approval_at(sp, &req, timeout),
                     None => crate::approval::request_interactive_approval(&req, timeout),

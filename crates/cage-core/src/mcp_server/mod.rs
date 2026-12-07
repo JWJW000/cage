@@ -534,85 +534,242 @@ pub(super) fn optional_u64_clamped(
     }
 }
 
-fn enforce_mcp_server_policy(tool_name: &str, args: &Value) -> Result<()> {
-    let policy_cwd = args
-        .get("project_path")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::current_dir().ok());
-    let cfg = crate::config::load_config();
-    let repo_policy = policy_cwd
-        .as_deref()
-        .and_then(|dir| crate::policy::load_effective_policy_for_cwd_with_cfg(dir, &cfg));
+fn tool_accepts_project_path(tool_name: &str, args: &Value) -> bool {
+    match tool_name {
+        "list_projects" | "search_past_sessions" | "get_tool_trace_summary" => false,
+        "manage_memory_state_and_undo" => matches!(
+            args.get("action").and_then(|v| v.as_str()).map(str::trim),
+            Some("list_undo")
+        ),
+        "get_session_handoff" => args
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none(),
+        _ => true,
+    }
+}
 
-    if let Some((_, ref eff, _)) = repo_policy {
-        if eff.has_mcp_server_allowlist()
-            && !eff.allowed_mcp_servers.iter().any(|s| {
-                let t = s.trim();
-                t == "*" || t.eq_ignore_ascii_case("cage")
-            })
+fn push_unique_policy_dir(
+    dirs: &mut Vec<std::path::PathBuf>,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    dir: std::path::PathBuf,
+) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    if seen.insert(key) {
+        dirs.push(dir);
+    }
+}
+
+fn collect_mcp_policy_dirs(
+    tool_name: &str,
+    args: &Value,
+    current_dir: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(cwd) = current_dir {
+        push_unique_policy_dir(&mut dirs, &mut seen, cwd.to_path_buf());
+    }
+
+    let project_path = if tool_accepts_project_path(tool_name, args) {
+        args.get("project_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+    } else {
+        None
+    };
+
+    if let Some(ref proj) = project_path {
+        push_unique_policy_dir(&mut dirs, &mut seen, proj.clone());
+    }
+
+    let nested_target_key = match tool_name {
+        "edit_project_memory_line" | "remove_project_memory_line" => Some("source_path"),
+        "promote_project_memory" | "curate_memory_candidates" => Some("target_rel_path"),
+        "sync_project_rules" => Some("canonical_rel_path"),
+        _ => None,
+    };
+    if let Some(key) = nested_target_key {
+        if let Some(raw) = args
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            return Err(CageError::SafetyBlocked(
-                "仓库 .cage.toml MCP 服务器白名单未放行内置服务器 `cage`".into(),
-            ));
+            let p = std::path::Path::new(raw);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else if let Some(ref proj) = project_path {
+                proj.join(p)
+            } else {
+                p.to_path_buf()
+            };
+            if let Some(parent) = dispatch_memory::deepest_existing_parent_dir(&full) {
+                push_unique_policy_dir(&mut dirs, &mut seen, parent);
+            }
+        }
+    }
+
+    if tool_name == "manage_memory_state_and_undo"
+        && matches!(
+            args.get("action").and_then(|v| v.as_str()).map(str::trim),
+            Some("undo")
+        )
+    {
+        if let Some(uid) = args
+            .get("undo_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(entry) = crate::memory_fix::find_undo_entry_by_id(uid) {
+                if !entry.project_path.trim().is_empty() {
+                    push_unique_policy_dir(
+                        &mut dirs,
+                        &mut seen,
+                        std::path::PathBuf::from(&entry.project_path),
+                    );
+                }
+                for f in &entry.files {
+                    if let Some(parent) =
+                        dispatch_memory::deepest_existing_parent_dir(std::path::Path::new(&f.target_path))
+                    {
+                        push_unique_policy_dir(&mut dirs, &mut seen, parent);
+                    }
+                }
+            }
+        }
+    }
+
+    dirs
+}
+
+fn enforce_mcp_server_policy_with_cwd(
+    tool_name: &str,
+    args: &Value,
+    current_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    let policy_dirs = collect_mcp_policy_dirs(tool_name, args, current_dir);
+    let cfg = crate::config::load_config();
+
+    let mut loaded_policies = Vec::new();
+    for dir in &policy_dirs {
+        if let Some((_, eff, _)) = crate::policy::load_effective_policy_for_cwd_with_cfg(dir, &cfg) {
+            if eff.has_mcp_server_allowlist()
+                && !eff.allowed_mcp_servers.iter().any(|s| {
+                    let t = s.trim();
+                    t == "*" || t.eq_ignore_ascii_case("cage")
+                })
+            {
+                return Err(CageError::SafetyBlocked(
+                    "仓库 .cage.toml MCP 服务器白名单未放行内置服务器 `cage`".into(),
+                ));
+            }
+            loaded_policies.push((dir.clone(), eff));
         }
     }
 
     let default_spec = crate::policy::RepoPolicySpec::default();
-    let eff_ref = repo_policy
-        .as_ref()
-        .map(|(_, eff, _)| eff)
-        .unwrap_or(&default_spec);
-    let rule_match =
-        crate::policy::evaluate_mcp_tool_rule_for_spec("cage", tool_name, &cfg.mcp_tool_rules, eff_ref);
-    match rule_match.action {
-        crate::policy::McpToolRuleAction::Allow => Ok(()),
-        crate::policy::McpToolRuleAction::Deny => Err(CageError::SafetyBlocked(format!(
-            "MCP 工具规则拒绝调用 `cage/{tool_name}`（{}）",
-            rule_match.matched_rule.as_deref().unwrap_or("policy")
-        ))),
-        crate::policy::McpToolRuleAction::Approve => {
-            let now = chrono::Utc::now();
-            let timeout_secs = cfg.approval_timeout_secs.clamp(5, 120);
-            let cwd_str = policy_cwd.as_ref().map(|p| p.display().to_string());
-            let project_name = policy_cwd
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("cage")
-                .to_string();
-            let req = crate::approval::PendingApprovalRequest {
-                request_id: crate::approval::generate_request_id(),
-                agent: "MCP Server".into(),
-                project: project_name,
-                cwd: cwd_str,
-                tool_name: format!("cage/{tool_name}"),
-                summary: format!("请求调用内置 MCP 工具 `cage/{tool_name}`"),
-                rule_verdict: Some(format!(
-                    "命中 MCP 工具审批规则 · {}",
+    let mut approve_hit: Option<(Option<std::path::PathBuf>, Option<String>)> = None;
+
+    if loaded_policies.is_empty() {
+        let rule_match = crate::policy::evaluate_mcp_tool_rule_for_spec(
+            "cage",
+            tool_name,
+            &cfg.mcp_tool_rules,
+            &default_spec,
+        );
+        match rule_match.action {
+            crate::policy::McpToolRuleAction::Allow => {}
+            crate::policy::McpToolRuleAction::Deny => {
+                return Err(CageError::SafetyBlocked(format!(
+                    "MCP 工具规则拒绝调用 `cage/{tool_name}`（{}）",
                     rule_match.matched_rule.as_deref().unwrap_or("policy")
-                )),
-                created_at: now,
-                expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
-            };
-            let approved = matches!(
-                crate::approval::request_interactive_approval(
-                    &req,
-                    std::time::Duration::from_secs(timeout_secs),
-                ),
-                Ok(Some(r)) if r.decision == crate::approval::ApprovalDecision::Allow
+                )));
+            }
+            crate::policy::McpToolRuleAction::Approve => {
+                approve_hit = Some((policy_dirs.first().cloned(), rule_match.matched_rule));
+            }
+        }
+    } else {
+        for (dir, eff) in &loaded_policies {
+            let rule_match = crate::policy::evaluate_mcp_tool_rule_for_spec(
+                "cage",
+                tool_name,
+                &cfg.mcp_tool_rules,
+                eff,
             );
-            if approved {
-                Ok(())
-            } else {
-                Err(CageError::SafetyBlocked(format!(
-                    "MCP 工具审批规则阻断调用 `cage/{tool_name}`：未获得桌面端审批"
-                )))
+            match rule_match.action {
+                crate::policy::McpToolRuleAction::Allow => {}
+                crate::policy::McpToolRuleAction::Deny => {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "MCP 工具规则拒绝调用 `cage/{tool_name}`（{}）",
+                        rule_match.matched_rule.as_deref().unwrap_or("policy")
+                    )));
+                }
+                crate::policy::McpToolRuleAction::Approve => {
+                    if approve_hit.is_none() {
+                        approve_hit = Some((Some(dir.clone()), rule_match.matched_rule));
+                    }
+                }
             }
         }
     }
+
+    let Some((approve_cwd, matched_rule)) = approve_hit else {
+        return Ok(());
+    };
+
+    let now = chrono::Utc::now();
+    let timeout_secs = cfg.approval_timeout_secs.clamp(5, 120);
+    let cwd_str = approve_cwd.as_ref().map(|p| p.display().to_string());
+    let project_name = approve_cwd
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("cage")
+        .to_string();
+    let req = crate::approval::PendingApprovalRequest {
+        request_id: crate::approval::generate_request_id(),
+        agent: "MCP Server".into(),
+        project: project_name,
+        cwd: cwd_str,
+        tool_name: format!("cage/{tool_name}"),
+        summary: format!("请求调用内置 MCP 工具 `cage/{tool_name}`"),
+        rule_verdict: Some(format!(
+            "命中 MCP 工具审批规则 · {}",
+            matched_rule.as_deref().unwrap_or("policy")
+        )),
+        created_at: now,
+        expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
+    };
+    let approved = matches!(
+        crate::approval::request_interactive_approval(
+            &req,
+            std::time::Duration::from_secs(timeout_secs),
+        ),
+        Ok(Some(r)) if r.decision == crate::approval::ApprovalDecision::Allow
+    );
+    if approved {
+        Ok(())
+    } else {
+        Err(CageError::SafetyBlocked(format!(
+            "MCP 工具审批规则阻断调用 `cage/{tool_name}`：未获得桌面端审批"
+        )))
+    }
+}
+
+fn enforce_mcp_server_policy(tool_name: &str, args: &Value) -> Result<()> {
+    let cwd = std::env::current_dir().ok();
+    enforce_mcp_server_policy_with_cwd(tool_name, args, cwd.as_deref())
 }
 
 

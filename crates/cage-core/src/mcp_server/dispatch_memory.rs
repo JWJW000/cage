@@ -47,7 +47,7 @@ fn check_single_policy_for_write(
     Ok(())
 }
 
-fn deepest_existing_parent_dir(path: &Path) -> Option<PathBuf> {
+pub(super) fn deepest_existing_parent_dir(path: &Path) -> Option<PathBuf> {
     let mut cur = path.parent()?;
     loop {
         if let Ok(meta) = std::fs::symlink_metadata(cur) {

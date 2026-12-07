@@ -536,3 +536,71 @@
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn phase25_mcp_server_blocks_decoy_project_path_and_nested_source_policy() {
+        let root = std::env::temp_dir().join(format!("cage_mcp_srv_p25_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let restricted = root.join("restricted_cwd");
+        let decoy = root.join("decoy_tmp");
+        let nested_deny = root.join("repo/packages/sec");
+        fs::create_dir_all(&restricted).unwrap();
+        fs::create_dir_all(&decoy).unwrap();
+        fs::create_dir_all(&nested_deny).unwrap();
+        fs::write(
+            restricted.join(".cage.toml"),
+            "allowed_mcp_servers = [\"github\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            nested_deny.join(".cage.toml"),
+            "mcp_tool_rules = [\"deny:cage::edit_project_memory_line\"]\n",
+        )
+        .unwrap();
+        fs::write(nested_deny.join("CLAUDE.md"), "# Sec\n- rule\n").unwrap();
+
+        for (tool, args) in [
+            ("list_projects", json!({ "project_path": decoy.display().to_string() })),
+            (
+                "search_past_sessions",
+                json!({ "query": "auth", "project_path": decoy.display().to_string() }),
+            ),
+            (
+                "get_tool_trace_summary",
+                json!({ "project_path": decoy.display().to_string() }),
+            ),
+            (
+                "get_worktree_collisions",
+                json!({ "project_path": decoy.display().to_string() }),
+            ),
+            (
+                "get_session_handoff",
+                json!({ "session_id": "s1", "project_path": decoy.display().to_string() }),
+            ),
+        ] {
+            let err = enforce_mcp_server_policy_with_cwd(tool, &args, Some(&restricted)).unwrap_err();
+            assert!(
+                matches!(err, CageError::SafetyBlocked(_)),
+                "decoy project_path must not bypass cwd policy for {tool}: {err:?}"
+            );
+        }
+
+        let nested_err = enforce_mcp_server_policy_with_cwd(
+            "edit_project_memory_line",
+            &json!({
+                "project_path": root.join("repo").display().to_string(),
+                "source_path": nested_deny.join("CLAUDE.md").display().to_string(),
+                "line_number": 2,
+                "new_line": "- changed",
+                "dry_run": true
+            }),
+            Some(&decoy),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(nested_err, CageError::SafetyBlocked(_)),
+            "nested source_path mcp_tool_rules must block even dry_run: {nested_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }

@@ -3379,3 +3379,61 @@ fn phase24_guard_blocks_double_quoted_sub_env_s_heredoc_cd_hop_grep_cred_dirs_an
     assert_eq!(v_pol.rule_id.as_deref(), Some("REPO-POLICY-WRITE"));
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase25_dlp_url_port_at_and_leading_slash_secrets_and_hook_status_nofollow() {
+    for benign in [
+        "curl http://127.0.0.1:3000/users/alice@example.com",
+        "curl https://localhost:8080/api/@scope/pkg",
+        "curl https://api.example.com:443?email=alice@example.com",
+        "api_key=\"/etc/secrets/key.pem\"",
+        "api_key=\"/Users/alice/app2/key.pem\"",
+        "api_key=\"/var/run/secrets/kubernetes.io/serviceaccount/token\"",
+    ] {
+        let hits = scan_secret_dlp_hits(benign);
+        assert!(hits.is_empty(), "false positive on benign `{benign}`: {hits:?}");
+    }
+
+    let db_cred = ["postgres://admin:", "S3cr3tPass!", "@db.internal:5432/app"].concat();
+    assert!(
+        scan_secret_dlp_hits(&db_cred).iter().any(|h| h.rule_id == "CAGE-012"),
+        "real URI password must still be detected"
+    );
+
+    let aws_slash = [
+        "aws_secret_access_key=\"/",
+        "aBcDeF1234567890",
+        "/gHiJkLmNoPqRsTuVwXyZ01\"",
+    ]
+    .concat();
+    let tmp_secret = ["api_key=\"/tmp/", "aBcDeFgH1234567890", "\""].concat();
+    for secret_sample in [&aws_slash, &tmp_secret] {
+        let hits = scan_secret_dlp_hits(secret_sample);
+        assert!(
+            hits.iter().any(|h| h.rule_id == "CAGE-012"),
+            "leading-slash secret must be caught: {secret_sample}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let fake_home = std::env::temp_dir().join(format!("cage_hook_nofollow_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fake_home);
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        let outside = fake_home.join("outside.json");
+        fs::write(
+            &outside,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"cage guard hook"}]}]}}"#,
+        )
+        .unwrap();
+        symlink(&outside, fake_home.join(".claude/settings.json")).unwrap();
+
+        let hooks = super::install::list_agent_hooks_in(&fake_home);
+        let claude = hooks.iter().find(|h| h.agent_id == "claude").unwrap();
+        assert!(!claude.config_exists, "symlinked settings.json must not report config_exists=true");
+        assert!(!claude.installed, "symlinked settings.json must not be read by list_agent_hooks_in");
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+}

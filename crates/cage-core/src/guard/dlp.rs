@@ -285,32 +285,73 @@ pub(super) fn is_placeholder_or_benign(token: &str, require_complexity: bool) ->
     is_placeholder_or_benign_min(token, require_complexity, 8)
 }
 
+fn segment_looks_like_secret(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if has_residual_real_secret_material(seg, false) {
+        return true;
+    }
+    if !seg.contains('.') && seg.len() >= 12 {
+        let has_upper = seg.chars().any(|c| c.is_ascii_uppercase());
+        let has_lower = seg.chars().any(|c| c.is_ascii_lowercase());
+        let has_digit = seg.chars().any(|c| c.is_ascii_digit());
+        let distinct: HashSet<char> = seg.chars().collect();
+        if has_upper && has_lower && has_digit && distinct.len() >= 8 && alnum_class_transitions(seg) >= 6 {
+            return true;
+        }
+    }
+    false
+}
+
 fn looks_like_unix_path(s: &str) -> bool {
     if !s.starts_with('/') || s.contains('+') || s.contains('=') {
         return false;
     }
-    if s.matches('/').count() >= 2 {
-        return true;
+    let Some(first) = s.split('/').nth(1) else {
+        return false;
+    };
+    let known_root = matches!(
+        first,
+        "tmp"
+            | "var"
+            | "etc"
+            | "usr"
+            | "opt"
+            | "bin"
+            | "dev"
+            | "home"
+            | "Users"
+            | "private"
+            | "System"
+            | "Library"
+            | "Applications"
+            | "Volumes"
+            | "run"
+            | "srv"
+            | "mnt"
+            | "root"
+            | "proc"
+            | "sys"
+            | "sbin"
+            | "lib"
+            | "lib64"
+            | "nix"
+            | "snap"
+            | "app"
+            | "workspace"
+            | "data"
+            | "config"
+            | "secrets"
+            | "keys"
+            | "certs"
+            | "ssl"
+            | "tls"
+    );
+    if !known_root {
+        return false;
     }
-    matches!(
-        s.split('/').nth(1),
-        Some(
-            "tmp"
-                | "var"
-                | "etc"
-                | "usr"
-                | "opt"
-                | "bin"
-                | "dev"
-                | "home"
-                | "Users"
-                | "private"
-                | "System"
-                | "Library"
-                | "Applications"
-                | "Volumes"
-        )
-    )
+    !s.split('/').skip(1).any(segment_looks_like_secret)
 }
 
 fn is_pure_env_var_ref(s: &str) -> bool {
@@ -558,7 +599,7 @@ const DLP_PATTERNS: [&str; 17] = [
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\r\\n|\\n|\\r|\r?\n|\s)+(?:Proc-Type:\s*[^\r\n]+|DEK-Info:\s*[^\r\n]+|[A-Za-z0-9+/=]{16,}))*", // cage-allow-secret
     r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
     r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#,
-    r#"(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@\s"']{4,})@"#,
+    r#"(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@/\s"'?#]{4,})@"#,
     r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*(?:\\?["'])?([^\s"';,)\]&()\[\\]{6,})(?:\\?["'])?"#,
     r#"(?i)(?:^|[^A-Za-z0-9])(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?access[_-]?keys?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|github[_-]?tokens?|gitlab[_-]?tokens?|npm[_-]?tokens?|refresh[_-]?tokens?|session[_-]?tokens?|\btokens?)\b(?:\\?["'])?\s*[:=]\s*((?:\\?["'])?)(?:\s*(?:Bearer|Basic)\s+)?([^\s"';,)\]&()\[\\]{16,})((?:\\?["'])?)"#,
 ];

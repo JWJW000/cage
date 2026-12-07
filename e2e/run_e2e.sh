@@ -245,6 +245,7 @@ for t in "${UNIQUE_TIERS[@]}"; do
         "e2e.tests.test_tier5_phase23_hardening"
         "e2e.tests.test_tier5_phase24_hardening"
         "e2e.tests.test_tier5_phase25_hardening"
+        "e2e.tests.test_tier5_phase26_hardening"
       )
       ;;
   esac

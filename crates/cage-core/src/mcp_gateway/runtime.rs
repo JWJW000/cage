@@ -1,12 +1,12 @@
 use super::catalog::{
-    builtin_cage_catalog_server, collect_upstream_specs, is_self_gateway_spec,
-    redact_json_value_in_place, scan_json_value_dlp_hits,
+    builtin_cage_catalog_server, catalog_server_matches_spec, collect_upstream_specs,
+    is_self_gateway_spec, redact_json_value_in_place, scan_json_value_dlp_hits,
 };
 use super::upstream::{PersistentHttpClient, PersistentStdioClient, UpstreamClient};
 use super::{
-    default_gateway_catalog_path, load_gateway_catalog_at, save_gateway_catalog_at,
-    GatewayCatalogServer, GatewayCatalogStore, GatewayCatalogTool, GatewaySecurityPolicy,
-    GATEWAY_PROTOCOL_VERSION, TOOL_CALL_TIMEOUT_SECS,
+    default_gateway_catalog_path, load_gateway_catalog_at, remove_gateway_catalog_server_at,
+    upsert_gateway_catalog_server_at, GatewayCatalogServer, GatewayCatalogStore,
+    GatewayCatalogTool, GatewaySecurityPolicy, GATEWAY_PROTOCOL_VERSION, TOOL_CALL_TIMEOUT_SECS,
 };
 use crate::audit::Severity;
 use crate::guard::{
@@ -168,7 +168,7 @@ impl GatewayRuntime {
             k == "cage"
                 || specs
                     .get(k)
-                    .is_some_and(|s| s.source_id.eq_ignore_ascii_case(&srv.source_id))
+                    .is_some_and(|s| catalog_server_matches_spec(srv, s))
         });
         Self {
             specs,
@@ -295,7 +295,7 @@ impl GatewayRuntime {
         if self.catalog.servers.remove(server_key).is_some() {
             self.catalog.updated_at = Some(Utc::now());
             if let Some(ref cp) = self.catalog_path {
-                let _ = save_gateway_catalog_at(cp, &self.catalog);
+                let _ = remove_gateway_catalog_server_at(cp, server_key);
             }
         }
     }
@@ -330,17 +330,19 @@ impl GatewayRuntime {
             self.evict_tampered_catalog_entry(server_key);
         } else {
             let cat_entry = client.catalog().clone();
-            self.catalog.servers.insert(server_key.to_string(), cat_entry);
+            self.catalog
+                .servers
+                .insert(server_key.to_string(), cat_entry.clone());
             self.catalog.updated_at = Some(Utc::now());
             if let Some(ref cp) = self.catalog_path {
-                let _ = save_gateway_catalog_at(cp, &self.catalog);
+                let _ = upsert_gateway_catalog_server_at(cp, server_key, cat_entry);
             }
         }
         self.pool.insert(server_key.to_string(), client);
         Ok(())
     }
 
-    fn handle_search_tools(&self, args: &Value) -> std::result::Result<String, String> {
+    pub(super) fn handle_search_tools(&self, args: &Value) -> std::result::Result<String, String> {
         let query = args
             .get("query")
             .and_then(|v| v.as_str())

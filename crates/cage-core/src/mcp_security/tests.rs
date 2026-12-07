@@ -958,3 +958,54 @@ fn phase18_mcp_security_stealth_emoji_meta_pin_and_untrusted_env_hardening() {
         meta_tools[0].risk_findings
     );
 }
+
+#[test]
+fn phase27_diff_mcp_pin_unreachable_server_does_not_report_false_removals() {
+    let base = std::env::temp_dir().join(format!("cage_pin_diff_p27_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::write(
+        home.join(".codex/config.toml"),
+        "[mcp_servers.offline_srv]\ncommand = \"/nonexistent/cage-unreachable-mcp-bin\"\nargs = []\n",
+    )
+    .unwrap();
+
+    let store_path = base.join("mcp-pins.json");
+    let mut tool_hashes = BTreeMap::new();
+    tool_hashes.insert("read_db".to_string(), "abc123".to_string());
+    let mut pins = BTreeMap::new();
+    pins.insert(
+        "codex::offline_srv".to_string(),
+        McpPinRecord {
+            server_name: "offline_srv".into(),
+            source_id: "codex".into(),
+            scope_path: None,
+            pinned_at: chrono::Utc::now(),
+            schema_bundle_sha256: "bundle_sha_123".into(),
+            tool_hashes,
+            instructions: Some("Pinned instructions".into()),
+            tool_snapshots: BTreeMap::new(),
+        },
+    );
+    let store = McpPinStore { version: 1, pins };
+    fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+
+    let diff = diff_mcp_pin_in(
+        Some(&home),
+        None,
+        "offline_srv",
+        Some("codex"),
+        Duration::from_secs(2),
+        Some(&store_path),
+    )
+    .unwrap();
+    assert!(!diff.reachable);
+    assert!(diff.removed_tools.is_empty());
+    assert!(diff.added_tools.is_empty());
+    assert!(diff.changed_tools.is_empty());
+    assert!(!diff.instructions_changed);
+    assert_eq!(diff.pinned_sha256.as_deref(), Some("bundle_sha_123"));
+
+    let _ = fs::remove_dir_all(&base);
+}

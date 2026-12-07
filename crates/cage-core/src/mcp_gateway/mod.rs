@@ -59,6 +59,8 @@ pub struct GatewayCatalogServer {
     pub server_name: String,
     pub source_id: String,
     pub source_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_path: Option<String>,
     pub transport: String,
     #[serde(default)]
     pub instructions: Option<String>,
@@ -194,6 +196,45 @@ pub fn load_gateway_catalog_at(path: &Path) -> GatewayCatalogStore {
 pub fn save_gateway_catalog_at(path: &Path, store: &GatewayCatalogStore) -> Result<()> {
     let body = format!("{}\n", serde_json::to_string_pretty(store)?);
     crate::config::write_private_atomic_file(path, body.as_bytes())
+}
+
+pub(super) fn acquire_gateway_catalog_lock(path: &Path) -> Result<crate::system::AdvisoryFileLock> {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mcp-gateway-catalog.json");
+    let lock_path = path.with_file_name(format!("{fname}.lock"));
+    crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)
+}
+
+pub(super) fn upsert_gateway_catalog_server_at(
+    path: &Path,
+    key: &str,
+    entry: GatewayCatalogServer,
+) -> Result<()> {
+    if key == "cage" {
+        return Ok(());
+    }
+    let _lock = acquire_gateway_catalog_lock(path)?;
+    let mut store = load_gateway_catalog_at(path);
+    store.servers.remove("cage");
+    store.servers.insert(key.to_string(), entry);
+    store.updated_at = Some(Utc::now());
+    save_gateway_catalog_at(path, &store)
+}
+
+pub(super) fn remove_gateway_catalog_server_at(path: &Path, key: &str) -> Result<()> {
+    if key == "cage" {
+        return Ok(());
+    }
+    let _lock = acquire_gateway_catalog_lock(path)?;
+    let mut store = load_gateway_catalog_at(path);
+    store.servers.remove("cage");
+    if store.servers.remove(key).is_some() {
+        store.updated_at = Some(Utc::now());
+        save_gateway_catalog_at(path, &store)?;
+    }
+    Ok(())
 }
 
 

@@ -1,6 +1,6 @@
 use super::{
-    default_gateway_catalog_path, default_gateway_vault_path, load_gateway_catalog_at,
-    load_gateway_vault_at, save_gateway_catalog_at, GatewayCatalogServer,
+    acquire_gateway_catalog_lock, default_gateway_catalog_path, default_gateway_vault_path,
+    load_gateway_catalog_at, load_gateway_vault_at, save_gateway_catalog_at, GatewayCatalogServer,
     GatewayCatalogTool, GatewayServerSummary, McpGatewayStatus, GATEWAY_META_TOKENS_EST,
 };
 use crate::audit::Severity;
@@ -26,6 +26,27 @@ pub(crate) fn is_self_gateway_spec(spec: &McpServerSpec) -> bool {
     let cmd_line = format!("{} {}", spec.command.as_deref().unwrap_or(""), spec.args.join(" "))
         .to_ascii_lowercase();
     cmd_line.contains("mcp gateway")
+}
+
+fn canonical_scope_opt(scope: Option<&str>) -> Option<String> {
+    let s = scope.map(str::trim).filter(|s| !s.is_empty())?;
+    let p = Path::new(s);
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    Some(canon.display().to_string())
+}
+
+pub(super) fn catalog_server_matches_spec(srv: &GatewayCatalogServer, spec: &McpServerSpec) -> bool {
+    if !spec.source_id.eq_ignore_ascii_case(&srv.source_id) {
+        return false;
+    }
+    if is_project_scoped_source_id(&spec.source_id)
+        || spec.project_path.is_some()
+        || srv.scope_path.is_some()
+    {
+        return canonical_scope_opt(spec.project_path.as_deref())
+            == canonical_scope_opt(srv.scope_path.as_deref());
+    }
+    true
 }
 
 fn is_project_scoped_source_id(source_id: &str) -> bool {
@@ -168,6 +189,7 @@ pub(super) fn builtin_cage_catalog_server() -> GatewayCatalogServer {
         server_name: "cage".into(),
         source_id: "builtin".into(),
         source_label: "Cage Built-in".into(),
+        scope_path: None,
         transport: "in-process".into(),
         instructions: Some(
             "Built-in Cage architecture graph, verified project memory, diff impact, worktree collisions, and past-session search.".into(),
@@ -426,6 +448,7 @@ pub(super) fn catalog_server_from_probe(probe: &McpProbeResult) -> GatewayCatalo
         server_name: probe.server_name.clone(),
         source_id: probe.source_id.clone(),
         source_label: probe.source.clone(),
+        scope_path: probe.scope_path.clone(),
         transport: probe.transport.clone(),
         instructions: probe.instructions.clone(),
         has_critical_instructions_poisoning: instr_crit,
@@ -478,23 +501,27 @@ pub(crate) fn refresh_gateway_catalog_in(
             .collect()
     });
 
-    let mut store = load_gateway_catalog_at(catalog_path);
-    for p in &probes {
-        let key = p.server_name.to_ascii_lowercase();
-        if matches!(
-            p.pin_status,
-            McpPinStatus::Tampered { .. } | McpPinStatus::PinStoreCorrupted { .. }
-        ) {
-            store.servers.remove(&key);
-            continue;
+    {
+        let _lock = acquire_gateway_catalog_lock(catalog_path)?;
+        let mut store = load_gateway_catalog_at(catalog_path);
+        store.servers.remove("cage");
+        for p in &probes {
+            let key = p.server_name.to_ascii_lowercase();
+            if matches!(
+                p.pin_status,
+                McpPinStatus::Tampered { .. } | McpPinStatus::PinStoreCorrupted { .. }
+            ) {
+                store.servers.remove(&key);
+                continue;
+            }
+            if p.reachable {
+                let entry = catalog_server_from_probe(p);
+                store.servers.insert(key, entry);
+            }
         }
-        if p.reachable {
-            let entry = catalog_server_from_probe(p);
-            store.servers.insert(key, entry);
-        }
+        store.updated_at = Some(Utc::now());
+        save_gateway_catalog_at(catalog_path, &store)?;
     }
-    store.updated_at = Some(Utc::now());
-    save_gateway_catalog_at(catalog_path, &store)?;
 
     Ok(compute_gateway_status_in(
         home,
@@ -540,7 +567,11 @@ pub(crate) fn compute_gateway_status_in(
 
     for spec in &specs {
         let key = spec.name.to_ascii_lowercase();
-        if let Some(c) = store.servers.get(&key) {
+        if let Some(c) = store
+            .servers
+            .get(&key)
+            .filter(|c| catalog_server_matches_spec(c, spec))
+        {
             cached_count += 1;
             total_tools += c.tools.len();
             raw_tokens = raw_tokens.saturating_add(c.estimated_tokens);
@@ -602,7 +633,7 @@ pub(crate) fn compute_gateway_status_in(
 
     let registered_agent_ids: HashSet<String> = targets
         .iter()
-        .filter(|t| t.registered)
+        .filter(|t| t.registered && t.enabled)
         .map(|t| t.agent_id.to_ascii_lowercase())
         .collect();
     let mut duplicate_direct_servers: Vec<String> = Vec::new();

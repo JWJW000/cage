@@ -72,16 +72,24 @@ pub(super) fn pattern_matches_rel_single(raw_pattern: &str, rel: &str) -> bool {
 
 fn pattern_matches_rel_plain(p: &str, rel: &str) -> bool {
     if p.contains('*') {
-        if p.contains('/') {
-            return crate::glob::glob_match_flat(
-                p,
-                rel,
-                crate::glob::GlobOptions::EXACT_STAR_ONLY,
-            );
+        let rel_segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if crate::glob::glob_match_path_segments(
+            p,
+            &rel_segs,
+            crate::glob::GlobOptions::EXACT_STAR_ONLY,
+        ) {
+            return true;
         }
-        let fname = rel.rsplit('/').next().unwrap_or(rel);
-        return crate::glob::glob_match_flat(p, rel, crate::glob::GlobOptions::EXACT_STAR_ONLY)
-            || crate::glob::glob_match_flat(p, fname, crate::glob::GlobOptions::EXACT_STAR_ONLY);
+        for len in 1..rel_segs.len() {
+            if crate::glob::glob_match_path_segments(
+                p,
+                &rel_segs[..len],
+                crate::glob::GlobOptions::EXACT_STAR_ONLY,
+            ) {
+                return true;
+            }
+        }
+        return false;
     }
     rel == p || rel.starts_with(&format!("{p}/"))
 }
@@ -263,7 +271,7 @@ pub fn apply_claudeignore_diet(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(libc::O_NOFOLLOW);
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             }
             let f = opts.open(&ignore_path)?;
             let fmeta = f.metadata()?;

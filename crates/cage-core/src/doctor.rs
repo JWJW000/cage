@@ -304,15 +304,37 @@ pub fn run_doctor_with_options(
                             }
                         }
                     }
-                    for entry in walkdir::WalkDir::new(&dir)
+                    let mut walker = walkdir::WalkDir::new(&dir)
                         .min_depth(1)
                         .max_depth(3)
                         .follow_links(false)
-                        .into_iter()
-                        .flatten()
-                        .take(512)
-                    {
+                        .into_iter();
+                    let mut visited = 0usize;
+                    while let Some(entry_res) = walker.next() {
+                        if visited >= 512 {
+                            break;
+                        }
+                        let Ok(entry) = entry_res else {
+                            continue;
+                        };
+                        visited += 1;
                         let fp = entry.path();
+                        if entry.depth() == 1 && entry.file_name() == "trash" {
+                            if let Ok(meta) = fs::symlink_metadata(fp) {
+                                let ft = meta.file_type();
+                                if ft.is_symlink() || !ft.is_dir() {
+                                    unsafe_entries += 1;
+                                } else if meta.permissions().mode() & 0o077 != 0 {
+                                    if fix && fchmod_nofollow(fp, true, 0o700) {
+                                        fixed_items += 1;
+                                    } else {
+                                        loose_items += 1;
+                                    }
+                                }
+                            }
+                            walker.skip_current_dir();
+                            continue;
+                        }
                         if let Ok(meta) = fs::symlink_metadata(fp) {
                             let ft = meta.file_type();
                             if ft.is_symlink() {
@@ -529,12 +551,20 @@ pub fn run_doctor_with_options(
 
     let mut gw_status = get_mcp_gateway_status(None);
     let mut gw_reg = get_mcp_gateway_clients_status();
-    let mut gw_registered = gw_reg.targets.iter().filter(|t| t.registered).count();
+    let mut gw_registered = gw_reg
+        .targets
+        .iter()
+        .filter(|t| t.registered && t.enabled)
+        .count();
     let mut gw_fixed = false;
     let gw_needs_reg = gw_status.upstream_server_count > 1 && gw_registered == 0;
     if gw_needs_reg && fix && register_gateway_multi("all", false).is_ok() {
         gw_reg = get_mcp_gateway_clients_status();
-        gw_registered = gw_reg.targets.iter().filter(|t| t.registered).count();
+        gw_registered = gw_reg
+            .targets
+            .iter()
+            .filter(|t| t.registered && t.enabled)
+            .count();
         if gw_registered > 0 {
             gw_fixed = true;
             fixed_count += 1;

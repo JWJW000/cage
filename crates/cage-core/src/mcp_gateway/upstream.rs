@@ -239,6 +239,7 @@ impl PersistentStdioClient {
                 server_name: spec.name.clone(),
                 source_id: spec.source_id.clone(),
                 source_label: spec.source.clone(),
+                scope_path: spec.project_path.clone(),
                 transport: spec.transport.clone(),
                 instructions: None,
                 has_critical_instructions_poisoning: false,
@@ -250,6 +251,11 @@ impl PersistentStdioClient {
             pin_status: McpPinStatus::Unpinned,
         };
 
+        let deadline = Instant::now() + timeout;
+        let init_rem = deadline.saturating_duration_since(Instant::now());
+        if init_rem.is_zero() {
+            return Err(format!("上游 MCP 连接 `{}` 超时", spec.name));
+        }
         let init_resp = client.rpc_call(
             "initialize",
             json!({
@@ -257,7 +263,7 @@ impl PersistentStdioClient {
                 "capabilities": {},
                 "clientInfo": { "name": "cage-gateway", "version": env!("CARGO_PKG_VERSION") }
             }),
-            timeout,
+            init_rem,
         )?;
         let instructions = init_resp
             .get("result")
@@ -275,11 +281,15 @@ impl PersistentStdioClient {
         let mut cursor: Option<String> = None;
         let mut seen_cursors: HashSet<String> = HashSet::new();
         for page in 0..10 {
+            let page_rem = deadline.saturating_duration_since(Instant::now());
+            if page_rem.is_zero() {
+                return Err(format!("上游 MCP `{}` 拉取工具列表超时", spec.name));
+            }
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let list_resp = client.rpc_call("tools/list", params, timeout)?;
+            let list_resp = client.rpc_call("tools/list", params, page_rem)?;
             let result = list_resp
                 .get("result")
                 .cloned()
@@ -350,6 +360,7 @@ impl PersistentStdioClient {
             server_name: spec.name.clone(),
             source_id: spec.source_id.clone(),
             source_label: spec.source.clone(),
+            scope_path: spec.project_path.clone(),
             transport: spec.transport.clone(),
             instructions,
             has_critical_instructions_poisoning: instr_crit,

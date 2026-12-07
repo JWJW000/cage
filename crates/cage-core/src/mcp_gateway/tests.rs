@@ -1154,3 +1154,116 @@ for line in sys.stdin:
         );
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase27_gateway_catalog_scope_isolation_locked_rmw_and_disabled_gateway_target() {
+        let base = std::env::temp_dir().join(format!("cage_gw_p27_step5_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo_a = base.join("repo_a");
+        let repo_b = base.join("repo_b");
+        let home = base.join("home");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+
+        let catalog_path = base.join("catalog.json");
+        let entry_a = GatewayCatalogServer {
+            server_name: "db".into(),
+            source_id: "project-mcp".into(),
+            source_label: "Project".into(),
+            scope_path: Some(repo_a.display().to_string()),
+            transport: "stdio".into(),
+            instructions: None,
+            has_critical_instructions_poisoning: false,
+            tools: vec![GatewayCatalogTool {
+                name: "query_a".into(),
+                description: "Repo A tool".into(),
+                input_schema: json!({"type":"object"}),
+                has_critical_poisoning: false,
+            }],
+            estimated_tokens: 200,
+            schema_bundle_sha256: "sha_a".into(),
+            updated_at: Utc::now(),
+        };
+        let entry_other = GatewayCatalogServer {
+            server_name: "gh".into(),
+            source_id: "claude-user".into(),
+            source_label: "Claude".into(),
+            scope_path: None,
+            transport: "stdio".into(),
+            instructions: None,
+            has_critical_instructions_poisoning: false,
+            tools: vec![],
+            estimated_tokens: 100,
+            schema_bundle_sha256: "sha_gh".into(),
+            updated_at: Utc::now(),
+        };
+        upsert_gateway_catalog_server_at(&catalog_path, "db", entry_a).unwrap();
+        upsert_gateway_catalog_server_at(&catalog_path, "gh", entry_other).unwrap();
+        let disk = load_gateway_catalog_at(&catalog_path);
+        assert!(disk.servers.contains_key("db") && disk.servers.contains_key("gh"));
+        assert!(!disk.servers.contains_key("cage"));
+
+        let spec_b = McpServerSpec {
+            name: "db".into(),
+            source: "Project".into(),
+            source_id: "project-mcp".into(),
+            config_path: repo_b.join(".mcp.json").display().to_string(),
+            project_path: Some(repo_b.display().to_string()),
+            transport: "stdio".into(),
+            command: Some("echo".into()),
+            args: vec![],
+            url: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        let rt_b = GatewayRuntime::from_parts(
+            vec![spec_b],
+            Some(catalog_path.clone()),
+            Some(base.join("pins.json")),
+            GatewaySecurityPolicy::Block,
+        );
+        let search_out = rt_b
+            .handle_search_tools(&json!({ "query": "query_a" }))
+            .unwrap();
+        let search_val: Value = serde_json::from_str(&search_out).unwrap();
+        assert!(
+            !search_val["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["server"] == "db" || m["tool"] == "query_a"),
+            "repo_a cached project-mcp catalog entry must not leak into repo_b: {search_out}"
+        );
+        assert!(
+            search_val["uncached_lazy_servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "db"),
+            "repo_b db must be treated as uncached lazy server: {search_out}"
+        );
+
+        remove_gateway_catalog_server_at(&catalog_path, "db").unwrap();
+        let after_rm = load_gateway_catalog_at(&catalog_path);
+        assert!(!after_rm.servers.contains_key("db"));
+        assert!(
+            after_rm.servers.contains_key("gh"),
+            "removing one server key must preserve sibling catalog entries"
+        );
+
+        fs::write(
+            home.join(".codex/config.toml"),
+            "[mcp_servers.cage-gateway]\ncommand = \"cage\"\nargs = [\"mcp\", \"gateway\"]\nenabled = false\n\n[mcp_servers.direct]\ncommand = \"npx\"\nargs = [\"direct\"]\n",
+        )
+        .unwrap();
+        let status = catalog::compute_gateway_status_in(Some(&home), None, None, &catalog_path);
+        assert!(
+            status.duplicate_direct_servers.is_empty(),
+            "disabled cage-gateway must not flag direct servers as duplicates: {:?}",
+            status.duplicate_direct_servers
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

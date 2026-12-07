@@ -371,3 +371,29 @@ fn phase24_diet_cjk_token_estimate_blocks_home_claudeignore_and_includes_project
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase27_diet_ignore_root_anchoring_and_single_star_segment_boundaries() {
+    let patterns = vec![
+        "/*.log".to_string(),
+        "dist/*.js".to_string(),
+        "assets/**/*.png".to_string(),
+        "*.tmp".to_string(),
+    ];
+    assert!(super::ignore::is_rel_ignored_by_patterns(&patterns, "root.log"));
+    assert!(
+        !super::ignore::is_rel_ignored_by_patterns(&patterns, "sub/a.log"),
+        "root-anchored /*.log must not ignore nested sub/a.log"
+    );
+    assert!(super::ignore::is_rel_ignored_by_patterns(&patterns, "dist/bundle.js"));
+    assert!(
+        !super::ignore::is_rel_ignored_by_patterns(&patterns, "dist/nested/bundle.js"),
+        "single-star dist/*.js must not cross directory separator"
+    );
+    assert!(super::ignore::is_rel_ignored_by_patterns(&patterns, "assets/logo.png"));
+    assert!(super::ignore::is_rel_ignored_by_patterns(
+        &patterns,
+        "assets/deep/icons/logo.png"
+    ));
+    assert!(super::ignore::is_rel_ignored_by_patterns(&patterns, "nested/x.tmp"));
+}

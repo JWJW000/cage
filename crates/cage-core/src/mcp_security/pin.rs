@@ -113,7 +113,7 @@ pub fn try_load_pin_store_at(store_path: &Path) -> Result<McpPinStore> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(store_path).map_err(|e| {
         CageError::Command(format!(
@@ -322,6 +322,26 @@ pub fn diff_mcp_pin_in(
             changed_tools: Vec::new(),
         });
     };
+
+    if !probe.reachable {
+        return Ok(McpPinDiffReport {
+            server_name: probe.server_name,
+            source_id: probe.source_id,
+            pin_status: probe.pin_status,
+            pinned_at: Some(rec.pinned_at),
+            pinned_sha256: Some(rec.schema_bundle_sha256),
+            current_sha256: probe.schema_bundle_sha256,
+            reachable: false,
+            error: probe.error,
+            instructions_changed: false,
+            pinned_instructions: rec.instructions,
+            current_instructions: None,
+            new_instructions_risk_findings: Vec::new(),
+            added_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            changed_tools: Vec::new(),
+        });
+    }
 
     let current_map: HashMap<&str, &McpToolInfo> = probe
         .tools

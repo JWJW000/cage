@@ -780,3 +780,40 @@ fn phase26_docs_fingerprint_tracks_nested_instructions_and_extra_roots() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase28_verify_redacts_secrets_and_pem_before_truncation() {
+    let base = std::env::temp_dir().join(format!("cage_mem_p28_dlp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let gkey = ["AIza", "SyP28BoundaryRealKey998877665544332"].concat();
+    let pem_hdr = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+    let pem_ftr = ["-----END ", "RSA PRIVATE KEY-----"].concat();
+    let pem_body = "MIIEpAIBAAKCAQEA7V2p28RealPrivateKeyBodyLine0123456789abcdef";
+    let pad = "x".repeat(100);
+    let md = format!(
+        "# Creds\n{pem_hdr}\n{pem_body}\n{pem_ftr}\n- Always keep config clean {pad} {gkey}\n"
+    );
+    fs::write(base.join("AGENTS.md"), md).unwrap();
+
+    let detail = inspect_project_memory(&base.display().to_string()).unwrap();
+    let fact = detail
+        .facts
+        .iter()
+        .find(|f| f.detail.contains("Always keep config clean"))
+        .expect("fact extracted");
+    assert!(
+        !fact.detail.contains("AIzaSyP28") && !fact.title.contains("AIzaSyP28"),
+        "secret straddling truncation boundary must be redacted in detail/title: {:?}",
+        fact
+    );
+    for cl in &fact.context_lines {
+        assert!(
+            !cl.text.contains("AIzaSyP28") && !cl.text.contains("MIIEpAIBAAKCAQEA7V2p28"),
+            "context_lines must redact straddling secret and PEM body: {:?}",
+            cl
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

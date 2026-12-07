@@ -606,7 +606,7 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
         }
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    crate::system::ensure_non_symlink_parent_dirs(path)?;
     let orig_name = path
         .file_name()
         .and_then(|s| s.to_str())

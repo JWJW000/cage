@@ -161,6 +161,8 @@ pub(super) fn apply_line_replacements_in(
 
         for (path_str, edits) in &grouped {
             let path = PathBuf::from(path_str);
+            validate_writable_doc(&path)?;
+            ensure_writable_memory_path_confined(project_path, &path)?;
             let raw = read_confined_text_capped(&path, 4 * 1024 * 1024)?
                 .ok_or_else(|| CageError::NotFound(format!("文件不存在: {path_str}")))?;
             let eol = detect_line_ending(&raw);

@@ -218,6 +218,8 @@ pub fn undo_memory_edit_checked(undo_id: &str, force: bool) -> Result<MemoryMuta
     undo_memory_edit_checked_in(&bak_dir, undo_id, force)
 }
 
+const ABSENT_FILE_SHA256: &str = "__cage_absent_file__";
+
 fn validate_undo_entry_targets(
     bak_dir: &Path,
     bak_dir_canon: &Path,
@@ -225,7 +227,7 @@ fn validate_undo_entry_targets(
     force: bool,
     save_pre_snapshots: bool,
 ) -> Result<Vec<MemoryUndoFileRecord>> {
-    let mut pre_snapshots: Vec<MemoryUndoFileRecord> = Vec::new();
+    let mut snapshot_targets: Vec<(usize, PathBuf)> = Vec::new();
     for (idx, rec) in entry.files.iter().enumerate() {
         let target = PathBuf::from(&rec.target_path);
         validate_writable_doc(&target)?;
@@ -248,9 +250,10 @@ fn validate_undo_entry_targets(
             }
         }
         if let Some(ref expected_post) = rec.post_sha256 {
-            let current_raw =
-                read_confined_text_capped(&target, 4 * 1024 * 1024)?.unwrap_or_default();
-            let current_hash = sha256_text(&current_raw);
+            let current_hash = match read_confined_text_capped(&target, 4 * 1024 * 1024)? {
+                Some(raw) => sha256_text(&raw),
+                None => ABSENT_FILE_SHA256.to_string(),
+            };
             if &current_hash != expected_post {
                 if !force {
                     return Err(CageError::Conflict {
@@ -268,13 +271,22 @@ fn validate_undo_entry_targets(
                     });
                 }
                 if save_pre_snapshots && target.is_file() {
-                    if let Ok(snap) = create_file_backup(bak_dir, &target, 900 + idx) {
-                        if !snap.backup_path.is_empty() {
-                            pre_snapshots.push(snap);
-                        }
-                    }
+                    snapshot_targets.push((idx, target));
                 }
             }
+        }
+    }
+    let mut pre_snapshots: Vec<MemoryUndoFileRecord> = Vec::new();
+    for (idx, target) in snapshot_targets {
+        let snap = match create_file_backup(bak_dir, &target, 900 + idx) {
+            Ok(s) => s,
+            Err(err) => {
+                cleanup_snapshot_files(&pre_snapshots);
+                return Err(err);
+            }
+        };
+        if !snap.backup_path.is_empty() {
+            pre_snapshots.push(snap);
         }
     }
     Ok(pre_snapshots)
@@ -411,9 +423,12 @@ pub(crate) fn undo_memory_edit_checked_in_with_state(
         if !pre_snapshots.is_empty() {
             for snap in &mut pre_snapshots {
                 let target = PathBuf::from(&snap.target_path);
-                if let Ok(Some(after_raw)) = read_confined_text_capped(&target, 4 * 1024 * 1024) {
-                    snap.post_sha256 = Some(sha256_text(&after_raw));
-                }
+                snap.post_sha256 = Some(
+                    match read_confined_text_capped(&target, 4 * 1024 * 1024) {
+                        Ok(Some(after_raw)) => sha256_text(&after_raw),
+                        _ => ABSENT_FILE_SHA256.to_string(),
+                    },
+                );
             }
             let stamp = Utc::now().timestamp_nanos_opt().unwrap_or(0);
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -504,15 +519,35 @@ pub(crate) fn remove_memory_line_checked_in(
     expected_file_sha256: Option<&str>,
     dry_run: bool,
 ) -> Result<crate::memory::MemoryLineEditResult> {
-    let path = PathBuf::from(source_path);
-    if !path.is_file() {
-        return Err(CageError::NotFound(format!("文件不存在: {source_path}")));
+    let raw_path = PathBuf::from(source_path);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：拒绝包含路径穿越的目标路径: {source_path}"
+        )));
     }
+    let resolved_path = if raw_path.is_relative() {
+        std::env::current_dir()?.join(&raw_path)
+    } else {
+        raw_path
+    };
+    let meta = fs::symlink_metadata(&resolved_path).map_err(|_| {
+        CageError::NotFound(format!("文件不存在: {source_path}"))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：拒绝修改符号链接或非普通文件: {source_path}"
+        )));
+    }
+    let path = fs::canonicalize(&resolved_path)?;
     validate_writable_doc(&path)?;
-    // When `project_path` is omitted, ONLY derive a project root from an actual `.git` ancestor;
-    // never fall back to `path.parent()` (which would make confinement tautologically true).
     let proj_root = project_path
-        .map(|s| s.to_string())
+        .map(|s| {
+            let pb = PathBuf::from(s);
+            fs::canonicalize(&pb).unwrap_or(pb).display().to_string()
+        })
         .unwrap_or_else(|| {
             let mut cur_opt = path.parent();
             let mut found_git_root: Option<PathBuf> = None;
@@ -532,6 +567,8 @@ pub(crate) fn remove_memory_line_checked_in(
 
     let hist_path = history_file_in(bak_dir);
     let edit_res = with_state_file_lock(&hist_path, || {
+        validate_writable_doc(&path)?;
+        ensure_writable_memory_path_confined(&proj_root, &path)?;
         let raw = read_confined_text_capped(&path, 4 * 1024 * 1024)?
             .ok_or_else(|| CageError::NotFound(format!("文件不存在: {source_path}")))?;
         let eol = detect_line_ending(&raw);

@@ -35,6 +35,8 @@ pub(super) fn extract_facts_from_doc(
     let script_re = ctx.script_re;
     let user_state = ctx.user_state;
     let all_lines: Vec<&str> = doc.content.lines().collect();
+    let safe_content = crate::guard::redact_secrets_preserving_lines(&doc.content);
+    let safe_lines: Vec<&str> = safe_content.lines().collect();
     let doc_sha256 = doc
         .full_sha256
         .clone()
@@ -110,7 +112,10 @@ pub(super) fn extract_facts_from_doc(
         }
 
         let category = classify_fact_category(&current_heading, &cleaned);
-        let title = make_concise_title(&cleaned, &current_heading);
+        let safe_raw = safe_lines.get(idx).copied().unwrap_or(all_lines[idx]);
+        let safe_cleaned = strip_markdown_prefix(safe_raw.trim());
+        let safe_heading = crate::guard::redact_secrets_in_text(&current_heading);
+        let title = make_concise_title(&safe_cleaned, &safe_heading);
         let content_norm = cleaned.to_ascii_lowercase();
         if !seen_contents.insert(content_norm.clone()) {
             continue;
@@ -175,10 +180,13 @@ pub(super) fn extract_facts_from_doc(
         let start = idx.saturating_sub(2);
         let end = (idx + 3).min(all_lines.len());
         let context_lines: Vec<ContextLine> = (start..end)
-            .map(|li| ContextLine {
-                line_number: li + 1,
-                text: truncate_chars(all_lines[li], 140),
-                is_match: li == idx,
+            .map(|li| {
+                let safe_l = safe_lines.get(li).copied().unwrap_or(all_lines[li]);
+                ContextLine {
+                    line_number: li + 1,
+                    text: truncate_chars(safe_l, 140),
+                    is_match: li == idx,
+                }
             })
             .collect();
 
@@ -205,7 +213,7 @@ pub(super) fn extract_facts_from_doc(
             id,
             category,
             title,
-            detail: truncate_chars(&cleaned, 220),
+            detail: truncate_chars(&safe_cleaned, 220),
             source_id: doc.id.clone(),
             source_kind: doc.kind.clone(),
             source_label: doc.title.clone(),

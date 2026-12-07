@@ -15,7 +15,10 @@ pub use budget::{
 pub(crate) use dlp::{
     has_potential_secret_dlp_hit, is_pure_env_var_ref, is_safe_angle_placeholder,
 };
-pub use dlp::{mask_secret_preview, redact_secrets_in_text, scan_secret_dlp_hits, DlpMatch};
+pub use dlp::{
+    mask_secret_preview, redact_secrets_in_text, redact_secrets_preserving_lines,
+    scan_secret_dlp_hits, DlpMatch,
+};
 pub(crate) use files::{
     check_repo_protected_write_for_policy, check_target_repo_protected_write,
     evaluate_file_access_in_cwd, evaluate_write_persistence_access_with_cfg,

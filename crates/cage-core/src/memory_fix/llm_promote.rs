@@ -22,10 +22,13 @@ pub(super) fn detect_text_lang(text: &str) -> &'static str {
 pub(super) fn load_fact_original_line(fact: &crate::memory::MemoryFact) -> String {
     if let Some(ln) = fact.line_number {
         crate::system::read_file_capped_nofollow(Path::new(&fact.source_path), 2 * 1024 * 1024)
-            .and_then(|s| s.lines().nth(ln.saturating_sub(1)).map(|l| l.to_string()))
-            .unwrap_or_else(|| fact.detail.clone())
+            .and_then(|s| {
+                let safe = crate::guard::redact_secrets_preserving_lines(&s);
+                safe.lines().nth(ln.saturating_sub(1)).map(|l| l.to_string())
+            })
+            .unwrap_or_else(|| crate::guard::redact_secrets_in_text(&fact.detail))
     } else {
-        fact.detail.clone()
+        crate::guard::redact_secrets_in_text(&fact.detail)
     }
 }
 
@@ -463,6 +466,7 @@ pub(super) fn promote_memory_to_doc_in(
 
     let hist_path = undo::history_file_in(bak_dir);
     let res = with_state_file_lock(&hist_path, || {
+        let target = ensure_repo_relative_memory_path_confined(&root, target_rel_path)?;
         let pre_raw = read_confined_text_capped(&target, 2 * 1024 * 1024)?;
         let existing = pre_raw.as_deref().unwrap_or("");
 
@@ -597,6 +601,7 @@ pub(crate) fn promote_candidate_with_optional_sync_in(
 
     let hist_path = undo::history_file_in(bak_dir);
     let res = with_state_file_lock(&hist_path, || {
+        let target = ensure_repo_relative_memory_path_confined(&root, target_rel_path)?;
         let pre_raw = read_confined_text_capped(&target, 2 * 1024 * 1024)?;
         let existing = pre_raw.as_deref().unwrap_or("");
 

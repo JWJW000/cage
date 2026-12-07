@@ -75,26 +75,7 @@ pub(super) fn search_raw_docs_for_query(
 }
 
 pub(super) fn redact_secrets_preserving_lines(text: &str) -> String {
-    let hits = crate::guard::scan_secret_dlp_hits(text);
-    if hits.is_empty() {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    for h in hits {
-        if h.start < cursor || h.end > text.len() || h.start >= h.end {
-            continue;
-        }
-        out.push_str(&text[cursor..h.start]);
-        let nl_count = text[h.start..h.end].bytes().filter(|&b| b == b'\n').count();
-        out.push_str("[REDACTED]");
-        for _ in 0..nl_count {
-            out.push('\n');
-        }
-        cursor = h.end;
-    }
-    out.push_str(&text[cursor..]);
-    out
+    crate::guard::redact_secrets_preserving_lines(text)
 }
 
 pub(super) fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {

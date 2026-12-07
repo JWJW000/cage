@@ -510,7 +510,9 @@ pub(super) fn extract_claude_session_summary(path: &Path) -> Option<(String, Str
             && !cleaned.starts_with('[')
             && user_goals.len() < 5
         {
-            user_goals.push(truncate_chars(cleaned.lines().next().unwrap_or(cleaned), 160));
+            let first = cleaned.lines().next().unwrap_or(cleaned);
+            let redacted = crate::guard::redact_secrets_in_text(first);
+            user_goals.push(truncate_chars(&redacted, 160));
         }
     }
     if user_goals.is_empty() {
@@ -633,12 +635,14 @@ pub(super) fn collect_codex_memories_and_threads(
                     if raw_title.is_empty() {
                         continue;
                     }
-                    let one_line = raw_title
-                        .lines()
-                        .map(|l| l.trim())
-                        .filter(|l| !l.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
+                    let one_line = crate::guard::redact_secrets_in_text(
+                        &raw_title
+                            .lines()
+                            .map(|l| l.trim())
+                            .filter(|l| !l.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    );
                     let short = truncate_chars(&one_line, 140);
                     let ts = row
                         .get("updated_at")

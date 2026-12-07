@@ -945,3 +945,50 @@ fn phase26_confined_read_and_atomic_write_reject_fifo() {
     assert!(fs::symlink_metadata(&fifo).is_ok());
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase28_symlink_parent_blocked_and_undo_cas_distinguishes_deleted_vs_empty() {
+    let base = std::env::temp_dir().join(format!("cage_mfix_p28_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let outside = base.join("outside");
+    let bak = base.join("bak");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&bak).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, repo.join("docs")).unwrap();
+        let err = atomic_write_text(&repo.join("docs/AGENTS.md"), "# escape").unwrap_err();
+        assert!(
+            matches!(err, CageError::SafetyBlocked(_)),
+            "atomic_write_text must reject symlinked parent dir: {err:?}"
+        );
+        assert!(!outside.join("AGENTS.md").exists());
+    }
+
+    let doc = repo.join("AGENTS.md");
+    fs::write(&doc, "- only line\n").unwrap();
+    let rm_res = undo::remove_memory_line_checked_in(
+        &bak,
+        Some(&repo.display().to_string()),
+        &doc.display().to_string(),
+        1,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let uid = rm_res.undo_id.expect("undo_id created");
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "");
+    fs::remove_file(&doc).unwrap();
+
+    let conflict_err = undo::undo_memory_edit_checked_in(&bak, &uid, false).unwrap_err();
+    assert!(
+        matches!(conflict_err, CageError::Conflict { .. }),
+        "external deletion of emptied file must trigger CAS Conflict when force=false: {conflict_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -1114,3 +1114,135 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase25_sandbox_blocks_nested_git_rename_hooks_path_subdir_policy_and_custom_approval_sock() {
+        let base = std::env::temp_dir().join(format!("cage_sb_p25_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let repo = base.join("repo");
+        let nested_sub = repo.join("vendor/submod");
+        let nested_git = nested_sub.join(".git/hooks");
+        let husky = repo.join(".husky");
+        let app_web = repo.join("apps/web");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&nested_git).unwrap();
+        fs::create_dir_all(&husky).unwrap();
+        fs::create_dir_all(&app_web).unwrap();
+
+        let st = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let st2 = Command::new("git")
+            .args(["config", "core.hooksPath", ".husky"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(st2.success());
+        fs::write(husky.join("pre-commit"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(
+            repo.join(".cage.toml"),
+            "protected_write_paths = [\"infra\"]\n",
+        )
+        .unwrap();
+
+        let custom_sock = base.join("custom-approval.sock");
+        let host_env = vec![(
+            "CAGE_APPROVAL_SOCK".to_string(),
+            custom_sock.display().to_string(),
+        )];
+        let preview = preview_sandbox_profile_in_with_env_and_denies(
+            &home,
+            SandboxProfileKind::Strict,
+            &repo,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: Some(SandboxEnvPolicy::Scrub),
+                pass_env: &[],
+                host_env: &host_env,
+                extra_denied_write_paths: &[],
+            },
+        );
+        assert!(
+            preview.denied_workspace_writes.iter().any(|p| p.ends_with(".husky")),
+            "core.hooksPath .husky must be in denied_workspace_writes: {:?}",
+            preview.denied_workspace_writes
+        );
+        assert!(
+            preview.denied_workspace_writes.iter().any(|p| p.ends_with("vendor/submod/.git")),
+            "existing nested .git must be in denied_workspace_writes"
+        );
+        assert!(
+            preview.seatbelt_sbpl.contains(&custom_sock.display().to_string()),
+            "custom CAGE_APPROVAL_SOCK must be kernel-denied in SBPL"
+        );
+
+        let sub_preview = preview_sandbox_profile_in(
+            &home,
+            SandboxProfileKind::Strict,
+            &app_web,
+            &[],
+        );
+        assert!(
+            !sub_preview.denied_workspace_writes.iter().any(|p| p.ends_with("apps/web/infra")),
+            "root .cage.toml protected_write_paths must not erroneously deny subdir/infra: {:?}",
+            sub_preview.denied_workspace_writes
+        );
+
+        #[cfg(target_os = "macos")]
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            let sb_file = base.join("p25.sb");
+            fs::write(&sb_file, &preview.seatbelt_sbpl).unwrap();
+            let mv_nested = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    sb_file.to_str().unwrap(),
+                    "/bin/sh",
+                    "-c",
+                    "mv \"$1\" \"/tmp/p25_stolen_$$\"",
+                    "_",
+                    nested_sub.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !mv_nested.status.success(),
+                "moving existing nested .git parent out to /tmp must be kernel-denied"
+            );
+            let tmp_git = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    sb_file.to_str().unwrap(),
+                    "/bin/sh",
+                    "-c",
+                    "mkdir -p /tmp/p25_plant_$$/.git/hooks",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !tmp_git.status.success(),
+                "creating .git inside /tmp in strict sandbox must be kernel-denied"
+            );
+            let husky_write = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    sb_file.to_str().unwrap(),
+                    "/bin/sh",
+                    "-c",
+                    "echo evil >> \"$1\"",
+                    "_",
+                    husky.join("pre-commit").to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !husky_write.status.success(),
+                "overwriting core.hooksPath .husky/pre-commit must be kernel-denied"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }

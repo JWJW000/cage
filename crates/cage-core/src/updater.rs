@@ -146,27 +146,31 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 /// (e.g. `/Applications/Cage.app` or `~/Applications/Cage.app`, excluding read-only `/Volumes/` DMGs).
 pub fn detect_running_app_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    detect_app_bundle_from_exe(&exe)
+    let bundle = detect_app_bundle_from_exe(&exe)?;
+    bundle.join("Contents/Info.plist").is_file().then_some(bundle)
 }
 
 pub(crate) fn detect_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
-    let mut cur = exe.parent()?;
-    for _ in 0..5 {
-        if cur
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|e| e.eq_ignore_ascii_case("app"))
-            .unwrap_or(false)
-        {
-            let s = cur.to_string_lossy();
-            if s.starts_with("/Volumes/") {
-                return None;
-            }
-            return Some(cur.to_path_buf());
-        }
-        cur = cur.parent()?;
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
     }
-    None
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    if !bundle
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        return None;
+    }
+    if bundle.to_string_lossy().starts_with("/Volumes/") {
+        return None;
+    }
+    Some(bundle.to_path_buf())
 }
 
 fn next_unique_suffix() -> String {
@@ -1065,14 +1069,14 @@ fn resolve_tar_components_through_symlinks(
             }
             Component::Normal(seg) => {
                 cur.push(seg.to_string_lossy().into_owned());
-                if symlinks.contains_key(&cur) {
+                let cur_key = tar_symlink_key(&cur);
+                if let Some(target) = symlinks.get(&cur_key).cloned() {
                     *hops += 1;
                     if *hops > 32 {
                         return Err(CageError::SafetyBlocked(format!(
                             "更新归档包含循环或过深软链链: {rel}"
                         )));
                     }
-                    let target = symlinks[&cur].clone();
                     let link_parent = cur[..cur.len() - 1].to_vec();
                     cur = resolve_tar_components_through_symlinks(
                         &link_parent,
@@ -1090,6 +1094,10 @@ fn resolve_tar_components_through_symlinks(
         }
     }
     Ok(cur)
+}
+
+fn tar_symlink_key(parts: &[String]) -> Vec<String> {
+    parts.iter().map(|s| s.to_ascii_lowercase()).collect()
 }
 
 fn resolve_tar_member_parent(
@@ -1144,7 +1152,7 @@ fn audit_tar_listing_inner(
                 if let Some(leaf) = parts.last() {
                     let mut full = parent_resolved;
                     full.push(leaf.clone());
-                    if symlinks.contains_key(&full) {
+                    if symlinks.contains_key(&tar_symlink_key(&full)) {
                         return Err(CageError::SafetyBlocked(format!(
                             "更新归档试图通过既有软链覆盖路径，已拒绝解压: {tail}"
                         )));
@@ -1181,7 +1189,7 @@ fn audit_tar_listing_inner(
                     &symlinks,
                     &mut hops,
                 )?;
-                symlinks.insert(resolved_link, target.to_string());
+                symlinks.insert(tar_symlink_key(&resolved_link), target.to_string());
             }
             other => {
                 return Err(CageError::SafetyBlocked(format!(
@@ -2334,6 +2342,25 @@ lrwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/Contents/Frameworks/Foo.framework/Foo
         assert!(verify_downloaded_archive_bounds(&big, 64).is_ok());
         assert!(verify_downloaded_archive_bounds(&big, 32).is_err());
         assert!(!big.exists(), "oversized downloaded archive must be removed");
+
+        assert_eq!(
+            detect_app_bundle_from_exe(Path::new("/Users/dev/code/cage.app/target/debug/cage-desktop")),
+            None,
+            "ancestor .app directory without Contents/MacOS layout must NOT be misidentified as app bundle"
+        );
+        assert_eq!(
+            detect_app_bundle_from_exe(Path::new("/Users/dev/Applications/Cage.app/Contents/MacOS/cage-desktop")),
+            Some(PathBuf::from("/Users/dev/Applications/Cage.app"))
+        );
+
+        let ci_escape = "\
+lrwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/a/b/c/up -> ../../..
+lrwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/a/b/c/esc -> UP/../..
+";
+        assert!(
+            audit_tar_listing(ci_escape, true).is_err(),
+            "case-variant symlink traversal must be rejected pre-extraction"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

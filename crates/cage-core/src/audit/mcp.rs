@@ -112,25 +112,17 @@ pub fn discover_and_audit_mcp_in(
                     }
                     let env_json = (!merged_env.is_empty()).then_some(merged_env);
                     evaluate_mcp_risks(
-                        "Codex CLI",
-                        name,
-                        &full_cmd,
-                        &args,
-                        env_json.as_ref(),
+                        &McpRiskInput {
+                            source: "Codex CLI",
+                            name,
+                            cmd_or_url: &full_cmd,
+                            explicit_url: url_opt,
+                            args: &args,
+                            env_map: env_json.as_ref(),
+                        },
                         &mut risk_flags,
                         findings,
                     );
-                    if let (Some(_), Some(u)) = (cmd_opt, url_opt) {
-                        evaluate_mcp_risks(
-                            "Codex CLI",
-                            name,
-                            u,
-                            &[],
-                            None,
-                            &mut risk_flags,
-                            findings,
-                        );
-                    }
                     servers.push(McpServerInfo {
                         source: "Codex CLI".into(),
                         name: name.clone(),
@@ -267,7 +259,7 @@ fn analyze_json_mcp_entry(
             ("http/sse".to_string(), format!("{u} | {cmd_with_args}"))
         }
     } else {
-        ("stdio".to_string(), cmd_with_args)
+        ("stdio".to_string(), cmd_with_args.clone())
     };
 
     let mut merged_env = serde_json::Map::new();
@@ -292,11 +284,18 @@ fn analyze_json_mcp_entry(
     };
     let mut risk_flags = Vec::new();
     evaluate_mcp_risks(
-        source,
-        name,
-        &display_cmd,
-        &args,
-        env_map,
+        &McpRiskInput {
+            source,
+            name,
+            cmd_or_url: if cmd_with_args.is_empty() {
+                url.unwrap_or("")
+            } else {
+                &cmd_with_args
+            },
+            explicit_url: url,
+            args: &args,
+            env_map,
+        },
         &mut risk_flags,
         findings,
     );
@@ -310,15 +309,28 @@ fn analyze_json_mcp_entry(
     }
 }
 
+struct McpRiskInput<'a> {
+    source: &'a str,
+    name: &'a str,
+    cmd_or_url: &'a str,
+    explicit_url: Option<&'a str>,
+    args: &'a [String],
+    env_map: Option<&'a serde_json::Map<String, Value>>,
+}
+
 fn evaluate_mcp_risks(
-    source: &str,
-    name: &str,
-    cmd_or_url: &str,
-    args: &[String],
-    env_map: Option<&serde_json::Map<String, Value>>,
+    input: &McpRiskInput<'_>,
     risk_flags: &mut Vec<String>,
     findings: &mut Vec<AuditFinding>,
 ) {
+    let McpRiskInput {
+        source,
+        name,
+        cmd_or_url,
+        explicit_url,
+        args,
+        env_map,
+    } = *input;
     let lower_name = name.to_ascii_lowercase();
     let lower_cmd = cmd_or_url.to_ascii_lowercase();
 
@@ -451,9 +463,9 @@ fn evaluate_mcp_risks(
         });
     }
 
-    let trimmed_lower_cmd = lower_cmd.trim();
-    if trimmed_lower_cmd.starts_with("http://")
-        && !crate::skills_guard::is_strict_local_mcp_url(trimmed_lower_cmd)
+    let url_candidate = explicit_url.unwrap_or(cmd_or_url).trim().to_ascii_lowercase();
+    if url_candidate.starts_with("http://")
+        && !crate::skills_guard::is_strict_local_mcp_url(&url_candidate)
     {
         risk_flags.push("明文 HTTP".into());
         findings.push(AuditFinding {

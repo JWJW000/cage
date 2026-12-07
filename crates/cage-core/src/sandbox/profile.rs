@@ -117,23 +117,100 @@ fn push_git_commondir_protected_paths(extra: &mut Vec<PathBuf>, git_dir: &Path) 
     }
 }
 
-fn resolve_worktree_git_protected_paths(workspace: &Path) -> WorktreeGitProtection {
+fn resolve_repo_hooks_path(workspace: &Path, home: &Path) -> Option<PathBuf> {
+    let raw = ["worktree", "local"]
+        .into_iter()
+        .find_map(|scope| {
+            let mut args = vec!["config", "--includes"];
+            if scope == "worktree" {
+                args.push("--worktree");
+            } else {
+                args.push("--local");
+            }
+            args.extend(["--get", "core.hooksPath"]);
+            let out = crate::system::safe_git_cmd(workspace).args(args).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!s.is_empty() && s != "/dev/null").then_some(s)
+        })?;
+    let p = expand_home_path(&raw, home);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(workspace.join(p))
+    }
+}
+
+fn collect_nested_dot_git_paths(workspace: &Path) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 6;
+    const MAX_ENTRIES: usize = 4096;
+    let mut found = Vec::new();
+    let mut visited = 0usize;
+    let mut stack = vec![(workspace.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return found;
+            }
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if depth > 0 && name.eq_ignore_ascii_case(".git") {
+                found.push(p);
+                continue;
+            }
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if depth == 0 && name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            if matches!(
+                name.as_str(),
+                "node_modules" | "target" | ".venv" | "venv" | "dist" | "build"
+            ) {
+                continue;
+            }
+            if depth < MAX_DEPTH {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    found
+}
+
+fn resolve_worktree_git_protected_paths(workspace: &Path, home: &Path) -> WorktreeGitProtection {
+    let hooks_path = resolve_repo_hooks_path(workspace, home);
     let dot_git = workspace.join(".git");
     let Ok(meta) = fs::symlink_metadata(&dot_git) else {
         return WorktreeGitProtection {
             protect_dot_git: false,
-            extra_paths: Vec::new(),
+            extra_paths: hooks_path.into_iter().collect(),
         };
     };
     if meta.is_dir() && !meta.file_type().is_symlink() {
         let mut extra = Vec::new();
         push_git_commondir_protected_paths(&mut extra, &dot_git);
+        if let Some(hp) = hooks_path {
+            extra.push(hp);
+        }
         return WorktreeGitProtection {
             protect_dot_git: false,
             extra_paths: extra,
         };
     }
     let mut extra = Vec::new();
+    if let Some(hp) = hooks_path {
+        extra.push(hp);
+    }
     if meta.file_type().is_symlink() || !meta.is_file() {
         return WorktreeGitProtection {
             protect_dot_git: true,
@@ -299,13 +376,22 @@ pub(super) fn merge_repo_policy_into_sandbox(
             eff_denies.push(policy_toml);
         }
 
+        let same_ws_as_policy_root = match (fs::canonicalize(workspace), fs::canonicalize(&policy_root)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => workspace == policy_root,
+        };
         for rel in &repo_policy.protected_write_paths {
             let clean = rel.trim().trim_end_matches('/');
             if !clean.is_empty() {
-                eff_denies.push(policy_root.join(clean));
-                let ws_rel = workspace.join(clean);
-                if !eff_denies.contains(&ws_rel) {
-                    eff_denies.push(ws_rel);
+                let pol_rel = policy_root.join(clean);
+                if !eff_denies.contains(&pol_rel) {
+                    eff_denies.push(pol_rel);
+                }
+                if same_ws_as_policy_root {
+                    let ws_rel = workspace.join(clean);
+                    if !eff_denies.contains(&ws_rel) {
+                        eff_denies.push(ws_rel);
+                    }
                 }
             }
         }
@@ -560,6 +646,20 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         push_unique_canonical_pair(&mut denied_read_paths, Path::new(sock));
         push_unique_canonical_pair(&mut denied_global_write_paths, Path::new(sock));
     }
+    let has_explicit_admin_sock = host_env
+        .iter()
+        .any(|(k, v)| k == "CAGE_APPROVAL_ADMIN_SOCK" && !v.trim().is_empty());
+    let custom_approval_sock: Option<String> = host_env
+        .iter()
+        .find(|(k, _)| k == "CAGE_APPROVAL_SOCK")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|s| s.starts_with('/'));
+    let deny_custom_approval_sock_connect = custom_approval_sock.is_some()
+        && (!has_explicit_admin_sock
+            || matches!(
+                profile,
+                SandboxProfileKind::Offline | SandboxProfileKind::Review
+            ));
     for (env_k, env_v) in host_env {
         if matches!(
             env_k.as_str(),
@@ -575,6 +675,16 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
                         denied_global_write_paths.push(p);
                     }
                 }
+            }
+        }
+    }
+    if let Some(ref custom_sock) = custom_approval_sock {
+        for p in canonical_pair(Path::new(custom_sock)) {
+            if !denied_global_write_paths.contains(&p) {
+                denied_global_write_paths.push(p.clone());
+            }
+            if deny_custom_approval_sock_connect && !denied_read_paths.contains(&p) {
+                denied_read_paths.push(p);
             }
         }
     }
@@ -686,12 +796,19 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
             ];
             push_unique_rel_paths(&mut denied_workspace_writes, workspace, &ws_canon, &ws_deny_rels);
 
-            let worktree_git = resolve_worktree_git_protected_paths(workspace);
+            let worktree_git = resolve_worktree_git_protected_paths(workspace, home);
             if worktree_git.protect_dot_git {
                 push_unique_rel_paths(&mut denied_workspace_writes, workspace, &ws_canon, &[".git"]);
             }
             for gp in worktree_git.extra_paths {
                 for s in canonical_pair(&gp) {
+                    if !denied_workspace_writes.contains(&s) {
+                        denied_workspace_writes.push(s);
+                    }
+                }
+            }
+            for nested_git in collect_nested_dot_git_paths(workspace) {
+                for s in canonical_pair(&nested_git) {
                     if !denied_workspace_writes.contains(&s) {
                         denied_workspace_writes.push(s);
                     }
@@ -716,12 +833,33 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
     sbpl.push_str(";; Generated by Cage native macOS Seatbelt sandbox\n");
     sbpl.push_str("(allow default)\n\n");
 
+    let ws_roots = canonical_pair(workspace);
     sbpl.push_str("(deny file-write* file-link)\n");
     sbpl.push_str("(allow file-write* file-link\n");
     for p in &allowed_write_paths {
         sbpl.push_str(&format!("  (subpath \"{}\")\n", sbpl_escape(p)));
     }
-    sbpl.push_str(")\n\n");
+    sbpl.push_str(")\n");
+    if matches!(
+        profile,
+        SandboxProfileKind::Strict | SandboxProfileKind::Offline
+    ) {
+        sbpl.push_str("(deny file-write* file-link\n");
+        for tmp_re in [
+            "^/tmp/(.+/)?[.][gG][iI][tT](/|$)",
+            "^/private/tmp/(.+/)?[.][gG][iI][tT](/|$)",
+            "^/private/var/folders/(.+/)?[.][gG][iI][tT](/|$)",
+        ] {
+            sbpl.push_str(&format!("  (regex \"{}\")\n", sbpl_escape(tmp_re)));
+        }
+        sbpl.push_str(")\n");
+        sbpl.push_str("(allow file-write* file-link\n");
+        for p in &ws_roots {
+            sbpl.push_str(&format!("  (subpath \"{}\")\n", sbpl_escape(p)));
+        }
+        sbpl.push_str(")\n");
+    }
+    sbpl.push('\n');
 
     // 1b. Block host user-preference writes (`defaults write`) and AppleEvents (`osascript`) escape channels.
     sbpl.push_str("(deny user-preference-write)\n");
@@ -761,6 +899,11 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
             push_unique_canonical_pair(&mut denied_unix_sockets, Path::new(s));
         }
     }
+    if deny_custom_approval_sock_connect {
+        if let Some(ref custom_sock) = custom_approval_sock {
+            push_unique_canonical_pair(&mut denied_unix_sockets, Path::new(custom_sock));
+        }
+    }
     if matches!(
         profile,
         SandboxProfileKind::Offline | SandboxProfileKind::Review
@@ -781,7 +924,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         }
     }
 
-    let ws_roots = canonical_pair(workspace);
     let mut all_parent_protect_targets: Vec<String> = Vec::new();
     all_parent_protect_targets.extend(denied_workspace_writes.iter().cloned());
     all_parent_protect_targets.extend(denied_global_write_paths.iter().cloned());

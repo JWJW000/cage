@@ -156,6 +156,7 @@ fn extract_npm_package_with_prefix(
     Some((prefix, bin_npm, pkg))
 }
 
+#[cfg(test)]
 pub(super) fn extract_npm_package_from_path(real_path: &Path, home: &Path) -> Option<(PathBuf, String)> {
     let (_, bin_npm, pkg) = extract_npm_package_with_prefix(real_path, home)?;
     Some((bin_npm, pkg))
@@ -451,8 +452,8 @@ pub(super) fn build_agent_uninstall_plan_in(
             let is_symlink = sym_meta.file_type().is_symlink();
             let resolved = fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
 
-            if let Some((_, pkg)) = extract_npm_package_from_path(&resolved, home) {
-                if seen_pkgs.insert(format!("npm:{pkg}")) {
+            if let Some((prefix, _, pkg)) = extract_npm_package_with_prefix(&resolved, home) {
+                if seen_pkgs.insert(format!("npm:{}:{pkg}", prefix.display())) {
                     program_items.push(UninstallActionItem {
                         kind: "npm_package".into(),
                         label: format!("npm 全局包 {pkg}"),

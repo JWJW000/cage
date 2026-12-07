@@ -640,5 +640,33 @@ use std::os::unix::fs::PermissionsExt;
         let raw_json = serde_json::to_string(&report).unwrap();
         assert!(!raw_json.contains(&codex_tok));
 
+        let local_dual_home = root.join("home_local_dual");
+        fs::create_dir_all(&local_dual_home).unwrap();
+        fs::write(
+            local_dual_home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "local_bridge": {
+                        "url": "http://127.0.0.1:8080/mcp",
+                        "command": "node",
+                        "args": ["bridge.js"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let local_rep = run_audit_with_options(&AuditOptions {
+            home_dir: Some(local_dual_home),
+            cwds: vec![],
+            scan_processes: false,
+            scan_docker: false,
+        });
+        assert!(
+            !local_rep.findings.iter().any(|f| f.id == "AUD-MCP-03" && f.target.contains("local_bridge")),
+            "localhost http:// URL with command must NOT false-positive AUD-MCP-03: {:?}",
+            local_rep.findings
+        );
+
         let _ = fs::remove_dir_all(&root);
     }

@@ -305,3 +305,42 @@ use std::path::{Path, PathBuf};
         };
         assert!(proc_matches_agent(&real_aider, aider_spec));
     }
+
+    #[test]
+    fn phase25_uninstall_plan_keeps_multi_prefix_global_npm_installs() {
+        let base = std::env::temp_dir().join(format!("cage_agents_p25_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let p1_bin = home.join(".nvm/versions/node/v20.11.0/bin");
+        let p1_pkg = home.join(".nvm/versions/node/v20.11.0/lib/node_modules/@openai/codex/bin");
+        let p2_bin = home.join(".nvm/versions/node/v22.12.0/bin");
+        let p2_pkg = home.join(".nvm/versions/node/v22.12.0/lib/node_modules/@openai/codex/bin");
+        fs::create_dir_all(&p1_bin).unwrap();
+        fs::create_dir_all(&p1_pkg).unwrap();
+        fs::create_dir_all(&p2_bin).unwrap();
+        fs::create_dir_all(&p2_pkg).unwrap();
+        fs::write(p1_pkg.join("codex.js"), "#!/usr/bin/env node\n").unwrap();
+        fs::write(p2_pkg.join("codex.js"), "#!/usr/bin/env node\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            fs::set_permissions(p1_pkg.join("codex.js"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(p2_pkg.join("codex.js"), fs::Permissions::from_mode(0o755)).unwrap();
+            symlink(p1_pkg.join("codex.js"), p1_bin.join("codex")).unwrap();
+            symlink(p2_pkg.join("codex.js"), p2_bin.join("codex")).unwrap();
+        }
+        let codex_spec = AGENT_SPECS.iter().find(|s| s.id == "codex").unwrap();
+        let plan = build_agent_uninstall_plan_in(codex_spec, &home, &[], &[p1_bin, p2_bin], false, false).unwrap();
+        let npm_items: Vec<_> = plan
+            .program_items
+            .iter()
+            .filter(|i| i.kind == "npm_package")
+            .collect();
+        assert_eq!(
+            npm_items.len(),
+            2,
+            "multi-prefix global npm installs must both appear in uninstall plan: {:?}",
+            plan.program_items
+        );
+        let _ = fs::remove_dir_all(&base);
+    }

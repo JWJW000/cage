@@ -123,7 +123,7 @@ pub(super) fn is_trusted_npm_prefix(prefix: &Path, home: &Path) -> bool {
     layout_ok && has_no_symlink_components_under(base_root, &rel)
 }
 
-fn extract_npm_package_with_prefix(
+pub(super) fn extract_npm_package_with_prefix(
     real_path: &Path,
     home: &Path,
 ) -> Option<(PathBuf, PathBuf, String)> {
@@ -154,12 +154,6 @@ fn extract_npm_package_with_prefix(
     }
     let bin_npm = prefix.join("bin").join("npm");
     Some((prefix, bin_npm, pkg))
-}
-
-#[cfg(test)]
-pub(super) fn extract_npm_package_from_path(real_path: &Path, home: &Path) -> Option<(PathBuf, String)> {
-    let (_, bin_npm, pkg) = extract_npm_package_with_prefix(real_path, home)?;
-    Some((bin_npm, pkg))
 }
 
 fn is_protected_runtime_brew_formula(formula: &str) -> bool {

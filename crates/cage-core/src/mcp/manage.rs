@@ -213,6 +213,34 @@ pub(crate) fn toggle_mcp_at_path_for_source_in(
         .map(|m| m.contains_key(name))
         .unwrap_or(false);
 
+    let clear_inline_disabled = |entry: &mut Value| {
+        if let Some(entry_obj) = entry.as_object_mut() {
+            if entry_obj.contains_key("enabled")
+                && entry_obj.get("enabled").and_then(|v| v.as_bool()) != Some(true)
+            {
+                entry_obj.insert("enabled".into(), json!(true));
+            }
+            entry_obj.remove("disabled");
+        }
+    };
+    let commit_json_toggle = |root: &Value,
+                              enabled: bool,
+                              message: String|
+     -> Result<McpActionResult> {
+        let backup = create_backup_in(path, backup_home)?;
+        let pretty = serde_json::to_string_pretty(root)?;
+        atomic_write_text(path, &format!("{pretty}\n"))?;
+        Ok(McpActionResult {
+            source: source_label.into(),
+            name: name.into(),
+            enabled,
+            dry_run: false,
+            config_path: path.display().to_string(),
+            backup_path: Some(backup),
+            message,
+        })
+    };
+
     if enable && already_in_target && exists_in_source {
         if dry_run {
             return Ok(McpActionResult {
@@ -231,31 +259,20 @@ pub(crate) fn toggle_mcp_at_path_for_source_in(
         if let Some(disabled_map) = obj.get_mut(from_key).and_then(|v| v.as_object_mut()) {
             disabled_map.remove(name);
         }
-        if let Some(entry_obj) = obj
+        if let Some(entry) = obj
             .get_mut("mcpServers")
             .and_then(|v| v.as_object_mut())
             .and_then(|m| m.get_mut(name))
-            .and_then(|v| v.as_object_mut())
         {
-            if entry_obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
-                entry_obj.insert("enabled".into(), json!(true));
-            }
-            entry_obj.remove("disabled");
+            clear_inline_disabled(entry);
         }
-        let backup = create_backup_in(path, backup_home)?;
-        let pretty = serde_json::to_string_pretty(&root)?;
-        atomic_write_text(path, &format!("{pretty}\n"))?;
-        return Ok(McpActionResult {
-            source: source_label.into(),
-            name: name.into(),
-            enabled: true,
-            dry_run: false,
-            config_path: path.display().to_string(),
-            backup_path: Some(backup),
-            message: format!(
+        return commit_json_toggle(
+            &root,
+            true,
+            format!(
                 "Enabled MCP server '{name}' in {source_label} (preserved live config and removed stale disabled copy)."
             ),
-        });
+        );
     }
 
     if already_in_target && !exists_in_source {
@@ -280,29 +297,18 @@ pub(crate) fn toggle_mcp_at_path_for_source_in(
                     ),
                 });
             }
-            if let Some(entry_obj) = obj
+            if let Some(entry) = obj
                 .get_mut("mcpServers")
                 .and_then(|v| v.as_object_mut())
                 .and_then(|m| m.get_mut(name))
-                .and_then(|v| v.as_object_mut())
             {
-                if entry_obj.contains_key("enabled") {
-                    entry_obj.insert("enabled".into(), json!(true));
-                }
-                entry_obj.remove("disabled");
+                clear_inline_disabled(entry);
             }
-            let backup = create_backup_in(path, backup_home)?;
-            let pretty = serde_json::to_string_pretty(&root)?;
-            atomic_write_text(path, &format!("{pretty}\n"))?;
-            return Ok(McpActionResult {
-                source: source_label.into(),
-                name: name.into(),
-                enabled: true,
-                dry_run: false,
-                config_path: path.display().to_string(),
-                backup_path: Some(backup),
-                message: format!("Enabled MCP server '{name}' in {source_label}."),
-            });
+            return commit_json_toggle(
+                &root,
+                true,
+                format!("Enabled MCP server '{name}' in {source_label}."),
+            );
         }
         return Ok(McpActionResult {
             source: source_label.into(),
@@ -347,12 +353,7 @@ pub(crate) fn toggle_mcp_at_path_for_source_in(
         .ok_or_else(|| CageError::NotFound(format!("MCP server '{name}' disappeared")))?;
 
     if enable {
-        if let Some(entry_obj) = removed.as_object_mut() {
-            if entry_obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
-                entry_obj.insert("enabled".into(), json!(true));
-            }
-            entry_obj.remove("disabled");
-        }
+        clear_inline_disabled(&mut removed);
     }
 
     obj.entry(to_key)
@@ -361,22 +362,14 @@ pub(crate) fn toggle_mcp_at_path_for_source_in(
         .ok_or_else(|| CageError::Command(format!("`{to_key}` is not a JSON object")))?
         .insert(name.to_string(), removed);
 
-    let backup = create_backup_in(path, backup_home)?;
-    let pretty = serde_json::to_string_pretty(&root)?;
-    atomic_write_text(path, &format!("{pretty}\n"))?;
-
-    Ok(McpActionResult {
-        source: source_label.into(),
-        name: name.into(),
-        enabled: enable,
-        dry_run: false,
-        config_path: path.display().to_string(),
-        backup_path: Some(backup),
-        message: format!(
+    commit_json_toggle(
+        &root,
+        enable,
+        format!(
             "{} MCP server '{name}' in {source_label}.",
             if enable { "Enabled" } else { "Disabled" }
         ),
-    })
+    )
 }
 
 /// Permanently remove an MCP server definition from its tool config file (supporting JSON `mcpServers`,

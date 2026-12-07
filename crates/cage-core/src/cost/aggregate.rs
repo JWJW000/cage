@@ -613,15 +613,17 @@ pub(crate) fn compute_active_5h_block(
     let end_ms = start_ms + BLOCK_DURATION_MS;
     let active = now_ms < end_ms && (now_ms - cur_last_ms) < BLOCK_DURATION_MS;
 
+    const SPARKLINE_BUCKETS: usize = 10;
+    const SPARKLINE_BUCKET_MS: i64 = 30 * 60 * 1000;
     let mut cost_usd = 0.0f64;
     let mut tokens = 0u64;
     let turns = cur_events.len() as u64;
-    let mut sparkline = vec![0.0f64; 10]; // 10 buckets of 30 minutes across the 5h block
+    let mut sparkline = vec![0.0f64; SPARKLINE_BUCKETS];
 
     for ev in &cur_events {
         let (c, _, _, _) = event_cost_usd_with_config(ev, cfg);
         let offset_ms = (ev.timestamp.timestamp_millis() - start_ms).max(0);
-        let idx = ((offset_ms / (30 * 60 * 1000)) as usize).min(9);
+        let idx = ((offset_ms / SPARKLINE_BUCKET_MS) as usize).min(SPARKLINE_BUCKETS - 1);
         if c.is_finite() {
             cost_usd += c;
             sparkline[idx] += c;

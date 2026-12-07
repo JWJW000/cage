@@ -448,7 +448,12 @@ pub(crate) fn list_agent_hooks_in(home: &Path) -> Vec<AgentHookInfo> {
             let exists = check_existing_parent_dirs_non_symlink(&path).is_ok()
                 && fs::symlink_metadata(&path)
                     .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
-            let parsed = read_agent_hook_config_safe(&path);
+            let parsed = if exists {
+                crate::system::read_file_capped_nofollow(&path, 4 * 1024 * 1024)
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            } else {
+                None
+            };
             let cmd = parsed
                 .as_ref()
                 .and_then(|v| find_existing_cage_hook(v, primary_event));

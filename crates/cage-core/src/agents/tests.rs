@@ -2,7 +2,7 @@ use super::discover::{find_all_cli_binaries_in, proc_matches_agent, RunningProc}
 use super::registry::AGENT_SPECS;
 use super::uninstall::{
     assert_safe_agent_target, build_agent_uninstall_plan_in, execute_agent_uninstall_in,
-    extract_brew_formula_from_path, extract_npm_package_from_path,
+    extract_brew_formula_from_path, extract_npm_package_with_prefix,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -21,22 +21,22 @@ use std::path::{Path, PathBuf};
     fn extracts_npm_and_brew_packages_from_resolved_paths() {
         let home = Path::new("/Users/dev");
         let scoped = Path::new("/Users/dev/.nvm/versions/node/v22.23.2/lib/node_modules/@openai/codex/bin/codex.js");
-        let (npm_bin, pkg) = extract_npm_package_from_path(scoped, home).unwrap();
+        let (_, npm_bin, pkg) = extract_npm_package_with_prefix(scoped, home).unwrap();
         assert_eq!(pkg, "@openai/codex");
         assert_eq!(npm_bin, PathBuf::from("/Users/dev/.nvm/versions/node/v22.23.2/bin/npm"));
 
         let unscoped = Path::new("/opt/homebrew/lib/node_modules/opencode-cli/bin.js");
-        let (_, pkg2) = extract_npm_package_from_path(unscoped, home).unwrap();
+        let (_, _, pkg2) = extract_npm_package_with_prefix(unscoped, home).unwrap();
         assert_eq!(pkg2, "opencode-cli");
 
         let brew = Path::new("/opt/homebrew/Cellar/aider/0.82.0/bin/aider");
         assert_eq!(extract_brew_formula_from_path(brew).as_deref(), Some("aider"));
 
-        assert!(extract_npm_package_from_path(Path::new("/tmp/evil/lib/node_modules/pkg/bin.js"), home).is_none());
-        assert!(extract_npm_package_from_path(Path::new("/tmp/untrusted/.npm-global/lib/node_modules/pkg/bin.js"), home).is_none());
-        assert!(extract_npm_package_from_path(Path::new("/tmp/repo/.volta/x/lib/node_modules/pkg/bin.js"), home).is_none());
-        assert!(extract_npm_package_from_path(Path::new("/Users/other/.nvm/versions/node/v22/lib/node_modules/pkg/bin.js"), home).is_none());
-        assert!(extract_npm_package_from_path(Path::new("/opt/homebrew/lib/node_modules/--evil/bin.js"), home).is_none());
+        assert!(extract_npm_package_with_prefix(Path::new("/tmp/evil/lib/node_modules/pkg/bin.js"), home).is_none());
+        assert!(extract_npm_package_with_prefix(Path::new("/tmp/untrusted/.npm-global/lib/node_modules/pkg/bin.js"), home).is_none());
+        assert!(extract_npm_package_with_prefix(Path::new("/tmp/repo/.volta/x/lib/node_modules/pkg/bin.js"), home).is_none());
+        assert!(extract_npm_package_with_prefix(Path::new("/Users/other/.nvm/versions/node/v22/lib/node_modules/pkg/bin.js"), home).is_none());
+        assert!(extract_npm_package_with_prefix(Path::new("/opt/homebrew/lib/node_modules/--evil/bin.js"), home).is_none());
         assert!(extract_brew_formula_from_path(Path::new("/tmp/Cellar/aider/1.0/bin/aider")).is_none());
         assert!(extract_brew_formula_from_path(Path::new("/opt/homebrew/Cellar/--force/1.0/bin/x")).is_none());
     }

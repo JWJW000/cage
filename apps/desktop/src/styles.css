@@ -779,7 +779,6 @@ html, body, #root {
   color: var(--ink-primary);
 }
 
-/* Inputs */
 .mac-input {
   min-width: 0;
   height: 30px;

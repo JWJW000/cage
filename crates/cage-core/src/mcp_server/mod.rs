@@ -534,19 +534,18 @@ pub(super) fn optional_u64_clamped(
     }
 }
 
+fn trimmed_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn tool_accepts_project_path(tool_name: &str, args: &Value) -> bool {
     match tool_name {
         "list_projects" | "search_past_sessions" | "get_tool_trace_summary" => false,
-        "manage_memory_state_and_undo" => matches!(
-            args.get("action").and_then(|v| v.as_str()).map(str::trim),
-            Some("list_undo")
-        ),
-        "get_session_handoff" => args
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none(),
+        "manage_memory_state_and_undo" => matches!(trimmed_arg(args, "action"), Some("list_undo")),
+        "get_session_handoff" => trimmed_arg(args, "session_id").is_none(),
         _ => true,
     }
 }
@@ -578,11 +577,7 @@ fn collect_mcp_policy_dirs(
     }
 
     let project_path = if tool_accepts_project_path(tool_name, args) {
-        args.get("project_path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
+        trimmed_arg(args, "project_path").map(std::path::PathBuf::from)
     } else {
         None
     };
@@ -597,39 +592,22 @@ fn collect_mcp_policy_dirs(
         "sync_project_rules" => Some("canonical_rel_path"),
         _ => None,
     };
-    if let Some(key) = nested_target_key {
-        if let Some(raw) = args
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let p = std::path::Path::new(raw);
-            let full = if p.is_absolute() {
-                p.to_path_buf()
-            } else if let Some(ref proj) = project_path {
-                proj.join(p)
-            } else {
-                p.to_path_buf()
-            };
-            if let Some(parent) = dispatch_memory::deepest_existing_parent_dir(&full) {
-                push_unique_policy_dir(&mut dirs, &mut seen, parent);
-            }
+    if let Some(raw) = nested_target_key.and_then(|key| trimmed_arg(args, key)) {
+        let p = std::path::Path::new(raw);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(ref proj) = project_path {
+            proj.join(p)
+        } else {
+            p.to_path_buf()
+        };
+        if let Some(parent) = dispatch_memory::deepest_existing_parent_dir(&full) {
+            push_unique_policy_dir(&mut dirs, &mut seen, parent);
         }
     }
 
-    if tool_name == "manage_memory_state_and_undo"
-        && matches!(
-            args.get("action").and_then(|v| v.as_str()).map(str::trim),
-            Some("undo")
-        )
-    {
-        if let Some(uid) = args
-            .get("undo_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+    if tool_name == "manage_memory_state_and_undo" && trimmed_arg(args, "action") == Some("undo") {
+        if let Some(uid) = trimmed_arg(args, "undo_id") {
             if let Some(entry) = crate::memory_fix::find_undo_entry_by_id(uid) {
                 if !entry.project_path.trim().is_empty() {
                     push_unique_policy_dir(
@@ -678,14 +656,20 @@ fn enforce_mcp_server_policy_with_cwd(
     }
 
     let default_spec = crate::policy::RepoPolicySpec::default();
-    let mut approve_hit: Option<(Option<std::path::PathBuf>, Option<String>)> = None;
+    let specs_to_eval: Vec<(Option<&std::path::PathBuf>, &crate::policy::RepoPolicySpec)> =
+        if loaded_policies.is_empty() {
+            vec![(policy_dirs.first(), &default_spec)]
+        } else {
+            loaded_policies.iter().map(|(d, e)| (Some(d), e)).collect()
+        };
 
-    if loaded_policies.is_empty() {
+    let mut approve_hit: Option<(Option<std::path::PathBuf>, Option<String>)> = None;
+    for (dir_opt, eff) in specs_to_eval {
         let rule_match = crate::policy::evaluate_mcp_tool_rule_for_spec(
             "cage",
             tool_name,
             &cfg.mcp_tool_rules,
-            &default_spec,
+            eff,
         );
         match rule_match.action {
             crate::policy::McpToolRuleAction::Allow => {}
@@ -696,29 +680,8 @@ fn enforce_mcp_server_policy_with_cwd(
                 )));
             }
             crate::policy::McpToolRuleAction::Approve => {
-                approve_hit = Some((policy_dirs.first().cloned(), rule_match.matched_rule));
-            }
-        }
-    } else {
-        for (dir, eff) in &loaded_policies {
-            let rule_match = crate::policy::evaluate_mcp_tool_rule_for_spec(
-                "cage",
-                tool_name,
-                &cfg.mcp_tool_rules,
-                eff,
-            );
-            match rule_match.action {
-                crate::policy::McpToolRuleAction::Allow => {}
-                crate::policy::McpToolRuleAction::Deny => {
-                    return Err(CageError::SafetyBlocked(format!(
-                        "MCP 工具规则拒绝调用 `cage/{tool_name}`（{}）",
-                        rule_match.matched_rule.as_deref().unwrap_or("policy")
-                    )));
-                }
-                crate::policy::McpToolRuleAction::Approve => {
-                    if approve_hit.is_none() {
-                        approve_hit = Some((Some(dir.clone()), rule_match.matched_rule));
-                    }
+                if approve_hit.is_none() {
+                    approve_hit = Some((dir_opt.cloned(), rule_match.matched_rule));
                 }
             }
         }

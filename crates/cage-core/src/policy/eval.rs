@@ -795,11 +795,22 @@ pub fn evaluate_policy_check(
         let base_v = crate::guard::evaluate_file_access_in_cwd(wp, Some(&eval_cwd));
         let final_v = if base_v.decision == crate::guard::GuardDecision::Block {
             base_v
+        } else if let Some(pv) =
+            crate::guard::evaluate_write_persistence_access_with_cfg(wp, Some(&eval_cwd), &cfg)
+        {
+            pv
         } else if let Some(pv) = crate::guard::check_repo_protected_write_for_policy(
             wp,
             Some(&eval_cwd),
             &policy_root,
             &effective_policy.protected_write_paths,
+        ) {
+            pv
+        } else if let Some(pv) = crate::guard::check_target_repo_protected_write(
+            wp,
+            Some(&eval_cwd),
+            &cfg,
+            None,
         ) {
             pv
         } else {

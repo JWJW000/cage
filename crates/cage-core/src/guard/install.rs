@@ -263,7 +263,10 @@ pub fn resolve_cage_cli_command() -> String {
 pub(super) fn looks_like_cage_binary(path: &Path) -> bool {
     use std::io::Read;
     const MAX_BIN_SCAN_BYTES: u64 = 32 * 1024 * 1024;
-    let Ok(f) = fs::File::open(path) else {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Some(f) = crate::system::open_regular_nofollow(&canon) else {
         return false;
     };
     let mut bytes = Vec::new();

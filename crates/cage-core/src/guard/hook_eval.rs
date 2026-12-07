@@ -775,6 +775,12 @@ pub(super) fn evaluate_hook_rules_value(
                         }
                     }
                 }
+                if base_dirs.is_empty() {
+                    if let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                        base_dirs.push(c.to_string());
+                        targets.push(c.to_string());
+                    }
+                }
                 for base in &base_dirs {
                     for sub in &sub_patterns {
                         let clean_sub = sub.trim_start_matches("./");

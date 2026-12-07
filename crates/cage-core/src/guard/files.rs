@@ -328,6 +328,23 @@ pub(super) fn evaluate_file_access_with_cfg(
     best
 }
 
+fn home_dir_variants_lower() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(h) = dirs::home_dir() {
+        let raw = normalize_lexical_path(&h.display().to_string()).to_ascii_lowercase();
+        if !raw.is_empty() {
+            out.push(raw);
+        }
+        if let Ok(canon) = fs::canonicalize(&h) {
+            let c = normalize_lexical_path(&canon.display().to_string()).to_ascii_lowercase();
+            if !c.is_empty() && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn evaluate_search_dir_access_with_cfg(
     file_path: &str,
     cwd: Option<&str>,
@@ -350,9 +367,10 @@ pub(super) fn evaluate_search_dir_access_with_cfg(
         (".gemini", "Gemini CLI 凭据目录"),
         (".local/share/opencode", "OpenCode 凭据目录"),
     ];
-    let home_claude = dirs::home_dir().map(|h| {
-        normalize_lexical_path(&h.join(".claude").display().to_string()).to_ascii_lowercase()
-    });
+    let home_claudes: Vec<String> = home_dir_variants_lower()
+        .into_iter()
+        .map(|h| format!("{h}/.claude"))
+        .collect();
     let mut cands = vec![normalize_lexical_path(file_path)];
     if let Some(canon) = resolve_deepest_existing_canonical(file_path, cwd) {
         if !cands.contains(&canon) {
@@ -374,9 +392,9 @@ pub(super) fn evaluate_search_dir_access_with_cfg(
         }
         let is_home_claude = trimmed == "~/.claude"
             || trimmed.starts_with("~/.claude/")
-            || home_claude.as_deref().is_some_and(|hc| {
-                trimmed == hc || trimmed.starts_with(&format!("{hc}/"))
-            });
+            || home_claudes
+                .iter()
+                .any(|hc| trimmed == hc || trimmed.starts_with(&format!("{hc}/")));
         if is_home_claude {
             return GuardVerdict {
                 decision: dec,
@@ -389,7 +407,7 @@ pub(super) fn evaluate_search_dir_access_with_cfg(
     base
 }
 
-pub(super) fn evaluate_write_persistence_access_with_cfg(
+pub(crate) fn evaluate_write_persistence_access_with_cfg(
     file_path: &str,
     cwd: Option<&str>,
     cfg: &CageConfig,
@@ -405,8 +423,7 @@ pub(super) fn evaluate_write_persistence_access_with_cfg(
         ".bash_profile",
         ".profile",
     ];
-    let home_lower = dirs::home_dir()
-        .map(|h| normalize_lexical_path(&h.display().to_string()).to_ascii_lowercase());
+    let home_lowers = home_dir_variants_lower();
     let mut cands = vec![normalize_lexical_path(file_path)];
     if let Some(canon) = resolve_deepest_existing_canonical(file_path, cwd) {
         if !cands.contains(&canon) {
@@ -427,9 +444,9 @@ pub(super) fn evaluate_write_persistence_access_with_cfg(
         }
         for pf in PERSISTENCE_FILES {
             let is_home_pf = lower == format!("~/{pf}")
-                || home_lower
-                    .as_deref()
-                    .is_some_and(|hl| lower == format!("{hl}/{pf}"));
+                || home_lowers
+                    .iter()
+                    .any(|hl| lower == format!("{hl}/{pf}"));
             if is_home_pf {
                 return Some(GuardVerdict {
                     decision: dec,
@@ -527,7 +544,7 @@ pub(super) fn check_repo_protected_write(
     None
 }
 
-pub(super) fn check_target_repo_protected_write(
+pub(crate) fn check_target_repo_protected_write(
     raw_path: &str,
     cwd: Option<&str>,
     cfg: &CageConfig,

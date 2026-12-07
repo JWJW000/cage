@@ -681,7 +681,11 @@ export function MenuBarPopover({
                 values={block5h.sparkline}
                 width={54}
                 height={20}
-                color={block5h.status === "exceeds" ? "var(--coral)" : "var(--accent)"}
+                color={
+                  (cfg?.block_limit_usd ?? 0) > 0 && block5h.status === "exceeds"
+                    ? "var(--coral)"
+                    : "var(--accent)"
+                }
               />
               <div style={{ textAlign: "right" }}>
                 <div className="mono" style={{ fontSize: 12, fontWeight: 600 }}>

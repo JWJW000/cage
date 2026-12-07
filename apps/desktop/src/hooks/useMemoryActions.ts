@@ -38,7 +38,7 @@ export interface MemoryActionsDeps {
   setView: Dispatch<SetStateAction<ViewId>>;
   loadProjectMemory: (projectPath: string, force?: boolean) => Promise<void>;
   refresh: (silent?: boolean, force?: boolean) => Promise<void>;
-  showToast: (text: string, tone?: ToastMsg["tone"], undoId?: string) => void;
+  showToast: (text: string, tone?: ToastMsg["tone"], undoId?: string, forceUndo?: boolean) => void;
 }
 
 export function useMemoryActions(deps: MemoryActionsDeps) {
@@ -102,14 +102,14 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       const targetProj = selectedProjectPath;
       const prevPinned =
         memoryDetailRef.current?.facts.find((f) => f.id === factId)?.pinned ?? !pinned;
-      setMemoryDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              facts: prev.facts.map((f) => (f.id === factId ? { ...f, pinned } : f)),
-            }
-          : prev
-      );
+      setMemoryDetail((prev) => {
+        if (!prev) return prev;
+        const next = {
+          ...prev,
+          facts: prev.facts.map((f) => (f.id === factId ? { ...f, pinned } : f)),
+        };
+        return IS_DEMO ? recomputeDemoDetail(next) : next;
+      });
       if (IS_DEMO) {
         showToast(pinned ? "已锁定为人工确认真相" : "已取消锁定");
         return;
@@ -121,6 +121,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         if (targetProj && selectedProjectPathRef.current === targetProj) {
           await loadProjectMemory(targetProj);
         }
+        await refresh(true);
       } catch (e) {
         if (selectedProjectPathRef.current === targetProj) {
           setMemoryDetail((prev) =>
@@ -139,7 +140,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         inFlightRef.current.delete(opKey);
       }
     },
-    [loadProjectMemory, selectedProjectPath, selectedProjectPathRef, showToast]
+    [loadProjectMemory, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
@@ -150,16 +151,16 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       const targetProj = selectedProjectPath;
       const prevDismissed =
         memoryDetailRef.current?.facts.find((f) => f.id === factId)?.dismissed ?? !dismissed;
-      setMemoryDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              facts: prev.facts.map((f) => (f.id === factId ? { ...f, dismissed } : f)),
-            }
-          : prev
-      );
+      setMemoryDetail((prev) => {
+        if (!prev) return prev;
+        const next = {
+          ...prev,
+          facts: prev.facts.map((f) => (f.id === factId ? { ...f, dismissed } : f)),
+        };
+        return IS_DEMO ? recomputeDemoDetail(next) : next;
+      });
       if (IS_DEMO) {
-        showToast("已忽略此条记忆告警");
+        showToast(dismissed ? "已忽略此条记忆告警" : "已恢复显示此条记忆");
         return;
       }
       inFlightRef.current.add(opKey);
@@ -169,6 +170,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         if (targetProj && selectedProjectPathRef.current === targetProj) {
           await loadProjectMemory(targetProj);
         }
+        await refresh(true);
       } catch (e) {
         if (selectedProjectPathRef.current === targetProj) {
           setMemoryDetail((prev) =>
@@ -187,7 +189,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         inFlightRef.current.delete(opKey);
       }
     },
-    [loadProjectMemory, selectedProjectPath, selectedProjectPathRef, showToast]
+    [loadProjectMemory, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
@@ -906,7 +908,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
 
 
   const handleUndoMemoryMutation = useCallback(
-    async (undoId: string): Promise<boolean> => {
+    async (undoId: string, force = false): Promise<"ok" | "conflict" | "error"> => {
       if (IS_DEMO) {
         const snap = demoUndoSnapshotsRef.current[undoId];
         if (snap) {
@@ -915,7 +917,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
           );
           setMemoryDetail({ ...snap, undo_history: hist });
           showToast("已撤销上次修改并恢复原文档");
-          return true;
+          return "ok";
         }
         if (memoryDetail) {
           setMemoryDetail({
@@ -925,53 +927,42 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
             ),
           });
           showToast("已撤销记录并恢复原文档");
-          return true;
+          return "ok";
         }
-        return false;
+        return "error";
       }
       const opKey = "undo-memory";
-      if (inFlightRef.current.has(opKey)) return false;
+      if (inFlightRef.current.has(opKey)) return "error";
       inFlightRef.current.add(opKey);
       const targetProj = selectedProjectPath;
       try {
-        let res: MemoryMutationResult;
-        try {
-          res = await invoke<MemoryMutationResult>("undo_memory_mutation", {
-            undoId,
-            force: false,
-          });
-        } catch (err) {
-          const msg = String(err);
-          const isHashConflict =
-            msg.includes("哈希") ||
-            msg.includes("已被修改") ||
-            msg.includes("已被后续修改") ||
-            msg.includes("已变化") ||
-            msg.includes("冲突") ||
-            msg.toLowerCase().includes("modified") ||
-            msg.toLowerCase().includes("force");
-          if (
-            isHashConflict &&
-            typeof window !== "undefined" &&
-            window.confirm("目标文件在撤销点之后已被修改，仍要强制恢复该历史版本吗？")
-          ) {
-            res = await invoke<MemoryMutationResult>("undo_memory_mutation", {
-              undoId,
-              force: true,
-            });
-          } else {
-            throw err;
-          }
-        }
+        const res = await invoke<MemoryMutationResult>("undo_memory_mutation", {
+          undoId,
+          force,
+        });
         showToast(res.message);
         if (targetProj && selectedProjectPathRef.current === targetProj) {
           await loadProjectMemory(targetProj);
         }
         await refresh(true);
-        return true;
+        return "ok";
       } catch (e) {
-        showToast(`撤销失败：${String(e)}`, "err");
-        return false;
+        const msg = String(e);
+        const isHashConflict =
+          !force &&
+          (msg.includes("哈希") ||
+            msg.includes("已被修改") ||
+            msg.includes("已被后续修改") ||
+            msg.includes("已变化") ||
+            msg.includes("冲突") ||
+            msg.toLowerCase().includes("modified") ||
+            msg.toLowerCase().includes("force"));
+        if (isHashConflict) {
+          showToast("目标文件在撤销点后已修改，如需覆盖请点击强制恢复", "err", undoId, true);
+          return "conflict";
+        }
+        showToast(`撤销失败：${msg}`, "err");
+        return "error";
       } finally {
         inFlightRef.current.delete(opKey);
       }
@@ -1367,12 +1358,10 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
   const handleOpenProjectMemory = useCallback(
     (projectPath: string) => {
       if (!projectPath || projectPath === "unknown") return;
-      const match = status?.memory_overview.projects.find(
-        (p) =>
-          p.path === projectPath ||
-          projectPath.endsWith(`/${p.name}`) ||
-          p.name === projectPath
-      );
+      const projects = status?.memory_overview.projects ?? [];
+      const match =
+        projects.find((p) => p.path === projectPath) ??
+        projects.find((p) => projectPath.endsWith(`/${p.name}`) || p.name === projectPath);
       setSelectedProjectPath(match ? match.path : projectPath);
       setView("memory");
     },

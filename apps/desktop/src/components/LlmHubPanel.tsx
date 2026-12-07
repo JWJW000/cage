@@ -184,6 +184,15 @@ export function LlmHubPanel({
     return ref;
   };
 
+  const firstEnabledRef = (providers: LlmProviderConfig[]): LlmModelRef | null => {
+    for (const p of providers) {
+      if (!p.enabled) continue;
+      const m = p.models.find((x) => x.enabled);
+      if (m) return { provider_id: p.id, model_id: m.id };
+    }
+    return null;
+  };
+
   const updateProvider = (
     id: string,
     patch: Partial<LlmProviderConfig>,
@@ -195,7 +204,7 @@ export function LlmHubPanel({
         return {
           ...cur,
           providers: nextProviders,
-          default_model: clearRefIf(cur.default_model, id),
+          default_model: clearRefIf(cur.default_model, id) ?? firstEnabledRef(nextProviders),
           audit_model: clearRefIf(cur.audit_model, id),
           fallback_model: clearRefIf(cur.fallback_model, id),
         };
@@ -203,40 +212,50 @@ export function LlmHubPanel({
       return {
         ...cur,
         providers: nextProviders,
+        default_model: cur.default_model ?? firstEnabledRef(nextProviders),
       };
     }, options);
 
   const handleToggleModelEnabled = (providerId: string, modelId: string, enabled: boolean) => {
-    mutateHub((cur) => ({
-      ...cur,
-      providers: cur.providers.map((p) =>
+    mutateHub((cur) => {
+      const nextProviders = cur.providers.map((p) =>
         p.id === providerId
           ? {
               ...p,
               models: p.models.map((x) => (x.id === modelId ? { ...x, enabled } : x)),
             }
           : p
-      ),
-      default_model: enabled ? cur.default_model : clearRefIf(cur.default_model, providerId, modelId),
-      audit_model: enabled ? cur.audit_model : clearRefIf(cur.audit_model, providerId, modelId),
-      fallback_model: enabled
-        ? cur.fallback_model
-        : clearRefIf(cur.fallback_model, providerId, modelId),
-    }));
+      );
+      return {
+        ...cur,
+        providers: nextProviders,
+        default_model: enabled
+          ? cur.default_model ?? firstEnabledRef(nextProviders)
+          : clearRefIf(cur.default_model, providerId, modelId) ?? firstEnabledRef(nextProviders),
+        audit_model: enabled ? cur.audit_model : clearRefIf(cur.audit_model, providerId, modelId),
+        fallback_model: enabled
+          ? cur.fallback_model
+          : clearRefIf(cur.fallback_model, providerId, modelId),
+      };
+    });
   };
 
   const handleRemoveModel = (providerId: string, modelId: string) => {
-    mutateHub((cur) => ({
-      ...cur,
-      providers: cur.providers.map((p) =>
+    mutateHub((cur) => {
+      const nextProviders = cur.providers.map((p) =>
         p.id === providerId
           ? { ...p, models: p.models.filter((x) => x.id !== modelId) }
           : p
-      ),
-      default_model: clearRefIf(cur.default_model, providerId, modelId),
-      audit_model: clearRefIf(cur.audit_model, providerId, modelId),
-      fallback_model: clearRefIf(cur.fallback_model, providerId, modelId),
-    }));
+      );
+      return {
+        ...cur,
+        providers: nextProviders,
+        default_model:
+          clearRefIf(cur.default_model, providerId, modelId) ?? firstEnabledRef(nextProviders),
+        audit_model: clearRefIf(cur.audit_model, providerId, modelId),
+        fallback_model: clearRefIf(cur.fallback_model, providerId, modelId),
+      };
+    });
   };
 
   const handleAddFromPreset = (preset: LlmPresetDef) => {
@@ -288,13 +307,16 @@ export function LlmHubPanel({
   };
 
   const handleDeleteProvider = (id: string) => {
-    mutateHub((cur) => ({
-      ...cur,
-      providers: cur.providers.filter((p) => p.id !== id),
-      default_model: clearRefIf(cur.default_model, id),
-      audit_model: clearRefIf(cur.audit_model, id),
-      fallback_model: clearRefIf(cur.fallback_model, id),
-    }));
+    mutateHub((cur) => {
+      const nextProviders = cur.providers.filter((p) => p.id !== id);
+      return {
+        ...cur,
+        providers: nextProviders,
+        default_model: clearRefIf(cur.default_model, id) ?? firstEnabledRef(nextProviders),
+        audit_model: clearRefIf(cur.audit_model, id),
+        fallback_model: clearRefIf(cur.fallback_model, id),
+      };
+    });
     setConfirmDeleteId(null);
   };
 

@@ -221,10 +221,10 @@ export function RepoPolicyCard({
                     const raw = policyReport.raw_policy;
                     setPolicySandboxDraft(raw.sandbox_profile ?? "strict");
                     setPolicyEnvDraft(raw.env_policy ?? "scrub");
-                    setPolicyProtectedDraft(raw.protected_write_paths.join(", "));
-                    setPolicyBlockedCmdDraft(raw.blocked_command_patterns.join(", "));
+                    setPolicyProtectedDraft(raw.protected_write_paths.join("\n"));
+                    setPolicyBlockedCmdDraft(raw.blocked_command_patterns.join("\n"));
                     setPolicyAllowedMcpDraft(raw.allowed_mcp_servers.join(", "));
-                    setPolicyMcpRulesDraft((raw.mcp_tool_rules ?? []).join(", "));
+                    setPolicyMcpRulesDraft((raw.mcp_tool_rules ?? []).join("\n"));
                     setPolicyDailyBudgetDraft(
                       raw.daily_budget_usd != null ? String(raw.daily_budget_usd) : ""
                     );
@@ -349,27 +349,33 @@ export function RepoPolicyCard({
               />
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 6 }}>
-              <input
+              <textarea
+                rows={2}
                 className="mac-input mono"
-                placeholder="保护写入路径，逗号分隔"
+                style={{ resize: "vertical", minHeight: 52, lineHeight: 1.45 }}
+                placeholder="保护写入路径 · 每行一条"
                 value={policyProtectedDraft}
                 onChange={(e) => setPolicyProtectedDraft(e.target.value)}
               />
-              <input
+              <textarea
+                rows={2}
                 className="mac-input mono"
-                placeholder="拦截命令正则，逗号分隔"
+                style={{ resize: "vertical", minHeight: 52, lineHeight: 1.45 }}
+                placeholder="拦截命令正则 · 每行一条"
                 value={policyBlockedCmdDraft}
                 onChange={(e) => setPolicyBlockedCmdDraft(e.target.value)}
               />
               <input
                 className="mac-input mono"
-                placeholder="允许的 MCP 服务，逗号分隔"
+                placeholder="允许的 MCP 服务 · 逗号分隔"
                 value={policyAllowedMcpDraft}
                 onChange={(e) => setPolicyAllowedMcpDraft(e.target.value)}
               />
-              <input
+              <textarea
+                rows={2}
                 className="mac-input mono"
-                placeholder="MCP 工具防火墙规则，如 deny:fs::write_*"
+                style={{ resize: "vertical", minHeight: 52, lineHeight: 1.45 }}
+                placeholder="MCP 工具防火墙规则 · 每行一条"
                 value={policyMcpRulesDraft}
                 onChange={(e) => setPolicyMcpRulesDraft(e.target.value)}
               />
@@ -402,16 +408,21 @@ export function RepoPolicyCard({
                   const seq = ++policySeqRef.current;
                   setPolicyLoading(true);
                   try {
-                    const parseList = (s: string) =>
+                    const parseCommaList = (s: string) =>
                       s
-                        .split(",")
+                        .split(/[,\r\n]+/)
+                        .map((x) => x.trim())
+                        .filter(Boolean);
+                    const parseLines = (s: string) =>
+                      s
+                        .split(/\r?\n/)
                         .map((x) => x.trim())
                         .filter(Boolean);
                     const parseOptNum = (s: string) => {
                       const n = Number(s.trim());
                       return s.trim() && Number.isFinite(n) && n > 0 ? n : null;
                     };
-                    const parsedAllowedMcp = parseList(policyAllowedMcpDraft);
+                    const parsedAllowedMcp = parseCommaList(policyAllowedMcpDraft);
                     const preserveDenyAllMcp =
                       Boolean(policyReport?.raw_policy?.allowed_mcp_servers_enforced) &&
                       (policyReport?.raw_policy?.allowed_mcp_servers?.length ?? 0) === 0;
@@ -420,15 +431,15 @@ export function RepoPolicyCard({
                       {
                         sandbox_profile: policySandboxDraft,
                         env_policy: policyEnvDraft,
-                        protected_write_paths: parseList(policyProtectedDraft),
+                        protected_write_paths: parseLines(policyProtectedDraft),
                         allowed_write_paths:
                           policyReport?.raw_policy?.allowed_write_paths ?? [],
                         pass_env: policyReport?.raw_policy?.pass_env ?? [],
-                        blocked_command_patterns: parseList(policyBlockedCmdDraft),
+                        blocked_command_patterns: parseLines(policyBlockedCmdDraft),
                         allowed_mcp_servers: parsedAllowedMcp,
                         allowed_mcp_servers_enforced:
                           parsedAllowedMcp.length > 0 || preserveDenyAllMcp,
-                        mcp_tool_rules: parseList(policyMcpRulesDraft),
+                        mcp_tool_rules: parseLines(policyMcpRulesDraft),
                         daily_budget_usd: parseOptNum(policyDailyBudgetDraft),
                         monthly_budget_usd: parseOptNum(policyMonthlyBudgetDraft),
                       },

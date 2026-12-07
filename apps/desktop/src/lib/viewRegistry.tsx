@@ -6,6 +6,7 @@ export interface ToastMsg {
   text: string;
   tone: "ok" | "err" | "info";
   undoId?: string;
+  forceUndo?: boolean;
 }
 
 export const VIEW_TITLES: Record<ViewId, string> = {

@@ -133,7 +133,9 @@ export function SessionsTab({
           sessionSearch.hits.map((hit) => {
             const isSel = activeReplaySessionId === hit.session_id;
             const replayRef =
-              hit.agent_id === "opencode" ? hit.session_id : hit.source_path || hit.session_id;
+              hit.agent_id === "opencode" || hit.agent_id === "cursor"
+                ? hit.session_id
+                : hit.source_path || hit.session_id;
             return (
               <div
                 key={`${hit.agent_id}-${hit.session_id}`}

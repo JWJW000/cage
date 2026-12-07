@@ -133,15 +133,23 @@ export function BillingView({
     () => Math.max(0.0001, ...activeCost.by_project.map((x) => x.usage.cost_usd)),
     [activeCost.by_project]
   );
-  const budgetUsd = Math.max(1, cfg.monthly_budget_usd);
-  const budgetRatio = status.cost_30d.total.cost_usd / budgetUsd;
-  const budgetPct = Math.min(999, Math.round(budgetRatio * 100));
-  const budgetColor =
-    budgetRatio >= 0.85
-      ? "var(--coral)"
-      : budgetRatio >= 0.6
-      ? "var(--amber)"
-      : "var(--emerald)";
+  const hasMonthlyBudget = cfg.monthly_budget_usd > 0;
+  const budgetUsd = hasMonthlyBudget ? cfg.monthly_budget_usd : 0;
+  const budgetRatio = hasMonthlyBudget ? status.cost_30d.total.cost_usd / budgetUsd : 0;
+  const budgetPct = hasMonthlyBudget ? Math.min(999, Math.round(budgetRatio * 100)) : 0;
+  const budgetColor = !hasMonthlyBudget
+    ? "var(--emerald)"
+    : budgetRatio >= 0.85
+    ? "var(--coral)"
+    : budgetRatio >= 0.6
+    ? "var(--amber)"
+    : "var(--emerald)";
+  const block5hTagTone =
+    cfg.block_limit_usd > 0 && status.active_block_5h.status === "exceeds"
+      ? "coral"
+      : cfg.block_limit_usd > 0 && status.active_block_5h.status === "warning"
+      ? "amber"
+      : "emerald";
 
   const effFx = cfg.fx_rate * cfg.group_multiplier;
   const discountFold = (effFx / 7.25) * 10;
@@ -247,22 +255,25 @@ export function BillingView({
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
               <RingGauge
-                ratio={Math.min(1, budgetRatio)}
+                ratio={hasMonthlyBudget ? Math.min(1, budgetRatio) : 0}
                 size={112}
                 strokeWidth={8}
                 color={budgetColor}
                 centerPrimary={fmtMoney(status.cost_30d.total.cost_usd, cfg)}
-                centerSecondary={`月预算 ${budgetPct}%`}
+                centerSecondary={hasMonthlyBudget ? `月预算 ${budgetPct}%` : "未设上限"}
               />
               <div className="muted mono" style={{ fontSize: 11.5 }}>
-                预算上限 {fmtMoney(budgetUsd, cfg)} · 今日 {fmtMoney(status.today_cost_usd, cfg)}
+                {hasMonthlyBudget
+                  ? `预算上限 ${fmtMoney(budgetUsd, cfg)}`
+                  : "月预算未设上限"}{" "}
+                · 今日 {fmtMoney(status.today_cost_usd, cfg)}
               </div>
             </div>
 
             <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <span style={{ fontSize: 12, fontWeight: 600 }}>5 小时滚动窗口</span>
-                <span className={`tag ${status.active_block_5h.status === "exceeds" ? "coral" : status.active_block_5h.status === "warning" ? "amber" : "emerald"}`}>
+                <span className={`tag ${block5hTagTone}`}>
                   {status.active_block_5h.active ? "活跃中" : "空闲"}
                 </span>
               </div>

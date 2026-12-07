@@ -98,7 +98,7 @@ interface Props {
     contentLine: string,
     dismissFactId: string | null
   ) => Promise<boolean>;
-  onUndoMutation: (undoId: string) => Promise<boolean>;
+  onUndoMutation: (undoId: string, force?: boolean) => Promise<"ok" | "conflict" | "error">;
   onQueryMemory: (query: string, useAi: boolean) => Promise<MemoryQueryAnswer | null>;
   onExportGraphReport: (writeToRepo: boolean) => Promise<GraphReportExportResult | null>;
   cageMcpStatus: CageMcpStatusOverview | null;
@@ -270,11 +270,14 @@ export function MemoryView({
   }, [hub?.providers]);
 
   const activeAuditRef = hub?.audit_model ?? hub?.default_model ?? null;
-  const activeAuditValue =
+  const rawAuditValue =
     activeAuditRef && activeAuditRef.provider_id && activeAuditRef.model_id
       ? `${activeAuditRef.provider_id}::${activeAuditRef.model_id}`
       : "";
-  const hasReadyLlm = modelQuickOptions.length > 0 && Boolean(activeAuditValue);
+  const effectiveAuditValue = modelQuickOptions.some((o) => o.value === rawAuditValue)
+    ? rawAuditValue
+    : modelQuickOptions[0]?.value ?? "";
+  const hasReadyLlm = Boolean(effectiveAuditValue);
 
   const projectOptions = useMemo(
     () =>
@@ -432,7 +435,7 @@ export function MemoryView({
           <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
             {modelQuickOptions.length > 0 && (
               <MacPopUpButton
-                value={activeAuditValue}
+                value={effectiveAuditValue}
                 options={modelQuickOptions}
                 onChange={handleQuickSelectModel}
               />

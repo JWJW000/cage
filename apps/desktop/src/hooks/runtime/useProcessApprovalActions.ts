@@ -53,15 +53,18 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast(enabled ? "已开启开机自启" : "已关闭开机自启");
         return;
       }
-      try {
-        const msg = await invoke<string>("update_autostart", { enabled });
-        setStatus((prev) => (prev ? { ...prev, autostart_enabled: enabled } : prev));
-        showToast(msg);
-      } catch (e) {
-        showToast(`设置开机自启失败：${String(e)}`, "err");
-      }
+      await runInFlight("toggle-autostart", async () => {
+        try {
+          const msg = await invoke<string>("update_autostart", { enabled });
+          setStatus((prev) => (prev ? { ...prev, autostart_enabled: enabled } : prev));
+          showToast(msg);
+          await refresh(true);
+        } catch (e) {
+          showToast(`设置开机自启失败：${String(e)}`, "err");
+        }
+      });
     },
-    [showToast]
+    [refresh, runInFlight, setStatus, showToast]
   );
 
   const handleTestNotify = useCallback(async () => {

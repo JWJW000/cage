@@ -47,10 +47,15 @@ export function GuardCleanerTab({
     setConfirmClean(false);
   }, [selectedCacheIds]);
 
+  const effectiveCatFilter = useMemo(() => {
+    if (!catFilter) return null;
+    return status.cleaner.items.some((i) => i.category === catFilter) ? catFilter : null;
+  }, [catFilter, status.cleaner.items]);
+
   const visibleCacheItems = useMemo(() => {
-    if (!catFilter) return status.cleaner.items;
-    return status.cleaner.items.filter((i) => i.category === catFilter);
-  }, [status.cleaner.items, catFilter]);
+    if (!effectiveCatFilter) return status.cleaner.items;
+    return status.cleaner.items.filter((i) => i.category === effectiveCatFilter);
+  }, [status.cleaner.items, effectiveCatFilter]);
 
   const selectedBytes = useMemo(() => {
     const set = new Set(selectedCacheIds);
@@ -113,7 +118,7 @@ export function GuardCleanerTab({
 
         <SegmentedBar
           height={18}
-          highlightId={catFilter ?? hoverCat}
+          highlightId={effectiveCatFilter ?? hoverCat}
           onHover={setHoverCat}
           onSelect={handleToggleCatFilter}
           segments={status.cleaner.categories.map((c) => {
@@ -130,8 +135,10 @@ export function GuardCleanerTab({
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", fontSize: 11.5 }}>
           {status.cleaner.categories.map((c) => {
             const info = cacheCategoryLabel(c.category);
-            const active = catFilter === c.category;
-            const dimmed = (catFilter && !active) || (!catFilter && hoverCat && hoverCat !== c.category);
+            const active = effectiveCatFilter === c.category;
+            const dimmed =
+              (effectiveCatFilter && !active) ||
+              (!effectiveCatFilter && hoverCat && hoverCat !== c.category);
             return (
               <button
                 key={c.category}
@@ -155,7 +162,7 @@ export function GuardCleanerTab({
               </button>
             );
           })}
-          {catFilter && (
+          {effectiveCatFilter && (
             <button
               type="button"
               className="btn ghost sm"
@@ -171,7 +178,7 @@ export function GuardCleanerTab({
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
           <span className="group-caption" style={{ paddingBottom: 0 }}>
             扫描到 {status.cleaner.items.length} 项缓存
-            {catFilter ? ` · 当前分类 ${visibleCacheItems.length} 项` : ""} · 已选{" "}
+            {effectiveCatFilter ? ` · 当前分类 ${visibleCacheItems.length} 项` : ""} · 已选{" "}
             <strong className="mono" style={{ color: "var(--ink-primary)" }}>
               {selectedCacheIds.length}
             </strong>{" "}

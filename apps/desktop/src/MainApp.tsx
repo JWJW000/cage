@@ -285,8 +285,8 @@ export function MainApp({
   }, [status?.config.notify_filter]);
 
   const showToast = useCallback(
-    (text: string, tone: ToastMsg["tone"] = "ok", undoId?: string) => {
-      setToast({ text, tone, undoId });
+    (text: string, tone: ToastMsg["tone"] = "ok", undoId?: string, forceUndo?: boolean) => {
+      setToast({ text, tone, undoId, forceUndo });
       if (toastTimer.current) window.clearTimeout(toastTimer.current);
       toastTimer.current = window.setTimeout(() => setToast(null), undoId ? 8500 : 4200);
     },
@@ -1172,15 +1172,16 @@ export function MainApp({
           <span style={{ flex: 1 }}>{toast.text}</span>
           {toast.undoId && (
             <button
-              className="btn sm"
+              className={`btn sm ${toast.forceUndo ? "danger" : ""}`}
               style={{ flexShrink: 0 }}
               onClick={() => {
                 const uid = toast.undoId!;
+                const force = Boolean(toast.forceUndo);
                 setToast(null);
-                handleUndoMemoryMutation(uid);
+                void handleUndoMemoryMutation(uid, force);
               }}
             >
-              <RotateCcw size={11} /> 撤销
+              <RotateCcw size={11} /> {toast.forceUndo ? "强制恢复" : "撤销"}
             </button>
           )}
           <button type="button" className="icon-btn" aria-label="关闭提示" onClick={() => setToast(null)}>

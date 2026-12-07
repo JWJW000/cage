@@ -14,7 +14,7 @@ interface Props {
   onCloseBatch: () => void;
   onCloseUndo: () => void;
   onBatchFix: (items: BatchFixItem[]) => Promise<boolean>;
-  onUndoMutation: (undoId: string) => Promise<boolean>;
+  onUndoMutation: (undoId: string, force?: boolean) => Promise<"ok" | "conflict" | "error">;
 }
 
 export function MemoryModals({
@@ -30,6 +30,7 @@ export function MemoryModals({
   const [batchCheckedIds, setBatchCheckedIds] = useState<Set<string>>(new Set());
   const [applyingBatch, setApplyingBatch] = useState(false);
   const [undoingId, setUndoingId] = useState<string | null>(null);
+  const [confirmForceUndoId, setConfirmForceUndoId] = useState<string | null>(null);
   const prevBatchOpenRef = useRef(false);
   const batchDialogRef = useRef<HTMLDivElement | null>(null);
   const undoDialogRef = useRef<HTMLDivElement | null>(null);
@@ -56,6 +57,10 @@ export function MemoryModals({
       });
     }
   }, [batchModalOpen, autoFixableFacts]);
+
+  useEffect(() => {
+    if (!undoModalOpen) setConfirmForceUndoId(null);
+  }, [undoModalOpen]);
 
   useEscapeLayer(batchModalOpen || undoModalOpen, ESCAPE_PRIORITY.MODAL, () => {
     onCloseBatch();
@@ -233,8 +238,37 @@ export function MemoryModals({
                         </div>
                         {entry.undone ? (
                           <span className="tag muted" style={{ flexShrink: 0 }}>已撤销</span>
+                        ) : confirmForceUndoId === entry.id ? (
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="btn danger sm"
+                              disabled={undoingId !== null}
+                              onClick={async () => {
+                                if (undoingId !== null) return;
+                                setUndoingId(entry.id);
+                                try {
+                                  const res = await onUndoMutation(entry.id, true);
+                                  if (res === "ok") setConfirmForceUndoId(null);
+                                } finally {
+                                  setUndoingId(null);
+                                }
+                              }}
+                            >
+                              <RotateCcw size={11} /> {undoingId === entry.id ? "恢复中..." : "强制恢复"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              disabled={undoingId !== null}
+                              onClick={() => setConfirmForceUndoId(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
                         ) : (
                           <button
+                            type="button"
                             className="btn sm"
                             style={{ flexShrink: 0 }}
                             disabled={undoingId !== null}
@@ -242,7 +276,8 @@ export function MemoryModals({
                               if (undoingId !== null) return;
                               setUndoingId(entry.id);
                               try {
-                                await onUndoMutation(entry.id);
+                                const res = await onUndoMutation(entry.id, false);
+                                if (res === "conflict") setConfirmForceUndoId(entry.id);
                               } finally {
                                 setUndoingId(null);
                               }

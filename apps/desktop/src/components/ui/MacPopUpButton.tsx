@@ -48,7 +48,10 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
     updateHighlighted(selectedIdx);
   }, [open, selectedIdx]);
 
-  useEscapeLayer(open, ESCAPE_PRIORITY.POPUP, () => setOpen(false));
+  useEscapeLayer(open, ESCAPE_PRIORITY.POPUP, () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  });
 
   useEffect(() => {
     if (!open || highlightedIdx < 0) return;
@@ -158,6 +161,7 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
                 onClick={() => {
                   onChange(opt.value);
                   setOpen(false);
+                  triggerRef.current?.focus();
                 }}
               >
                 <span style={{ width: 14, display: "inline-flex", justifyContent: "center", flexShrink: 0 }}>

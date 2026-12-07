@@ -134,15 +134,17 @@ export function OverviewView({
   const glowClass =
     score >= 85 ? "glow-emerald" : score >= 70 ? "glow-amber" : "glow-coral";
 
-  const budgetUsd = Math.max(1, status.config.monthly_budget_usd);
-  const budgetRatio = status.cost_30d.total.cost_usd / budgetUsd;
-  const budgetPct = Math.min(999, Math.round(budgetRatio * 100));
-  const budgetColor =
-    budgetRatio >= 0.85
-      ? "var(--coral)"
-      : budgetRatio >= 0.6
-      ? "var(--amber)"
-      : "var(--emerald)";
+  const hasMonthlyBudget = status.config.monthly_budget_usd > 0;
+  const budgetUsd = hasMonthlyBudget ? status.config.monthly_budget_usd : 0;
+  const budgetRatio = hasMonthlyBudget ? status.cost_30d.total.cost_usd / budgetUsd : 0;
+  const budgetPct = hasMonthlyBudget ? Math.min(999, Math.round(budgetRatio * 100)) : 0;
+  const budgetColor = !hasMonthlyBudget
+    ? "var(--emerald)"
+    : budgetRatio >= 0.85
+    ? "var(--coral)"
+    : budgetRatio >= 0.6
+    ? "var(--amber)"
+    : "var(--emerald)";
 
   const fixableFinding = status.audit.findings.find((f) => isAutoFixableAudit(f.id));
   const memRatio = status.system.memory_percent / 100;
@@ -311,11 +313,11 @@ export function OverviewView({
               </div>
 
               <RingGauge
-                ratio={Math.min(1, budgetRatio)}
+                ratio={hasMonthlyBudget ? Math.min(1, budgetRatio) : 0}
                 size={64}
                 strokeWidth={6}
                 color={budgetColor}
-                centerPrimary={`${budgetPct}%`}
+                centerPrimary={hasMonthlyBudget ? `${budgetPct}%` : "未设"}
               />
             </div>
 
@@ -335,7 +337,7 @@ export function OverviewView({
                   width={58}
                   height={22}
                   color={
-                    status.active_block_5h.status === "exceeds"
+                    status.config.block_limit_usd > 0 && status.active_block_5h.status === "exceeds"
                       ? "var(--coral)"
                       : "var(--accent)"
                   }

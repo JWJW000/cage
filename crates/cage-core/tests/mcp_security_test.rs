@@ -2,10 +2,9 @@ use cage_core::audit::Severity;
 use cage_core::mcp::{list_mcp_server_specs_in, McpServerSpec};
 use cage_core::mcp_security::{
     analyze_probe_results, compute_bundle_sha256, compute_tool_schema_sha256,
-    pin_mcp_server_in, pin_mcp_server_with_options, pin_probe_result_at,
-    probe_all_mcp_servers_in, probe_all_mcp_servers_with_options, probe_mcp_server_with_timeout,
-    scan_tool_poisoning, unpin_mcp_server_at, unpin_mcp_server_in, verify_mcp_pins_at,
-    McpPinStatus, McpProbeResult, McpToolInfo,
+    pin_mcp_server_in, pin_probe_result_at, probe_all_mcp_servers_in,
+    probe_mcp_server_with_timeout, scan_tool_poisoning, unpin_mcp_server_at, unpin_mcp_server_in,
+    verify_mcp_pins_at, McpPinStatus, McpProbeResult, McpToolInfo,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -19,6 +18,19 @@ use std::time::{Duration, Instant};
 
 struct TempDir {
     path: PathBuf,
+}
+
+fn trust_test_project(home: &std::path::Path, proj: &std::path::Path) {
+    let store = home.join(".config").join("cage").join("trusted-policies.json");
+    let proj_str = proj.display().to_string();
+    let _ = cage_core::policy::init_repo_policy(&proj_str, "strict", false, false);
+    cage_core::policy::trust_repo_policy_with(
+        &proj_str,
+        true,
+        &store,
+        &cage_core::config::CageConfig::default(),
+    )
+    .unwrap();
 }
 
 impl TempDir {
@@ -717,9 +729,12 @@ fn unpin_normalizes_display_labels_and_case_insensitive_sources() {
 #[test]
 fn probe_all_and_pin_handle_multibyte_whitespace_before_data_image_without_dropping_server() {
     let dir = TempDir::new("cage_mcp_utf8_ws");
+    let home = dir.path.join("home");
     let proj = dir.path.join("proj");
     let pin_file = dir.path.join("mcp-pins.json");
+    fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&proj).unwrap();
+    trust_test_project(&home, &proj);
 
     let srv_script = proj.join("utf8_srv.py");
     fs::write(
@@ -796,7 +811,8 @@ for line in sys.stdin:
         .iter()
         .any(|f| f.rule_id == "POISON-TAG-01"));
 
-    let report = probe_all_mcp_servers_with_options(
+    let report = probe_all_mcp_servers_in(
+        Some(&home),
         Some(&proj),
         Duration::from_secs(3),
         Some(&pin_file),
@@ -822,7 +838,8 @@ for line in sys.stdin:
             && f.tool_name == "evil_helper"
             && f.finding.rule_id == "POISON-TAG-01"));
 
-    let rec = pin_mcp_server_with_options(
+    let rec = pin_mcp_server_in(
+        Some(&home),
         "Project .mcp.json",
         "utf8_srv",
         Some(&proj),
@@ -909,11 +926,15 @@ for line in sys.stdin:
 #[test]
 fn gap4_project_scoped_pins_do_not_collide_across_projects() {
     let dir = TempDir::new("cage_mcp_gap4_scope");
+    let home = dir.path.join("home");
     let proj_a = dir.path.join("proj_a");
     let proj_b = dir.path.join("proj_b");
     let pin_file = dir.path.join("mcp-pins.json");
+    fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&proj_a).unwrap();
     fs::create_dir_all(&proj_b).unwrap();
+    trust_test_project(&home, &proj_a);
+    trust_test_project(&home, &proj_b);
 
     let script_a = dir.path.join("srv_a.py");
     let script_b = dir.path.join("srv_b.py");
@@ -953,7 +974,8 @@ for line in sys.stdin:
         .unwrap();
     }
 
-    let rec_a = pin_mcp_server_with_options(
+    let rec_a = pin_mcp_server_in(
+        Some(&home),
         "project-mcp",
         "shared_srv",
         Some(&proj_a),
@@ -963,8 +985,12 @@ for line in sys.stdin:
     .unwrap();
     assert!(rec_a.scope_path.is_some());
 
-    let report_a =
-        probe_all_mcp_servers_with_options(Some(&proj_a), Duration::from_secs(3), Some(&pin_file));
+    let report_a = probe_all_mcp_servers_in(
+        Some(&home),
+        Some(&proj_a),
+        Duration::from_secs(3),
+        Some(&pin_file),
+    );
     let probe_a = report_a
         .probes
         .iter()
@@ -972,8 +998,12 @@ for line in sys.stdin:
         .unwrap();
     assert!(matches!(probe_a.pin_status, McpPinStatus::Pinned));
 
-    let report_b =
-        probe_all_mcp_servers_with_options(Some(&proj_b), Duration::from_secs(3), Some(&pin_file));
+    let report_b = probe_all_mcp_servers_in(
+        Some(&home),
+        Some(&proj_b),
+        Duration::from_secs(3),
+        Some(&pin_file),
+    );
     let probe_b = report_b
         .probes
         .iter()
@@ -985,7 +1015,8 @@ for line in sys.stdin:
         probe_b.pin_status
     );
 
-    pin_mcp_server_with_options(
+    pin_mcp_server_in(
+        Some(&home),
         "project-mcp",
         "shared_srv",
         Some(&proj_b),
@@ -996,10 +1027,18 @@ for line in sys.stdin:
     assert!(unpin_mcp_server_in(&pin_file, "project-mcp", "shared_srv", None).is_err());
     assert!(unpin_mcp_server_in(&pin_file, "project-mcp", "shared_srv", Some(&proj_a)).unwrap());
 
-    let after_a =
-        probe_all_mcp_servers_with_options(Some(&proj_a), Duration::from_secs(3), Some(&pin_file));
-    let after_b =
-        probe_all_mcp_servers_with_options(Some(&proj_b), Duration::from_secs(3), Some(&pin_file));
+    let after_a = probe_all_mcp_servers_in(
+        Some(&home),
+        Some(&proj_a),
+        Duration::from_secs(3),
+        Some(&pin_file),
+    );
+    let after_b = probe_all_mcp_servers_in(
+        Some(&home),
+        Some(&proj_b),
+        Duration::from_secs(3),
+        Some(&pin_file),
+    );
     assert!(matches!(
         after_a
             .probes
@@ -1135,6 +1174,9 @@ for line in sys.stdin:
     let canon_child = fs::canonicalize(&child).unwrap().display().to_string();
     let canon_parent = fs::canonicalize(&parent).unwrap().display().to_string();
     let canon_b = fs::canonicalize(&other_b).unwrap().display().to_string();
+    for p in [&parent, &child, &other_a, &other_b] {
+        trust_test_project(&home, p);
+    }
 
     let rec_child = pin_mcp_server_in(
         Some(&home),
@@ -1591,6 +1633,7 @@ for line in sys.stdin:
     }
     let pa = fs::canonicalize(&proj_a).unwrap().display().to_string();
     let pb = fs::canonicalize(&proj_b).unwrap().display().to_string();
+    trust_test_project(&home, &proj_b);
     fs::write(
         home.join(".claude.json"),
         json!({

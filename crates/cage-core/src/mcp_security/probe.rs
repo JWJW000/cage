@@ -47,13 +47,23 @@ pub fn probe_mcp_server_with_timeout(
     timeout: Duration,
     pin_store_path: Option<&Path>,
 ) -> McpProbeResult {
-    probe_mcp_server_inner(spec, timeout, pin_store_path, true)
+    probe_mcp_server_inner(spec, timeout, pin_store_path, None, true)
+}
+
+pub(super) fn probe_mcp_server_in(
+    spec: &McpServerSpec,
+    timeout: Duration,
+    pin_store_path: Option<&Path>,
+    home: Option<&Path>,
+) -> McpProbeResult {
+    probe_mcp_server_inner(spec, timeout, pin_store_path, home, true)
 }
 
 fn probe_mcp_server_inner(
     spec: &McpServerSpec,
     timeout: Duration,
     pin_store_path: Option<&Path>,
+    home: Option<&Path>,
     persist_overhead: bool,
 ) -> McpProbeResult {
     let scope_path = if is_project_scoped_source(&spec.source_id) {
@@ -92,10 +102,20 @@ fn probe_mcp_server_inner(
     }
 
     let project_untrusted = is_project_scoped_source(&spec.source_id)
-        && !scope_path.as_deref().is_some_and(|sp| {
-            crate::policy::inspect_repo_policy(sp)
+        && !scope_path.as_deref().is_some_and(|sp| match home {
+            Some(h) => {
+                let store = h.join(".config").join("cage").join("trusted-policies.json");
+                crate::policy::inspect_repo_policy_with(
+                    sp,
+                    &store,
+                    &crate::config::CageConfig::default(),
+                )
                 .map(|r| r.trust_state == "trusted")
                 .unwrap_or(false)
+            }
+            None => crate::policy::inspect_repo_policy(sp)
+                .map(|r| r.trust_state == "trusted")
+                .unwrap_or(false),
         });
 
     let probe_res = if project_untrusted {
@@ -209,7 +229,7 @@ pub fn probe_all_mcp_servers_in(
     let probes: Vec<McpProbeResult> = std::thread::scope(|s| {
         let handles: Vec<_> = specs
             .iter()
-            .map(|spec| s.spawn(move || probe_mcp_server_inner(spec, timeout, None, false)))
+            .map(|spec| s.spawn(move || probe_mcp_server_inner(spec, timeout, None, home, false)))
             .collect();
         handles
             .into_iter()

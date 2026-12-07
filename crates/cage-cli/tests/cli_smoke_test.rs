@@ -25,6 +25,30 @@ impl Drop for TempHome {
     }
 }
 
+fn trust_test_repo(bin: &str, home: &std::path::Path, repo: &std::path::Path) {
+    let repo_str = repo.display().to_string();
+    let init_out = Command::new(bin)
+        .args(["policy", "init", &repo_str, "--json"])
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "policy init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let trust_out = Command::new(bin)
+        .args(["policy", "trust", &repo_str, "--force", "--json"])
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    assert!(
+        trust_out.status.success(),
+        "policy trust failed: {}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+}
+
 #[test]
 fn cli_guard_hook_emits_cursor_allow_json_and_blocks_dlp_with_masked_output() {
     let bin = env!("CARGO_BIN_EXE_cage");
@@ -213,6 +237,7 @@ for line in sys.stdin:
         .to_string(),
     )
     .unwrap();
+    trust_test_repo(bin, &home.path, &repo);
 
     let pin_out = Command::new(bin)
         .args([
@@ -308,6 +333,7 @@ for line in sys.stdin:
         .to_string(),
     )
     .unwrap();
+    trust_test_repo(bin, &home.path, &repo);
 
     let scan_out = Command::new(bin)
         .args([
@@ -862,6 +888,7 @@ for line in sys.stdin:
             .to_string(),
         )
         .unwrap();
+        trust_test_repo(bin, &home.path, p);
     }
 
     let pin_a = Command::new(bin)

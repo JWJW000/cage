@@ -300,7 +300,7 @@ pub fn diff_mcp_pin_in(
             CageError::NotFound(format!("未找到 MCP 服务 `{server_name}`"))
         })?;
 
-    let probe = probe_mcp_server_with_timeout(&spec, timeout, Some(&store_path));
+    let probe = super::probe::probe_mcp_server_in(&spec, timeout, Some(&store_path), home);
     let pinned = lookup_pin_for_probe(&store, &probe).cloned();
 
     let Some(rec) = pinned else {
@@ -577,7 +577,7 @@ pub fn pin_mcp_server_in(
         }
     };
 
-    let probe = probe_mcp_server_with_timeout(&spec, timeout, None);
+    let probe = super::probe::probe_mcp_server_in(&spec, timeout, None, home);
     pin_probe_result_at(&store_path, &probe)
 }
 

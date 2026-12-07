@@ -89,10 +89,21 @@ pub(crate) fn approve_memory_candidate_in_with_bak(
         also_sync_all,
         dry_run,
     } = *req;
-    let prior_decision = with_state_file_lock(state_path, || {
+    let req_canon = canonical_project_key(project_path);
+    let (prior_decision, owner_project) = with_state_file_lock(state_path, || {
         let store = load_state_strict_in(state_path)?;
-        Ok(store.decisions.get(candidate_id).cloned())
+        Ok((
+            store.decisions.get(candidate_id).cloned(),
+            store.cached_projects.get(candidate_id).cloned(),
+        ))
     })?;
+    if let Some(owner) = owner_project {
+        if owner != req_canon {
+            return Err(CageError::SafetyBlocked(format!(
+                "候选记忆 {candidate_id} 属于其他项目，拒绝跨项目批准写入当前仓库。"
+            )));
+        }
+    }
     if prior_decision.as_deref() == Some("dismissed") {
         return Err(CageError::SafetyBlocked(format!(
             "候选记忆 {candidate_id} 已被忽略，为防止已删记忆复活，请先恢复后再批准写入。"
@@ -119,6 +130,7 @@ pub(crate) fn approve_memory_candidate_in_with_bak(
                 .decisions
                 .insert(candidate_id.to_string(), "approved".into());
             store.cached_lines.remove(candidate_id);
+            store.cached_projects.remove(candidate_id);
             if let Some(src_ids) = store.source_links.get(candidate_id).cloned() {
                 for sid in src_ids {
                     if !has_other_undecided_sibling(&store, candidate_id, &sid) {

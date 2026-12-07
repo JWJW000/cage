@@ -184,7 +184,7 @@ pub(crate) fn harvest_session_memory_candidates_in(
     }
 
     if !use_ai || candidates.is_empty() {
-        retain_undecided_and_persist(state_path, &mut candidates);
+        retain_undecided_and_persist(state_path, &canon_str, &mut candidates);
         return Ok(CandidateHarvestResult {
             project_path: canon_str,
             mode: "deterministic".into(),
@@ -241,7 +241,7 @@ pub(crate) fn harvest_session_memory_candidates_in(
                     &ai_window,
                 ) {
                     Some(ai_items) if !ai_items.is_empty() => {
-                        persist_harvested_candidates_in(state_path, &ai_items);
+                        persist_harvested_candidates_in(state_path, &canon_str, &ai_items);
                         return Ok(CandidateHarvestResult {
                             project_path: canon_str,
                             mode: "ai".into(),
@@ -261,7 +261,7 @@ pub(crate) fn harvest_session_memory_candidates_in(
             Err(err) => Some(format!("AI 提炼调用失败，已回退为确定性结果：{err}")),
         };
 
-    retain_undecided_and_persist(state_path, &mut candidates);
+    retain_undecided_and_persist(state_path, &canon_str, &mut candidates);
     Ok(CandidateHarvestResult {
         project_path: canon_str,
         mode: "deterministic".into(),
@@ -273,11 +273,15 @@ pub(crate) fn harvest_session_memory_candidates_in(
     })
 }
 
-fn retain_undecided_and_persist(state_path: &Path, candidates: &mut Vec<MemoryCandidate>) {
+fn retain_undecided_and_persist(
+    state_path: &Path,
+    project_path: &str,
+    candidates: &mut Vec<MemoryCandidate>,
+) {
     if let Ok(fresh_store) = with_state_file_lock(state_path, || Ok(load_state_in(state_path))) {
         candidates.retain(|c| !fresh_store.decisions.contains_key(&c.id));
     }
-    persist_harvested_candidates_in(state_path, candidates);
+    persist_harvested_candidates_in(state_path, project_path, candidates);
 }
 
 pub(super) fn parse_ai_candidates_json(

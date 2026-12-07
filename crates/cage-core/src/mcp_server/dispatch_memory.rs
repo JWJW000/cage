@@ -5,7 +5,8 @@ use crate::memory::{
 };
 use crate::memory_distill::{
     approve_memory_candidate_with_options, dismiss_memory_candidate,
-    harvest_session_memory_candidates, lookup_cached_candidate_line, restore_memory_candidate,
+    harvest_session_memory_candidates, lookup_cached_candidate_line_for_project,
+    restore_memory_candidate,
 };
 use crate::memory_fix::{
     batch_apply_memory_fixes, load_undo_history_for_project, promote_memory_to_doc,
@@ -285,7 +286,9 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                     let dry_run = super::optional_bool(args, "dry_run", true)?;
                     let line = if let Some(custom) = super::optional_str(args, "content_line")? {
                         custom.to_string()
-                    } else if let Some(cached) = lookup_cached_candidate_line(cid) {
+                    } else if let Some(cached) =
+                        lookup_cached_candidate_line_for_project(project_path, cid)?
+                    {
                         cached
                     } else {
                         let harvested = harvest_session_memory_candidates(project_path, false)?;

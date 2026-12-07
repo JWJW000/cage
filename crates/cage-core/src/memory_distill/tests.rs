@@ -417,7 +417,7 @@ fn phase24_shared_source_siblings_gate_retirement_and_preserve_approved_status()
         confidence: "high".into(),
         source_ids: vec!["src-shared-1".into()],
     };
-    persist_harvested_candidates_in(&state, &[c1, c2]);
+    persist_harvested_candidates_in(&state, &canon_str, &[c1, c2]);
 
     approve_memory_candidate_in_with_bak(&ApproveCandidateRequest {
         state_path: &state,
@@ -445,6 +445,63 @@ fn phase24_shared_source_siblings_gate_retirement_and_preserve_approved_status()
         Some("approved"),
         "dismissing second sibling must preserve approved status on shared source_id"
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn phase27_candidate_lookup_and_approve_reject_cross_project_id() {
+    let base = std::env::temp_dir().join(format!("cage_distill_p27_scope_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo_a = base.join("repo_a");
+    let repo_b = base.join("repo_b");
+    let bak = base.join("_bak");
+    let state = base.join("cand_state.json");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::write(repo_a.join("AGENTS.md"), "# A\n").unwrap();
+    fs::write(repo_b.join("AGENTS.md"), "# B\n").unwrap();
+    let canon_a = fs::canonicalize(&repo_a).unwrap().display().to_string();
+    let canon_b = fs::canonicalize(&repo_b).unwrap().display().to_string();
+
+    let cand = MemoryCandidate {
+        id: "cand-repo-a-only".into(),
+        category: "constraint".into(),
+        title: "A only".into(),
+        suggested_line: "- 仅用于 Repo A 的规则".into(),
+        source_agent: "Claude Code".into(),
+        source_session: "s1".into(),
+        source_timestamp: None,
+        evidence_excerpt: "A only".into(),
+        confidence: "high".into(),
+        source_ids: vec![],
+    };
+    persist_harvested_candidates_in(&state, &canon_a, &[cand]);
+
+    let hit_a = lookup_cached_candidate_line_for_project_in(&state, &canon_a, "cand-repo-a-only")
+        .unwrap();
+    assert_eq!(hit_a.as_deref(), Some("- 仅用于 Repo A 的规则"));
+
+    let cross_lookup =
+        lookup_cached_candidate_line_for_project_in(&state, &canon_b, "cand-repo-a-only")
+            .unwrap_err();
+    assert!(matches!(cross_lookup, CageError::SafetyBlocked(_)));
+
+    let cross_approve = approve_memory_candidate_in_with_bak(&ApproveCandidateRequest {
+        state_path: &state,
+        bak_dir: &bak,
+        project_path: &canon_b,
+        candidate_id: "cand-repo-a-only",
+        target_rel_path: "AGENTS.md",
+        content_line: "- 跨项目注入",
+        also_sync_all: false,
+        dry_run: false,
+    })
+    .unwrap_err();
+    assert!(matches!(cross_approve, CageError::SafetyBlocked(_)));
+    assert!(!fs::read_to_string(repo_b.join("AGENTS.md"))
+        .unwrap()
+        .contains("跨项目"));
 
     let _ = fs::remove_dir_all(&base);
 }

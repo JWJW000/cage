@@ -1648,3 +1648,34 @@ fn phase26_opencode_sqlite_skips_malformed_json_rows() {
     assert_eq!(v2_evs.len(), 1);
     assert_eq!(v2_evs[0].input_tokens, 900);
 }
+
+#[test]
+fn phase27_zero_block_limit_disables_exceeds_alert() {
+    let now = Utc::now();
+    let cfg = CageConfig {
+        block_limit_usd: 0.0,
+        ..Default::default()
+    };
+    let ev = UsageEvent {
+        session_id: "s-zero-limit".into(),
+        dedup_id: None,
+        source: "Claude Code".into(),
+        model: "claude-sonnet-4-5".into(),
+        raw_model: None,
+        project: "demo".into(),
+        timestamp: now - chrono::Duration::minutes(10),
+        date: now.with_timezone(&Local).date_naive(),
+        input_tokens: 2_000_000,
+        cache_write_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 200_000,
+    };
+    let blk = aggregate::compute_active_5h_block(&[ev], now, &cfg);
+    assert!(blk.active);
+    assert!(blk.cost_usd > 1.0);
+    assert_eq!(blk.limit_usd, 0.0);
+    assert_eq!(
+        blk.status, "ok",
+        "block_limit_usd=0 must disable exceeds/warning alerts"
+    );
+}

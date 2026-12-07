@@ -59,6 +59,8 @@ pub(super) struct CandidateStateStore {
     #[serde(default)]
     cached_lines: HashMap<String, String>,
     #[serde(default)]
+    cached_projects: HashMap<String, String>,
+    #[serde(default)]
     source_links: HashMap<String, Vec<String>>,
 }
 
@@ -79,6 +81,14 @@ pub(super) fn save_state_in(path: &Path, store: &CandidateStateStore) -> Result<
     crate::config::write_private_atomic_file(path, body.as_bytes())
 }
 
+pub(super) fn canonical_project_key(project_path: &str) -> String {
+    let pb = PathBuf::from(project_path);
+    fs::canonicalize(&pb)
+        .unwrap_or(pb)
+        .display()
+        .to_string()
+}
+
 /// Look up a recently harvested candidate's suggested Markdown line (covers both deterministic & AI harvest runs).
 pub fn lookup_cached_candidate_line(candidate_id: &str) -> Option<String> {
     let path = state_store_path()?;
@@ -90,10 +100,46 @@ pub fn lookup_cached_candidate_line(candidate_id: &str) -> Option<String> {
     .flatten()
 }
 
-pub(super) fn persist_harvested_candidates_in(path: &Path, candidates: &[MemoryCandidate]) {
+pub fn lookup_cached_candidate_line_for_project(
+    project_path: &str,
+    candidate_id: &str,
+) -> Result<Option<String>> {
+    let Some(path) = state_store_path() else {
+        return Ok(None);
+    };
+    lookup_cached_candidate_line_for_project_in(&path, project_path, candidate_id)
+}
+
+pub(crate) fn lookup_cached_candidate_line_for_project_in(
+    state_path: &Path,
+    project_path: &str,
+    candidate_id: &str,
+) -> Result<Option<String>> {
+    let req_canon = canonical_project_key(project_path);
+    with_state_file_lock(state_path, || {
+        let store = load_state_in(state_path);
+        let Some(line) = store.cached_lines.get(candidate_id) else {
+            return Ok(None);
+        };
+        match store.cached_projects.get(candidate_id) {
+            Some(owner) if owner == &req_canon => Ok(Some(line.clone())),
+            Some(_) => Err(CageError::SafetyBlocked(format!(
+                "候选记忆 {candidate_id} 属于其他项目，拒绝跨项目批准写入当前仓库。"
+            ))),
+            None => Ok(None),
+        }
+    })
+}
+
+pub(super) fn persist_harvested_candidates_in(
+    path: &Path,
+    project_path: &str,
+    candidates: &[MemoryCandidate],
+) {
     if candidates.is_empty() {
         return;
     }
+    let owner_project = canonical_project_key(project_path);
     let _ = with_state_file_lock(path, || {
         let mut store = load_state_strict_in(path)?;
         let mut keep_keys: HashSet<String> = HashSet::new();
@@ -104,6 +150,9 @@ pub(super) fn persist_harvested_candidates_in(path: &Path, candidates: &[MemoryC
             store
                 .cached_lines
                 .insert(c.id.clone(), c.suggested_line.clone());
+            store
+                .cached_projects
+                .insert(c.id.clone(), owner_project.clone());
             if !c.source_ids.is_empty() {
                 store
                     .source_links
@@ -127,6 +176,10 @@ pub(super) fn persist_harvested_candidates_in(path: &Path, candidates: &[MemoryC
                 store.cached_lines.remove(&k);
             }
         }
+        let cached_keys: HashSet<String> = store.cached_lines.keys().cloned().collect();
+        store
+            .cached_projects
+            .retain(|k, _| cached_keys.contains(k));
         if store.source_links.len() > 512 {
             let excess = store.source_links.len() - 512;
             let mut evictable: Vec<String> = store

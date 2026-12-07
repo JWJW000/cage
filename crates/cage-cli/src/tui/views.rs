@@ -336,11 +336,15 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &AppState) {
     f.render_widget(runtime_card, cards[0]);
 
     let block_label = if snap.active_block_5h.active {
-        format!(
-            "5h Block: {} / {}",
-            format_usd(snap.active_block_5h.cost_usd),
-            format_usd(snap.active_block_5h.limit_usd)
-        )
+        if snap.active_block_5h.limit_usd > 0.0 {
+            format!(
+                "5h Block: {} / {}",
+                format_usd(snap.active_block_5h.cost_usd),
+                format_usd(snap.active_block_5h.limit_usd)
+            )
+        } else {
+            format!("5h Block: {}", format_usd(snap.active_block_5h.cost_usd))
+        }
     } else {
         "5h Block: idle".to_string()
     };
@@ -453,13 +457,19 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &AppState) {
     };
 
     let mut session_lines: Vec<Line> = Vec::new();
-    if app.sessions.sessions.is_empty() {
+    let filtered_sessions = app.filtered_sessions();
+    if filtered_sessions.is_empty() {
+        let msg = if app.filter_query.is_empty() {
+            "No active coding-agent sessions detected."
+        } else {
+            "No active sessions match current filter."
+        };
         session_lines.push(Line::from(Span::styled(
-            "No active coding-agent sessions detected.",
+            msg,
             Style::default().fg(Color::DarkGray),
         )));
     } else {
-        for s in app.sessions.sessions.iter().take(6) {
+        for s in filtered_sessions.into_iter().take(6) {
             let tool = redact_secrets_in_text(s.last_tool.as_deref().unwrap_or("-"));
             session_lines.push(Line::from(format!(
                 "[{}] {} · {} · ctx {}% · {}",
@@ -485,15 +495,27 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &AppState) {
         .block(Block::default().borders(Borders::ALL).title(" Top Live Sessions & Worktrees "));
     f.render_widget(sessions_box, bottom[0]);
 
-    let finding_lines: Vec<Line> = if snap.audit.findings.is_empty() {
-        vec![Line::from(Span::styled(
-            "✓ No security issues detected.",
-            Style::default().fg(Color::Green),
-        ))]
+    let filtered_findings: Vec<_> = snap
+        .audit
+        .findings
+        .iter()
+        .filter(|item| {
+            app.matches_filter(&format!(
+                "{} {} {} {:?}",
+                item.title, item.category, item.target, item.severity
+            ))
+        })
+        .collect();
+    let finding_lines: Vec<Line> = if filtered_findings.is_empty() {
+        let (msg, col) = if app.filter_query.is_empty() {
+            ("✓ No security issues detected.", Color::Green)
+        } else {
+            ("No security findings match current filter.", Color::DarkGray)
+        };
+        vec![Line::from(Span::styled(msg, Style::default().fg(col)))]
     } else {
-        snap.audit
-            .findings
-            .iter()
+        filtered_findings
+            .into_iter()
             .take(8)
             .map(|item| {
                 let col = match item.severity {

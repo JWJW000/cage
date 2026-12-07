@@ -901,3 +901,48 @@ fn phase24_tui_fast_refresh_dedups_port_ram_invalidates_races_and_guards_kill() 
     assert!(app.poll_kill_action_rx());
     assert!(app.kill_in_flight.is_none());
 }
+
+#[test]
+fn phase27_tui_overview_applies_filter_and_hides_zero_block_limit() {
+    let mut state = empty_collected_state();
+    state.snapshot.active_block_5h.active = true;
+    state.snapshot.active_block_5h.cost_usd = 3.5;
+    state.snapshot.active_block_5h.limit_usd = 0.0;
+    state.snapshot.audit.findings = vec![
+        cage_core::audit::AuditFinding {
+            id: "F1".into(),
+            category: "mcp".into(),
+            severity: cage_core::audit::Severity::High,
+            title: "AlphaFinding".into(),
+            target: "a".into(),
+            detail: "d".into(),
+            remediation: "r".into(),
+        },
+        cage_core::audit::AuditFinding {
+            id: "F2".into(),
+            category: "dotfile".into(),
+            severity: cage_core::audit::Severity::Medium,
+            title: "BetaFinding".into(),
+            target: "b".into(),
+            detail: "d".into(),
+            remediation: "r".into(),
+        },
+    ];
+    let mut app = AppState::from_parts(None, state);
+    app.tab = Tab::Overview;
+    app.filter_query = "AlphaFinding".into();
+
+    let backend = TestBackend::new(120, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+    let rendered = buffer_to_string(&terminal);
+    assert!(rendered.contains("AlphaFinding"), "matching finding should render");
+    assert!(
+        !rendered.contains("BetaFinding"),
+        "non-matching finding must be filtered out on Overview"
+    );
+    assert!(
+        rendered.contains("5h Block: $3.50") && !rendered.contains("5h Block: $3.50 /"),
+        "zero block limit must omit denominator: {rendered}"
+    );
+}

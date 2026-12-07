@@ -976,3 +976,80 @@ fn phase26_opencode_trimmed_sid_and_codex_cached_reset() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase27_replay_supports_gemini_json_and_cursor_sqlite_sessions() {
+    let base = std::env::temp_dir().join(format!("cage_tr_p27_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let gem_dir = home.join(".gemini/tmp/proj-p27/chats");
+    fs::create_dir_all(&gem_dir).unwrap();
+    let gem_file = gem_dir.join("session-p27.json");
+    let secret = ["sk-ant-api03-", "GemReplaySecret1234567890abcd"].concat();
+    fs::write(
+        &gem_file,
+        serde_json::json!({
+            "sessionId": "gem-p27-sid",
+            "cwd": "/tmp/gemini-proj",
+            "messages": [
+                { "type": "user", "content": format!("Check token {secret}"), "timestamp": "2026-12-07T08:00:00Z" },
+                { "type": "gemini", "model": "gemini-2.5-pro", "content": "Verified safely", "toolCalls": [{ "name": "read_file" }], "timestamp": "2026-12-07T08:00:05Z" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cfg = CageConfig::default();
+    let by_id = replay_session_transcript_in(&home, &cfg, "gemini:gem-p27-sid", true, false, 20)
+        .expect("gemini:<id> replay must succeed");
+    assert_eq!(by_id.agent_id, "gemini");
+    assert_eq!(by_id.session_id, "gemini:gem-p27-sid");
+    assert_eq!(by_id.turns.len(), 2);
+    assert!(!by_id.turns[0].text.contains("GemReplaySecret"));
+    assert_eq!(by_id.turns[1].tools_called, vec!["read_file"]);
+
+    let by_path = replay_session_transcript_in(
+        &home,
+        &cfg,
+        &gem_file.display().to_string(),
+        true,
+        false,
+        20,
+    )
+    .expect("confined gemini json path replay must succeed");
+    assert_eq!(by_path.session_id, "gemini:gem-p27-sid");
+
+    if Command::new("sqlite3").arg("--version").output().is_ok() {
+        let cur_dir = home.join("Library/Application Support/Cursor/User/globalStorage");
+        fs::create_dir_all(&cur_dir).unwrap();
+        let db = cur_dir.join("state.vscdb");
+        let now_ms = Utc::now().timestamp_millis();
+        let composer = serde_json::json!({
+            "name": "Cursor P27 Fix",
+            "createdAt": now_ms,
+            "conversation": [
+                { "type": 1, "text": format!("Debug cursor key {secret}"), "createdAt": now_ms },
+                { "type": 2, "text": "Patched composer replay", "createdAt": now_ms + 1000 }
+            ]
+        })
+        .to_string()
+        .replace('\'', "''");
+        let sql = format!(
+            "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT); \
+             INSERT INTO cursorDiskKV VALUES ('composerData:cur-p27-1', '{composer}');"
+        );
+        assert!(Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap().success());
+
+        let cur_rep = replay_session_transcript_in(&home, &cfg, "cursor:cur-p27-1", true, false, 20)
+            .expect("cursor:<id> replay must succeed");
+        assert_eq!(cur_rep.agent_id, "cursor");
+        assert_eq!(cur_rep.session_id, "cursor:cur-p27-1");
+        assert_eq!(cur_rep.turns.len(), 2);
+        assert_eq!(cur_rep.turns[0].role, "user");
+        assert!(!cur_rep.turns[0].text.contains("GemReplaySecret"));
+        assert_eq!(cur_rep.turns[1].role, "assistant");
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

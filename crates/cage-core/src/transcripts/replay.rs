@@ -805,6 +805,374 @@ fn replay_opencode_session(
     })
 }
 
+fn extract_gemini_content_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| item.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn replay_gemini_json(
+    path: &Path,
+    redact: bool,
+    anonymize: bool,
+    max_turns: usize,
+) -> Result<SessionReplayReport> {
+    let raw = read_file_to_string_bounded(path, MAX_GEMINI_JSON_BYTES)?;
+    let v: Value = serde_json::from_str(&raw)?;
+    let raw_id = v
+        .get("sessionId")
+        .or_else(|| v.get("id"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("gemini")
+                .to_string()
+        });
+    let mut project = v
+        .get("cwd")
+        .or_else(|| v.get("projectPath"))
+        .or_else(|| v.get("projectHash"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("gemini")
+        .to_string();
+    if anonymize {
+        project = anonymize_home_paths(&project);
+    }
+
+    let mut turns = Vec::new();
+    let mut last_model: Option<String> = None;
+    if let Some(msgs) = v.get("messages").and_then(|x| x.as_array()) {
+        for m in msgs {
+            let role_raw = m
+                .get("type")
+                .or_else(|| m.get("role"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("assistant");
+            let role = if role_raw.eq_ignore_ascii_case("user") {
+                "user"
+            } else {
+                "assistant"
+            };
+            let raw_text = extract_gemini_content_text(m.get("content").or_else(|| m.get("parts")));
+            let text = sanitize_turn_text(&raw_text, redact, anonymize, MAX_TURN_TEXT_CHARS);
+            let mut tools_called = Vec::new();
+            if let Some(tc) = m.get("toolCalls").and_then(|x| x.as_array()) {
+                for call in tc {
+                    if let Some(name) = call
+                        .get("name")
+                        .or_else(|| call.get("displayName"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        tools_called.push(name.to_string());
+                    }
+                }
+            }
+            if text.is_empty() && tools_called.is_empty() {
+                continue;
+            }
+            let model = m
+                .get("model")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if model.is_some() {
+                last_model = model.clone();
+            }
+            let ts = m
+                .get("timestamp")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+            turns.push(ReplayTurn {
+                turn_index: turns.len() + 1,
+                role: role.into(),
+                timestamp: ts,
+                model,
+                text,
+                tools_called,
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                output_tokens: 0,
+                turn_cost_usd: 0.0,
+                cache_waste_tag: None,
+                cache_waste_usd: 0.0,
+                cache_waste_hint: None,
+            });
+        }
+    }
+
+    let total_turns = turns.len();
+    let mut started_at = turns.first().and_then(|t| t.timestamp.clone());
+    let mut ended_at = turns.last().and_then(|t| t.timestamp.clone());
+    if turns.len() > max_turns {
+        turns.truncate(max_turns);
+    }
+    let mut source_path = if anonymize {
+        anonymize_home_paths(&path.display().to_string())
+    } else {
+        path.display().to_string()
+    };
+    let mut full_sid = format!("gemini:{raw_id}");
+    if redact {
+        redact_replay_metadata(
+            &mut project,
+            &mut source_path,
+            &mut full_sid,
+            &mut last_model,
+            &mut started_at,
+            &mut ended_at,
+            &mut turns,
+        );
+    }
+
+    Ok(SessionReplayReport {
+        session_id: full_sid,
+        agent_id: "gemini".into(),
+        agent_name: "Gemini CLI".into(),
+        project,
+        model: last_model,
+        started_at,
+        ended_at,
+        total_turns,
+        total_cost_usd: 0.0,
+        total_wasted_usd: 0.0,
+        cache_hit_pct: 0,
+        redacted: redact,
+        source_path,
+        turns,
+    })
+}
+
+fn push_cursor_turn(
+    turns: &mut Vec<ReplayTurn>,
+    item: &Value,
+    redact: bool,
+    anonymize: bool,
+) {
+    let role = match item.get("type").and_then(|v| v.as_i64()) {
+        Some(1) => "user",
+        Some(2) => "assistant",
+        _ => {
+            if item
+                .get("role")
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| r.eq_ignore_ascii_case("user"))
+            {
+                "user"
+            } else {
+                "assistant"
+            }
+        }
+    };
+    let raw_text = item
+        .get("text")
+        .or_else(|| item.get("rawText"))
+        .or_else(|| item.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let text = sanitize_turn_text(raw_text, redact, anonymize, MAX_TURN_TEXT_CHARS);
+    if text.is_empty() {
+        return;
+    }
+    let ts = item
+        .get("createdAt")
+        .or_else(|| item.get("timestamp"))
+        .and_then(|v| {
+            v.as_i64()
+                .and_then(DateTime::from_timestamp_millis)
+                .map(|dt| dt.to_rfc3339())
+                .or_else(|| v.as_str().map(|s| s.to_string()))
+        });
+    turns.push(ReplayTurn {
+        turn_index: turns.len() + 1,
+        role: role.into(),
+        timestamp: ts,
+        model: None,
+        text,
+        tools_called: Vec::new(),
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 0,
+        turn_cost_usd: 0.0,
+        cache_waste_tag: None,
+        cache_waste_usd: 0.0,
+        cache_waste_hint: None,
+    });
+}
+
+fn replay_cursor_session(
+    home: &Path,
+    raw_sid: &str,
+    redact: bool,
+    anonymize: bool,
+    max_turns: usize,
+) -> Result<SessionReplayReport> {
+    let Some(db_path) = crate::system::resolve_confined_home_sqlite_db(
+        home,
+        Path::new("Library/Application Support/Cursor/User/globalStorage/state.vscdb"),
+    ) else {
+        return Err(CageError::NotFound("未找到 Cursor 会话数据库".into()));
+    };
+    let tables = sqlite_tables(&db_path);
+    if !tables.contains("cursorDiskKV") {
+        return Err(CageError::NotFound("Cursor 会话表不存在".into()));
+    }
+    let sid = raw_sid.trim();
+    if sid.is_empty() {
+        return Err(CageError::NotFound("Cursor 会话 ID 不能为空".into()));
+    }
+    let esc_sid = sid.replace('\'', "''");
+    let sql = format!(
+        "SELECT substr(CAST(value AS TEXT), 1, 2000001) AS val FROM cursorDiskKV WHERE key = 'composerData:{esc_sid}' LIMIT 1;"
+    );
+    let rows = crate::cost::run_sqlite_json_checked(&db_path, &sql)
+        .ok_or_else(|| CageError::Command("读取 Cursor 会话失败".into()))?;
+    if rows.is_empty() {
+        return Err(CageError::NotFound(format!("未找到 Cursor 会话：{sid}")));
+    }
+    let val_str = trim_capped_sql_tail(
+        rows[0].get("val").and_then(|v| v.as_str()).unwrap_or(""),
+        2_000_000,
+    );
+    let parsed = serde_json::from_str::<Value>(val_str).ok();
+    let mut project = parsed
+        .as_ref()
+        .and_then(|v| v.get("name").and_then(|s| s.as_str()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Cursor Composer")
+        .to_string();
+    if anonymize {
+        project = anonymize_home_paths(&project);
+    }
+
+    let mut turns = Vec::new();
+    if let Some(conv) = parsed
+        .as_ref()
+        .and_then(|v| v.get("conversation"))
+        .and_then(|v| v.as_array())
+    {
+        for item in conv.iter().take(max_turns.clamp(1, 300)) {
+            push_cursor_turn(&mut turns, item, redact, anonymize);
+        }
+    }
+
+    if turns.is_empty() {
+        let like_sid = sid
+            .replace('\'', "''")
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let bubble_sql = format!(
+            "SELECT substr(CAST(value AS TEXT), 1, 32001) AS val FROM cursorDiskKV WHERE key LIKE 'bubbleId:{like_sid}:%' ESCAPE '\\' ORDER BY rowid ASC LIMIT {};",
+            max_turns.clamp(1, 300)
+        );
+        if let Some(b_rows) = crate::cost::run_sqlite_json_checked(&db_path, &bubble_sql) {
+            for brow in b_rows {
+                let b_str = trim_capped_sql_tail(
+                    brow.get("val").and_then(|v| v.as_str()).unwrap_or(""),
+                    32000,
+                );
+                if let Ok(b_val) = serde_json::from_str::<Value>(b_str) {
+                    push_cursor_turn(&mut turns, &b_val, redact, anonymize);
+                }
+            }
+        }
+    }
+
+    let meta_ts = parsed
+        .as_ref()
+        .and_then(|v| v.get("lastUpdatedAt").or_else(|| v.get("createdAt")))
+        .and_then(|n| n.as_i64())
+        .and_then(DateTime::from_timestamp_millis)
+        .map(|dt| dt.to_rfc3339());
+
+    if turns.is_empty() {
+        let fallback_raw = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("text")
+                    .or_else(|| v.get("prompt"))
+                    .or_else(|| v.get("name"))
+                    .and_then(|s| s.as_str())
+            })
+            .unwrap_or(val_str);
+        let fallback_text = sanitize_turn_text(fallback_raw, redact, anonymize, MAX_TURN_TEXT_CHARS);
+        if !fallback_text.is_empty() {
+            turns.push(ReplayTurn {
+                turn_index: 1,
+                role: "user".into(),
+                timestamp: meta_ts.clone(),
+                model: None,
+                text: fallback_text,
+                tools_called: Vec::new(),
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                output_tokens: 0,
+                turn_cost_usd: 0.0,
+                cache_waste_tag: None,
+                cache_waste_usd: 0.0,
+                cache_waste_hint: None,
+            });
+        }
+    }
+
+    let total_turns = turns.len();
+    let mut started_at = turns.first().and_then(|t| t.timestamp.clone()).or(meta_ts.clone());
+    let mut ended_at = turns.last().and_then(|t| t.timestamp.clone()).or(meta_ts);
+    let mut model = None;
+    let mut source_path = if anonymize {
+        anonymize_home_paths(&db_path.display().to_string())
+    } else {
+        db_path.display().to_string()
+    };
+    let mut full_sid = format!("cursor:{sid}");
+    if redact {
+        redact_replay_metadata(
+            &mut project,
+            &mut source_path,
+            &mut full_sid,
+            &mut model,
+            &mut started_at,
+            &mut ended_at,
+            &mut turns,
+        );
+    }
+
+    Ok(SessionReplayReport {
+        session_id: full_sid,
+        agent_id: "cursor".into(),
+        agent_name: "Cursor".into(),
+        project,
+        model,
+        started_at,
+        ended_at,
+        total_turns,
+        total_cost_usd: 0.0,
+        total_wasted_usd: 0.0,
+        cache_hit_pct: 0,
+        redacted: redact,
+        source_path,
+        turns,
+    })
+}
+
 /// Replay a session turn-by-turn with cost & cache-waste forensics.
 /// `session_ref` may be a canonical ID (`claude:<id>`, `codex:<id>`, `opencode:<id>`),
 /// a bare session UUID/prefix, or a direct transcript file path.
@@ -852,6 +1220,8 @@ pub(crate) fn replay_session_transcript_in(
     let allowed_roots: Vec<(&'static str, PathBuf, PathBuf)> = [
         ("claude", home.join(".claude/projects")),
         ("codex", home.join(".codex/sessions")),
+        ("gemini", home.join(".gemini/tmp")),
+        ("gemini", home.join(".gemini/sessions")),
     ]
     .into_iter()
     .filter_map(|(agent, raw)| {
@@ -898,10 +1268,11 @@ pub(crate) fn replay_session_transcript_in(
                 "拒绝读取代理日志目录之外的文件：{trimmed}"
             )));
         };
-        if *agent_id == "codex" {
-            return replay_codex_jsonl(&canon, cfg, redact, anonymize_paths, limit);
-        }
-        return replay_claude_jsonl(&canon, cfg, redact, anonymize_paths, limit);
+        return match *agent_id {
+            "codex" => replay_codex_jsonl(&canon, cfg, redact, anonymize_paths, limit),
+            "gemini" => replay_gemini_json(&canon, redact, anonymize_paths, limit),
+            _ => replay_claude_jsonl(&canon, cfg, redact, anonymize_paths, limit),
+        };
     }
 
     if let Some(raw_sid) = trimmed.strip_prefix("opencode:") {
@@ -914,10 +1285,22 @@ pub(crate) fn replay_session_transcript_in(
         return replay_opencode_session(home, sid, redact, anonymize_paths, limit);
     }
 
+    if let Some(raw_sid) = trimmed.strip_prefix("cursor:") {
+        let sid = raw_sid.trim();
+        if sid.is_empty() {
+            return Err(CageError::NotFound(format!(
+                "会话 ID 不能为空：{trimmed}"
+            )));
+        }
+        return replay_cursor_session(home, sid, redact, anonymize_paths, limit);
+    }
+
     let (hint_agent, needle) = if let Some(rest) = trimmed.strip_prefix("claude:") {
         (Some("claude"), rest.trim())
     } else if let Some(rest) = trimmed.strip_prefix("codex:") {
         (Some("codex"), rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("gemini:") {
+        (Some("gemini"), rest.trim())
     } else {
         (None, trimmed)
     };
@@ -928,15 +1311,18 @@ pub(crate) fn replay_session_transcript_in(
     }
     let files = collect_transcript_files(home, hint_agent, None);
     if let Some(cand) = find_matching_transcript_candidate(&files, &allowed_roots, needle) {
-        return if cand.agent_id == "codex" {
-            replay_codex_jsonl(&cand.path, cfg, redact, anonymize_paths, limit)
-        } else {
-            replay_claude_jsonl(&cand.path, cfg, redact, anonymize_paths, limit)
+        return match cand.agent_id {
+            "codex" => replay_codex_jsonl(&cand.path, cfg, redact, anonymize_paths, limit),
+            "gemini" => replay_gemini_json(&cand.path, redact, anonymize_paths, limit),
+            _ => replay_claude_jsonl(&cand.path, cfg, redact, anonymize_paths, limit),
         };
     }
 
     if hint_agent.is_none() {
         if let Ok(rep) = replay_opencode_session(home, needle, redact, anonymize_paths, limit) {
+            return Ok(rep);
+        }
+        if let Ok(rep) = replay_cursor_session(home, needle, redact, anonymize_paths, limit) {
             return Ok(rep);
         }
     }

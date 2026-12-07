@@ -556,7 +556,7 @@ pub(crate) fn compute_active_5h_block(
     now: DateTime<Utc>,
     cfg: &CageConfig,
 ) -> ActiveBlock5h {
-    let limit = cfg.block_limit_usd.max(1.0);
+    let limit = cfg.block_limit_usd.max(0.0);
     let now_ms = now.timestamp_millis();
 
     // Build session blocks chronologically
@@ -653,15 +653,17 @@ pub(crate) fn compute_active_5h_block(
         cost_usd
     };
 
-    let ratio = cost_usd / limit;
-    let status = if !active {
+    let status = if !active || limit <= 0.0 {
         "ok"
-    } else if ratio >= 0.90 || (elapsed_secs >= 300 && projected_usd >= limit) {
-        "exceeds"
-    } else if ratio >= 0.70 {
-        "warning"
     } else {
-        "ok"
+        let ratio = cost_usd / limit;
+        if ratio >= 0.90 || (elapsed_secs >= 300 && projected_usd >= limit) {
+            "exceeds"
+        } else if ratio >= 0.70 {
+            "warning"
+        } else {
+            "ok"
+        }
     };
 
     ActiveBlock5h {

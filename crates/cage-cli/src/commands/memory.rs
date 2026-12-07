@@ -6,7 +6,8 @@ use cage_core::memory::{
 };
 use cage_core::memory_distill::{
     approve_memory_candidate_with_options, dismiss_memory_candidate,
-    harvest_session_memory_candidates, lookup_cached_candidate_line, restore_memory_candidate,
+    harvest_session_memory_candidates, lookup_cached_candidate_line_for_project,
+    restore_memory_candidate,
 };
 use cage_core::memory_fix::{
     batch_apply_memory_fixes, load_undo_history_for_project, undo_memory_edit_checked, BatchFixItem,
@@ -108,7 +109,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
             }
             if let Some(cid) = approve {
                 let proj = resolve_target(&path);
-                let suggested_line = if let Some(cached) = lookup_cached_candidate_line(&cid) {
+                let cached_lookup = match lookup_cached_candidate_line_for_project(&proj, &cid) {
+                    Ok(v) => v,
+                    Err(err) => emit_mem_err(err),
+                };
+                let suggested_line = if let Some(cached) = cached_lookup {
                     cached
                 } else {
                     let harvested = match harvest_session_memory_candidates(&proj, false) {

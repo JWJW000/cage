@@ -389,5 +389,17 @@ fn phase23_approval_socket_requires_abs_path_locks_live_listener_tightens_cwd_an
         );
     }
 
+    let plain_parent = parent.join("plain_ws");
+    let plain_child = plain_parent.join("sub");
+    fs::create_dir_all(&plain_child).unwrap();
+    assert!(
+        !claimed_cwd_matches_peer(&plain_parent.display().to_string(), &plain_child),
+        "non-git peer must NOT claim ancestor directory"
+    );
+    assert!(claimed_cwd_matches_peer(
+        &plain_child.display().to_string(),
+        &plain_child
+    ));
+
     let _ = fs::remove_dir_all(&parent);
 }

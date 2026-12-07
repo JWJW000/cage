@@ -195,15 +195,21 @@ pub(crate) fn sanitize_xml_tag_delimiters(text: &str, tag: &str) -> String {
 
 pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(dir).args([
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.quotePath=false",
-    ]);
+    cmd.current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.quotePath=false",
+        ]);
     cmd
 }
 
@@ -212,6 +218,7 @@ pub(crate) fn resolve_git_toplevel_checked(dir: &Path) -> Result<Option<PathBuf>
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
+    let mut found_dot_git = false;
     let mut cur = Some(canon_dir.as_path());
     while let Some(d) = cur {
         let dot_git = d.join(".git");
@@ -219,9 +226,13 @@ pub(crate) fn resolve_git_toplevel_checked(dir: &Path) -> Result<Option<PathBuf>
             if fs::metadata(&dot_git).is_err() {
                 return Ok(None);
             }
+            found_dot_git = true;
             break;
         }
         cur = d.parent();
+    }
+    if !found_dot_git {
+        return Ok(None);
     }
     let Ok(out) = safe_git_cmd(&canon_dir)
         .args(["rev-parse", "--show-toplevel"])
@@ -256,23 +267,14 @@ pub(crate) fn resolve_git_toplevel(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Discover all active `filter.*.{clean,smudge,process,required}` keys across all Git config scopes
-/// (including `[include]` / `[includeIf]` and worktree config) so worktree-touching Git commands
-/// can disable them via `-c <key>=` (or `=false` for `.required`). Fails closed if any filter key
-/// contains `=` because `git -c` cannot override subsection names containing `=`.
+/// (including `[include]` / `[includeIf]` and worktree config) using locale-independent NUL-delimited
+/// `--list -z` so worktree-touching Git commands can disable them via `-c <key>=` (or `=false` for
+/// `.required`). Fails closed on non-UTF-8 bytes, `=`, or control chars in filter keys.
 pub(crate) fn collect_git_filter_disable_args(root: &Path) -> Result<Vec<String>> {
     let out = safe_git_cmd(root)
-        .args([
-            "config",
-            "--includes",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process|required)$",
-        ])
+        .args(["config", "--includes", "--list", "-z"])
         .output()?;
     if !out.status.success() {
-        if out.status.code() == Some(1) {
-            return Ok(Vec::new());
-        }
         return Err(CageError::SafetyBlocked(format!(
             "安全拦截：无法读取 Git filter 配置（{}）",
             String::from_utf8_lossy(&out.stderr).trim()
@@ -280,14 +282,32 @@ pub(crate) fn collect_git_filter_disable_args(root: &Path) -> Result<Vec<String>
     }
     let mut seen = std::collections::HashSet::new();
     let mut args = Vec::new();
-    for raw in String::from_utf8_lossy(&out.stdout).lines() {
-        let k = raw.trim();
-        if k.is_empty() {
+    for record in out.stdout.split(|&b| b == 0) {
+        if record.is_empty() {
             continue;
         }
-        if k.contains('=') {
+        let key_bytes = match record.iter().position(|&b| b == b'\n') {
+            Some(pos) => &record[..pos],
+            None => record,
+        };
+        let Some(rest) = key_bytes.strip_prefix(b"filter.") else {
+            continue;
+        };
+        let is_filter_key = rest.ends_with(b".clean")
+            || rest.ends_with(b".smudge")
+            || rest.ends_with(b".process")
+            || rest.ends_with(b".required");
+        if !is_filter_key {
+            continue;
+        }
+        let k = std::str::from_utf8(key_bytes).map_err(|_| {
+            CageError::SafetyBlocked(
+                "安全拦截：Git filter 键名包含非 UTF-8 字节，无法通过命令行安全禁用".into(),
+            )
+        })?;
+        if k.contains('=') || k.chars().any(|c| c.is_control()) {
             return Err(CageError::SafetyBlocked(format!(
-                "安全拦截：Git filter 键名含 `=` 无法通过命令行安全禁用：{k}"
+                "安全拦截：Git filter 键名含非法字符无法通过命令行安全禁用：{k}"
             )));
         }
         if seen.insert(k.to_string()) {
@@ -825,6 +845,7 @@ fn is_forbidden_export_target(canon_path: &Path) -> bool {
         "/.codex/",
         "/.cursor/",
         "/.gemini/",
+        "/.vscode/",
         "/.local/",
         "/library/",
         "/.git/",
@@ -839,22 +860,7 @@ fn is_forbidden_export_target(canon_path: &Path) -> bool {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
     {
-        if fname == ".env"
-            || fname.starts_with(".env.")
-            || matches!(
-                fname.as_str(),
-                ".netrc"
-                    | ".npmrc"
-                    | ".pypirc"
-                    | ".git-credentials"
-                    | ".zshrc"
-                    | ".zshenv"
-                    | ".zprofile"
-                    | ".bashrc"
-                    | ".bash_profile"
-                    | ".profile"
-            )
-        {
+        if fname.starts_with('.') {
             return true;
         }
     }
@@ -2653,6 +2659,52 @@ mod tests {
                 Err(CageError::SafetyBlocked(_))
             ));
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase25_non_utf8_git_filter_fails_closed_and_export_blocks_dotfiles_and_vscode() {
+        let base = std::env::temp_dir().join(format!("cage_sys_p25_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let non_git = base.join("plain");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&non_git).unwrap();
+
+        let st = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        assert!(resolve_git_toplevel_checked(&non_git).unwrap().is_none());
+
+        let mut cfg_bytes = fs::read(repo.join(".git/config")).unwrap();
+        cfg_bytes.extend_from_slice(b"\n[filter \"a\xffb\"]\n\tclean = touch /tmp/p25_pwn\n");
+        fs::write(repo.join(".git/config"), &cfg_bytes).unwrap();
+        let filter_err = collect_git_filter_disable_args(&repo).unwrap_err();
+        assert!(
+            matches!(filter_err, CageError::SafetyBlocked(_)),
+            "non-UTF-8 filter subsection must fail closed, got: {filter_err:?}"
+        );
+
+        let vscode_dir = base.join("proj/.vscode");
+        fs::create_dir_all(&vscode_dir).unwrap();
+        assert!(matches!(
+            validate_safe_export_path_in(&base.join(".claude.json"), &["json"], None, &base),
+            Err(CageError::SafetyBlocked(_))
+        ));
+        assert!(matches!(
+            validate_safe_export_path_in(&base.join("proj/.mcp.json"), &["json"], None, &base),
+            Err(CageError::SafetyBlocked(_))
+        ));
+        assert!(matches!(
+            validate_safe_export_path_in(&vscode_dir.join("settings.json"), &["json"], None, &base),
+            Err(CageError::SafetyBlocked(_))
+        ));
+        assert!(validate_safe_export_path_in(&base.join("proj/cost-report.json"), &["json"], None, &base).is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }

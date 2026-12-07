@@ -416,17 +416,13 @@ pub fn claimed_cwd_matches_peer(claimed: &str, peer_cwd: &Path) -> bool {
         if !canon_peer.starts_with(&canon_claimed) {
             return false;
         }
-        match crate::system::resolve_git_toplevel_checked(&canon_claimed) {
-            Ok(Some(claimed_git)) if !canon_peer.starts_with(&claimed_git) => return false,
-            Err(_) => return false,
-            _ => {}
-        }
-        match crate::system::resolve_git_toplevel_checked(&canon_peer) {
-            Ok(Some(peer_git)) if !canon_claimed.starts_with(&peer_git) => return false,
-            Err(_) => return false,
-            _ => {}
-        }
-        return true;
+        let Ok(Some(claimed_git)) = crate::system::resolve_git_toplevel_checked(&canon_claimed) else {
+            return false;
+        };
+        let Ok(Some(peer_git)) = crate::system::resolve_git_toplevel_checked(&canon_peer) else {
+            return false;
+        };
+        return claimed_git == peer_git;
     }
     claimed_path == peer_cwd || claimed_path == canon_peer
 }

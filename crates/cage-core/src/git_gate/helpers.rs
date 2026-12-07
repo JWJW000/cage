@@ -299,8 +299,9 @@ fn decode_utf16_if_applicable(bytes: &[u8]) -> Option<String> {
         return Some(String::from_utf16_lossy(&units));
     }
     // Heuristic for BOM-less UTF-16LE/BE ASCII-heavy text (e.g. Windows UTF-16 JSON/config)
-    let sample = &bytes[..bytes.len().min(512)];
-    if sample.len() >= 8 && sample.len().is_multiple_of(2) {
+    let even_sample_len = bytes.len().min(512) & !1;
+    let sample = &bytes[..even_sample_len];
+    if sample.len() >= 8 {
         let pairs = sample.len() / 2;
         let sample_pairs = sample.as_chunks::<2>().0;
         let le_hits = sample_pairs
@@ -372,6 +373,39 @@ pub(super) fn scan_blob_bytes_for_secrets(
     }
     if run.trim().len() >= 16 {
         extracted.push_str(&run);
+        extracted.push('\n');
+    }
+    for offset in 0..=1usize {
+        if bytes.len() <= offset + 1 {
+            continue;
+        }
+        let slice = &bytes[offset..];
+        for is_le in [true, false] {
+            let mut u16_run = String::new();
+            for pair in slice.as_chunks::<2>().0 {
+                let (ascii_b, zero_b) = if is_le {
+                    (pair[0], pair[1])
+                } else {
+                    (pair[1], pair[0])
+                };
+                if zero_b == 0
+                    && ((0x20..=0x7E).contains(&ascii_b)
+                        || matches!(ascii_b, b'\n' | b'\r' | b'\t'))
+                {
+                    u16_run.push(ascii_b as char);
+                } else {
+                    if u16_run.trim().len() >= 16 {
+                        extracted.push_str(&u16_run);
+                        extracted.push('\n');
+                    }
+                    u16_run.clear();
+                }
+            }
+            if u16_run.trim().len() >= 16 {
+                extracted.push_str(&u16_run);
+                extracted.push('\n');
+            }
+        }
     }
     if !extracted.is_empty() {
         scan_text_lines_for_secrets(rel, &extracted, seen_file_line, findings);

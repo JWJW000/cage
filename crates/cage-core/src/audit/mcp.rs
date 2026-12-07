@@ -206,13 +206,14 @@ fn analyze_json_mcp_entry(
     cfg: &Value,
     findings: &mut Vec<AuditFinding>,
 ) -> McpServerInfo {
-    let url = cfg
-        .get("url")
-        .or_else(|| cfg.get("serverUrl"))
-        .or_else(|| cfg.get("httpUrl"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let url = ["url", "serverUrl", "httpUrl"]
+        .iter()
+        .find_map(|k| {
+            cfg.get(*k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
     let (cmd_owned, args): (String, Vec<String>) =
         if let Some(arr) = cfg.get("command").and_then(|v| v.as_array()) {
             let parts: Vec<String> = arr
@@ -345,12 +346,13 @@ fn evaluate_mcp_risks(
                 || ku.contains("PASSWORD")
                 || ku.contains("AUTH");
             if let Some(s) = v.as_str() {
-                if !s.is_empty() && !s.starts_with("${") && !s.starts_with('$') {
-                    let dlp_hits = scan_secret_dlp_hits(s);
+                let st = s.trim();
+                if !st.is_empty() {
+                    let dlp_hits = scan_secret_dlp_hits(st);
                     if !dlp_hits.is_empty() {
                         exposed_keys.push(k.clone());
                         masked_hits.push(format!("{k} · {}", dlp_hits[0].masked_preview));
-                    } else if looks_secret {
+                    } else if looks_secret && !crate::guard::is_pure_env_var_ref(st) {
                         exposed_keys.push(k.clone());
                     }
                 }
@@ -432,7 +434,7 @@ fn evaluate_mcp_risks(
                 format!("/{}", stack.join("/"))
             };
             let lower = norm.to_ascii_lowercase();
-            return lower == "/"
+            return matches!(lower.as_str(), "/" | "/users" | "/home")
                 || ((lower.starts_with("/users/") || lower.starts_with("/home/"))
                     && stack.len() <= 2);
         }

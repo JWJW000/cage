@@ -12,7 +12,7 @@ pub use budget::{
     evaluate_budget_circuit_breaker, evaluate_budget_circuit_breaker_with_session,
     write_budget_cache_snapshot_full,
 };
-pub(crate) use dlp::has_potential_secret_dlp_hit;
+pub(crate) use dlp::{has_potential_secret_dlp_hit, is_pure_env_var_ref};
 pub use dlp::{mask_secret_preview, redact_secrets_in_text, scan_secret_dlp_hits, DlpMatch};
 pub(crate) use files::{
     check_repo_protected_write_for_policy, check_target_repo_protected_write,
@@ -174,9 +174,9 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
     let _lock = crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)?;
 
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(CageError::SafetyBlocked(format!(
-                "拒绝写入符号链接护栏日志：{}",
+                "拒绝写入符号链接或非常规护栏日志：{}",
                 path.display()
             )));
         }
@@ -187,7 +187,9 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        open_opts
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = open_opts.open(path).map_err(|e| {
         #[cfg(unix)]

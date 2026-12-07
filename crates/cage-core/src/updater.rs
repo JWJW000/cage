@@ -835,7 +835,19 @@ fn read_sha256_file_bounded(path: &Path) -> Result<String> {
             "SHA256 校验文件体积异常，已拒绝读取".into(),
         ));
     }
-    let f = fs::File::open(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(CageError::SafetyBlocked(
+            "SHA256 校验文件不是普通文件，已拒绝读取".into(),
+        ));
+    }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(4096));
     f.take(MAX_SHA256_FILE_BYTES).read_to_end(&mut buf)?;
     String::from_utf8(buf)
@@ -1346,8 +1358,14 @@ fn acquire_update_lock(updates_root: &Path) -> Result<UpdateLockGuard> {
         .read(true)
         .write(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全拦截：更新锁文件不是普通文件 {}",
+            lock_path.display()
+        )));
+    }
     let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     loop {
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };

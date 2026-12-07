@@ -433,8 +433,8 @@ pub fn restore_checkpoint(
                 let is_ignored = safe_git_cmd(&root)
                     .args(["check-ignore", "-q", "--", &probe_clean])
                     .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
+                    .map(|s| s.code() != Some(1))
+                    .unwrap_or(true);
                 if is_ignored {
                     return Err(CageError::SafetyBlocked(format!(
                         "拒绝删除被 .gitignore 忽略的本地文件：`{probe_clean}`"
@@ -578,8 +578,8 @@ pub fn restore_checkpoint(
         let ignored_after_restore = safe_git_cmd(&root)
             .args(["check-ignore", "-q", "--", &safe_rel])
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .map(|s| s.code() != Some(1))
+            .unwrap_or(true);
         if ignored_after_restore {
             continue;
         }

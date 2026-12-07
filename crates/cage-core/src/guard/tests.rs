@@ -3665,4 +3665,40 @@ fn phase27_hook_eval_blocks_null_shadowing_mcp_reroute_preserves_warn_and_gates_
         GuardDecision::Warn,
         "dry-run PreToolUse approve rule must not open live approval IPC"
     );
+
+    let angle_secret = ["api_key=\"<", "X9kL2mP7qR4vT8wZ1aB3cD5eF", ">\""].concat();
+    assert!(!scan_secret_dlp_hits(&angle_secret).is_empty(), "angle-wrapped secret must not bypass DLP");
+    let angle_pg = ["PG", "PASSWORD=<", "Tr0ub4dor99Prod!", ">"].concat();
+    assert!(!scan_secret_dlp_hits(&angle_pg).is_empty(), "angle-wrapped DB password must not bypass DLP");
+    let fake_arn = ["Authorization: Bearer arn:aws:a:b:", "X9kL2mP7qR4vT8wZ1aB3cD5eF"].concat();
+    assert!(!scan_secret_dlp_hits(&fake_arn).is_empty(), "forged arn: prefix must not bypass DLP");
+    let yaml_db = ["DB_PASSWORD: \"", "Tr0ub4dor99Prod!", "\""].concat();
+    assert!(!scan_secret_dlp_hits(&yaml_db).is_empty(), "YAML colon DB_PASSWORD must be caught by DLP");
+    let brace_tok = ["{token:", "X9kL2mP7qR4vT8wZ1aB3", "}"].concat();
+    let redacted_brace = redact_secrets_in_text(&brace_tok);
+    assert!(redacted_brace.ends_with('}'), "DLP redaction must preserve closing brace: {redacted_brace}");
+    assert!(scan_secret_dlp_hits("api_key=\"<YOUR_API_KEY>\"").is_empty(), "benign angle placeholder stays allowed");
+
+    #[cfg(unix)]
+    {
+        let fifo_dir = std::env::temp_dir().join(format!("cage_guard_p27_fifo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fifo_dir);
+        fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo = fifo_dir.join("guard-events.jsonl");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let ev = GuardEvent {
+            timestamp: Utc::now(),
+            tool_name: "Bash".into(),
+            decision: GuardDecision::Block,
+            rule_id: Some("CAGE-001".into()),
+            reason: "test".into(),
+            excerpt: "rm".into(),
+        };
+        assert!(matches!(
+            append_guard_event_at(&fifo, &ev),
+            Err(crate::CageError::SafetyBlocked(_))
+        ));
+        let _ = fs::remove_dir_all(&fifo_dir);
+    }
 }

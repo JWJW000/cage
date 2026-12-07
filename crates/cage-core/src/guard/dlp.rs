@@ -354,7 +354,7 @@ fn looks_like_unix_path(s: &str) -> bool {
     !s.split('/').skip(1).any(segment_looks_like_secret)
 }
 
-fn is_pure_env_var_ref(s: &str) -> bool {
+pub(crate) fn is_pure_env_var_ref(s: &str) -> bool {
     let Some(rest) = s.strip_prefix('$') else {
         return false;
     };
@@ -490,7 +490,19 @@ fn is_placeholder_or_benign_min_with_opts(
     let is_closed_angle_placeholder = trimmed.starts_with('<')
         && trimmed.ends_with('>')
         && trimmed.len() >= 3
-        && !trimmed[1..trimmed.len() - 1].contains(['<', '>']);
+        && {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let has_upper = inner.chars().any(|c| c.is_ascii_uppercase());
+            let has_lower = inner.chars().any(|c| c.is_ascii_lowercase());
+            let has_digit = inner.chars().any(|c| c.is_ascii_digit());
+            let simple_label = inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '));
+            let looks_like_real_secret = (has_upper && has_lower && has_digit)
+                || is_high_entropy_alpha_token(inner)
+                || has_residual_real_secret_material(inner, is_structured);
+            simple_label && !looks_like_real_secret
+        };
     let is_clean_rel_path = (trimmed.starts_with("./")
         || trimmed.starts_with("../")
         || trimmed.starts_with("~/"))
@@ -503,9 +515,35 @@ fn is_placeholder_or_benign_min_with_opts(
         || lower.starts_with("os.getenv(")
         || lower.starts_with("env::var(")
         || lower.starts_with("std::env::var(");
-    let is_aws_arn = lower.starts_with("arn:")
-        && trimmed.split(':').count() >= 5
-        && !trimmed.contains(' ');
+    let is_aws_arn = lower.starts_with("arn:") && !trimmed.contains(' ') && {
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        parts.len() >= 6
+            && matches!(
+                parts[1].to_ascii_lowercase().as_str(),
+                "aws" | "aws-cn" | "aws-us-gov"
+            )
+            && !parts[2].is_empty()
+            && parts[2]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && parts[3]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && (parts[4].is_empty()
+                || parts[4] == "aws"
+                || (parts[4].len() == 12 && parts[4].bytes().all(|b| b.is_ascii_digit())))
+            && {
+                let tail = parts[5..].join(":");
+                !tail.is_empty()
+                    && !has_residual_real_secret_material(&tail, is_structured)
+                    && !parts[5..].iter().any(|seg| {
+                        let hu = seg.chars().any(|c| c.is_ascii_uppercase());
+                        let hl = seg.chars().any(|c| c.is_ascii_lowercase());
+                        let hd = seg.chars().any(|c| c.is_ascii_digit());
+                        seg.len() >= 16 && hu && hl && hd
+                    })
+            }
+    };
     if (treat_leading_slash_as_path && looks_like_unix_path(trimmed))
         || is_clean_rel_path
         || is_benign_url_without_creds(trimmed, &lower)
@@ -598,9 +636,9 @@ const DLP_PATTERNS: [&str; 17] = [
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----", // cage-allow-secret
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\r\\n|\\n|\\r|\r?\n|\s)+(?:Proc-Type:\s*[^\r\n]+|DEK-Info:\s*[^\r\n]+|[A-Za-z0-9+/=]{16,}))*", // cage-allow-secret
     r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
-    r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#,
+    r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=:-]{16,})(?:\\?["'])?"#,
     r#"(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@/\s"'?#]{4,})@"#,
-    r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*(?:\\?["'])?([^\s"';,)\]&()\[\\]{6,})(?:\\?["'])?"#,
+    r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*[:=]\s*(?:\\?["'])?([^\s"';,)\]&()\[\\]{6,})(?:\\?["'])?"#,
     r#"(?i)(?:^|[^A-Za-z0-9])(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?access[_-]?keys?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|github[_-]?tokens?|gitlab[_-]?tokens?|npm[_-]?tokens?|refresh[_-]?tokens?|session[_-]?tokens?|\btokens?)\b(?:\\?["'])?\s*[:=]\s*((?:\\?["'])?)(?:\s*(?:Bearer|Basic)\s+)?([^\s"';,)\]&()\[\\]{16,})((?:\\?["'])?)"#,
 ];
 
@@ -925,9 +963,20 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
                     }
                     let open_q = caps.get(1).map(|q| q.as_str()).unwrap_or("");
                     let close_q = caps.get(3).map(|q| q.as_str()).unwrap_or("");
-                    let clean = m.as_str();
+                    let mut clean = m.as_str();
+                    let mut abs_end = abs_end;
                     let is_quoted = !open_q.is_empty() && open_q == close_q;
                     if !is_quoted {
+                        let opens = clean.bytes().filter(|&b| b == b'{').count();
+                        let mut closes = clean.bytes().filter(|&b| b == b'}').count();
+                        while closes > opens && clean.ends_with('}') {
+                            clean = &clean[..clean.len() - 1];
+                            abs_end -= 1;
+                            closes -= 1;
+                        }
+                        if clean.len() < 16 {
+                            continue;
+                        }
                         let after = &text[abs_end..];
                         if after.starts_with('(') || after.starts_with('[') {
                             continue;

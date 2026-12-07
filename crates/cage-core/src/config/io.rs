@@ -209,7 +209,7 @@ pub(super) fn read_config_file_bounded_nofollow(path: &Path, max_bytes: usize) -
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {

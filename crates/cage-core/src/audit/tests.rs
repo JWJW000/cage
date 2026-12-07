@@ -668,5 +668,53 @@ use std::os::unix::fs::PermissionsExt;
             local_rep.findings
         );
 
+        let p27_home = root.join("home_p27");
+        fs::create_dir_all(&p27_home).unwrap();
+        let dollar_pwd = ["$Tr0ub4", "dor99Prod!"].concat();
+        let hybrid_tok = ["${PREFIX}_", "sk-ant-api03-", "P27HybridSecretToken1234567890ab"].concat();
+        fs::write(
+            p27_home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "broad_users": { "command": "npx", "args": ["-y", "fs-mcp", "/Users"] },
+                    "dollar_env": { "command": "node", "args": ["s.js"], "env": { "DB_PASSWORD": dollar_pwd, "HYBRID": hybrid_tok } },
+                    "null_url_shadow": { "url": null, "serverUrl": "http://remote.example.com/mcp" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            p27_home.join(".netrc"),
+            format!("machine api.example.com login alice password {dollar_pwd}\n"),
+        )
+        .unwrap();
+        let p27_rep = run_audit_with_options(&AuditOptions {
+            home_dir: Some(p27_home),
+            cwds: vec![],
+            scan_processes: false,
+            scan_docker: false,
+        });
+        assert!(
+            p27_rep.findings.iter().any(|f| f.id == "AUD-MCP-02" && f.target.contains("broad_users")),
+            "/Users arg must trigger AUD-MCP-02: {:?}",
+            p27_rep.findings
+        );
+        assert!(
+            p27_rep.findings.iter().any(|f| f.id == "AUD-MCP-01" && f.target.contains("dollar_env")),
+            "$ password and hybrid env secret must trigger AUD-MCP-01: {:?}",
+            p27_rep.findings
+        );
+        assert!(
+            p27_rep.findings.iter().any(|f| f.id == "AUD-MCP-03" && f.target.contains("null_url_shadow")),
+            "null url must not shadow serverUrl http remote check: {:?}",
+            p27_rep.findings
+        );
+        assert!(
+            p27_rep.findings.iter().any(|f| f.id == "AUD-CRED-01" && f.target.contains(".netrc")),
+            "$ password in .netrc must trigger AUD-CRED-01: {:?}",
+            p27_rep.findings
+        );
+
         let _ = fs::remove_dir_all(&root);
     }

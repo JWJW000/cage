@@ -511,3 +511,52 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase27_utf16_odd_length_and_cjk_prefix_secrets_caught() {
+        let base = std::env::temp_dir().join(format!("cage_gate_p27_u16_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        fs::write(base.join("README.md"), "init\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let secret = ["sk-ant-", "api03-", "P27Utf16OddAndCjkSecret1234567890"].concat();
+        let line = format!("API_KEY={secret}\n");
+        let mut odd_u16: Vec<u8> = line.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        odd_u16.push(b'\n');
+        fs::write(base.join("odd_u16.env"), &odd_u16).unwrap();
+
+        let cjk_prefix = "中".repeat(260);
+        let cjk_line = format!("{cjk_prefix}\nAPI_KEY={secret}\n");
+        let cjk_u16: Vec<u8> = cjk_line.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        fs::write(base.join("cjk_u16.txt"), &cjk_u16).unwrap();
+
+        git(&["add", "odd_u16.env", "cjk_u16.txt"]);
+        let rep = scan_git_diff_secrets(&base.display().to_string(), true, None).unwrap();
+        assert!(
+            rep.findings.iter().any(|f| f.file == "odd_u16.env"),
+            "odd-byte BOM-less UTF-16LE secret must be caught: {:?}",
+            rep.findings
+        );
+        assert!(
+            rep.findings.iter().any(|f| f.file == "cjk_u16.txt"),
+            "BOM-less UTF-16LE secret after >512B CJK prefix must be caught: {:?}",
+            rep.findings
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

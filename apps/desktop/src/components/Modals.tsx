@@ -1,14 +1,36 @@
-import { FileCode2, KeyRound, Save, Search, ShieldAlert, ShieldCheck, Terminal } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { readSshConfigRaw, writeSshConfigRaw } from "../api";
-import type {
-  BastionSettings,
-  CommandSnippet,
-  HostProfile,
-  LocalSshKeyInfo,
-  SessionSummary,
-  SshConfigHostInput,
-  StructuredIpcError,
+import {
+  ClipboardPaste,
+  FileCode2,
+  KeyRound,
+  Lock,
+  Save,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Terminal,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  deleteManagedSshKey,
+  importSshKeyContent,
+  importSshKeyFile,
+  isTauriRuntime,
+  pickPrivateKeyFile,
+  readSshConfigRaw,
+  writeSshConfigRaw,
+} from "../api";
+import {
+  parseIpcError,
+  type BastionSettings,
+  type CommandSnippet,
+  type HostProfile,
+  type LocalSshKeyInfo,
+  type SessionSummary,
+  type SshConfigHostInput,
+  type StructuredIpcError,
 } from "../types";
 import {
   Badge,
@@ -21,11 +43,266 @@ import {
   TextInput,
 } from "./ui";
 
+function basenameOf(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
+function KeyPickerField({
+  value,
+  onChange,
+  localKeys,
+  defaultKeyName,
+  allowAutoLabel,
+  onKeysChanged,
+}: {
+  value: string;
+  onChange: (nextPath: string) => void;
+  localKeys: LocalSshKeyInfo[];
+  defaultKeyName: string;
+  allowAutoLabel: boolean;
+  onKeysChanged: () => Promise<void>;
+}) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteName, setPasteName] = useState("");
+  const [pasteContent, setPasteContent] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const managedKeys = useMemo(() => localKeys.filter((k) => k.managed), [localKeys]);
+  const sshDirKeys = useMemo(() => localKeys.filter((k) => !k.managed), [localKeys]);
+  const selectedKey = useMemo(
+    () => localKeys.find((k) => k.path === value) ?? null,
+    [localKeys, value],
+  );
+  const isCustomPath = Boolean(value && !selectedKey);
+
+  const handleUploadClick = async () => {
+    setErrorMsg(null);
+    if (isTauriRuntime()) {
+      setImporting(true);
+      try {
+        const picked = await pickPrivateKeyFile();
+        if (!picked) return;
+        const imported = await importSshKeyFile(picked);
+        await onKeysChanged();
+        onChange(imported.path);
+        setPasteOpen(false);
+      } catch (err) {
+        setErrorMsg(parseIpcError(err).message);
+      } finally {
+        setImporting(false);
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleBrowserFile = async (file: File | null | undefined) => {
+    if (!file) return;
+    setErrorMsg(null);
+    setImporting(true);
+    try {
+      const text = await file.text();
+      const imported = await importSshKeyContent(file.name, text);
+      await onKeysChanged();
+      onChange(imported.path);
+      setPasteOpen(false);
+    } catch (err) {
+      setErrorMsg(parseIpcError(err).message);
+    } finally {
+      setImporting(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const handleImportPaste = async () => {
+    if (!pasteContent.trim()) return;
+    setErrorMsg(null);
+    setImporting(true);
+    try {
+      const suggested = pasteName.trim() || (defaultKeyName ? `${defaultKeyName}.pem` : "imported.pem");
+      const imported = await importSshKeyContent(suggested, pasteContent);
+      await onKeysChanged();
+      onChange(imported.path);
+      setPasteContent("");
+      setPasteName("");
+      setPasteOpen(false);
+    } catch (err) {
+      setErrorMsg(parseIpcError(err).message);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  return (
+    <div
+      className={`key-picker${dragOver ? " is-dragover" : ""}`}
+      data-testid="host-key-picker"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        const f = e.dataTransfer.files?.[0];
+        void handleBrowserFile(f);
+      }}
+    >
+      <div className="key-picker-row">
+        <select
+          className="ui-select key-picker-select"
+          data-testid="host-key-select"
+          value={value}
+          onChange={(e) => {
+            setErrorMsg(null);
+            onChange(e.target.value);
+          }}
+        >
+          <option value="">{allowAutoLabel ? "自动匹配" : "未选择"}</option>
+          {managedKeys.length > 0 && (
+            <optgroup label="已导入">
+              {managedKeys.map((k) => (
+                <option key={k.path} value={k.path}>
+                  {k.name} · {k.key_type}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {sshDirKeys.length > 0 && (
+            <optgroup label="~/.ssh">
+              {sshDirKeys.map((k) => (
+                <option key={k.path} value={k.path}>
+                  {k.name} · {k.key_type}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {isCustomPath && <option value={value}>{basenameOf(value)}</option>}
+        </select>
+
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={importing}
+          data-testid="host-key-upload-btn"
+          title="选择或拖拽私钥文件"
+          onClick={() => void handleUploadClick()}
+        >
+          <Upload size={12} />
+          {importing ? "导入中" : "上传"}
+        </Button>
+
+        <Button
+          variant="ghost"
+          size="sm"
+          active={pasteOpen}
+          data-testid="host-key-paste-btn"
+          onClick={() => {
+            setErrorMsg(null);
+            setPasteOpen((v) => !v);
+          }}
+        >
+          <ClipboardPaste size={12} />
+          粘贴
+        </Button>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          data-testid="host-key-file-input"
+          style={{ display: "none" }}
+          onChange={(e) => void handleBrowserFile(e.target.files?.[0])}
+        />
+      </div>
+
+      {value && (
+        <div className="key-selected-chip" data-testid="host-key-chip" title={value}>
+          <span className="key-selected-meta">
+            <KeyRound size={12} style={{ color: "var(--accent)" }} />
+            <span className="key-selected-name mono">
+              {selectedKey ? selectedKey.name : basenameOf(value)}
+            </span>
+            {selectedKey && <Badge mono>{selectedKey.key_type}</Badge>}
+            {(selectedKey?.encrypted || selectedKey?.has_passphrase_hint) && (
+              <span title="已加密私钥" style={{ display: "inline-flex", color: "var(--text-muted)" }}>
+                <Lock size={11} />
+              </span>
+            )}
+          </span>
+          <Button
+            variant="ghost"
+            size="icon"
+            title="清除"
+            style={{ width: 20, height: 20 }}
+            onClick={() => onChange("")}
+          >
+            <X size={11} />
+          </Button>
+        </div>
+      )}
+
+      {pasteOpen && (
+        <div className="key-paste-panel" data-testid="host-key-paste-panel">
+          <TextInput
+            mono
+            data-testid="host-key-paste-name"
+            value={pasteName}
+            onChange={(e) => setPasteName(e.target.value)}
+            placeholder={defaultKeyName ? `${defaultKeyName}.pem` : "prod.pem"}
+          />
+          <textarea
+            rows={4}
+            className="ui-textarea mono"
+            data-testid="host-key-paste-content"
+            value={pasteContent}
+            onChange={(e) => setPasteContent(e.target.value)}
+            placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+          />
+          <div className="key-paste-actions">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setPasteOpen(false);
+                setErrorMsg(null);
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!pasteContent.trim() || importing}
+              data-testid="host-key-paste-submit"
+              onClick={() => void handleImportPaste()}
+            >
+              导入
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="key-error-msg" data-testid="host-key-error">
+          {errorMsg}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function HostModal({
   initial,
   defaultTarget = "vault",
   defaultUser,
   localKeys,
+  existingHosts,
+  onKeysChanged,
   onSaveVault,
   onSaveSshConfig,
   onClose,
@@ -34,6 +311,8 @@ export function HostModal({
   defaultTarget?: "vault" | "ssh_config";
   defaultUser: string;
   localKeys: LocalSshKeyInfo[];
+  existingHosts: HostProfile[];
+  onKeysChanged: () => Promise<void>;
   onSaveVault: (host: HostProfile, password: string | null, clearPassword: boolean) => Promise<void>;
   onSaveSshConfig: (input: SshConfigHostInput) => Promise<void>;
   onClose: () => void;
@@ -50,6 +329,7 @@ export function HostModal({
   const [authKind, setAuthKind] = useState(initial?.auth_kind ?? "auto");
   const [identityFile, setIdentityFile] = useState(initial?.identity_file ?? "");
   const [proxyJump, setProxyJump] = useState(initial?.proxy_jump ?? "");
+  const [customJumpMode, setCustomJumpMode] = useState(false);
   const [startupCommand, setStartupCommand] = useState(initial?.startup_command ?? "");
   const [color, setColor] = useState(initial?.color ?? "blue");
   const [password, setPassword] = useState("");
@@ -57,6 +337,25 @@ export function HostModal({
   const [saving, setSaving] = useState(false);
 
   const isSshConfig = target === "ssh_config";
+  const jumpCandidates = useMemo(
+    () =>
+      existingHosts.filter(
+        (h) => h.id !== initial?.id && h.name !== initial?.name,
+      ),
+    [existingHosts, initial],
+  );
+  const existingGroups = useMemo(() => {
+    const set = new Set<string>(["默认"]);
+    for (const h of existingHosts) {
+      if (h.source === "vault" && h.group) set.add(h.group);
+    }
+    return Array.from(set);
+  }, [existingHosts]);
+
+  const jumpMatchesCandidate = jumpCandidates.some((h) => h.name === proxyJump);
+  const showCustomJumpInput = customJumpMode || Boolean(proxyJump && !jumpMatchesCandidate);
+  const showKeyPicker = isSshConfig || authKind === "auto" || authKind === "key";
+  const showPasswordField = !isSshConfig && (authKind === "auto" || authKind === "password");
 
   const handleSubmit = async () => {
     if (!hostname.trim()) return;
@@ -78,6 +377,8 @@ export function HostModal({
           keepalive_secs: initial?.keepalive_secs ?? 20,
         });
       } else {
+        const effectiveIdentity =
+          authKind === "password" || authKind === "agent" ? null : identityFile.trim() || null;
         const profile: HostProfile = {
           id: initial?.id ?? `host-${Date.now()}`,
           name: name.trim() || hostname.trim(),
@@ -85,7 +386,7 @@ export function HostModal({
           port: effectivePort,
           username: username.trim() || defaultUser,
           auth_kind: authKind,
-          identity_file: identityFile.trim() || null,
+          identity_file: effectiveIdentity,
           proxy_jump: proxyJump.trim() || null,
           group: group.trim() || "默认",
           tags: initial?.tags ?? [],
@@ -97,7 +398,11 @@ export function HostModal({
           last_connected_at: initial?.last_connected_at ?? null,
           has_saved_password: initial?.has_saved_password ?? false,
         };
-        await onSaveVault(profile, password ? password : null, clearPassword);
+        await onSaveVault(
+          profile,
+          showPasswordField && password ? password : null,
+          clearPassword,
+        );
       }
       onClose();
     } finally {
@@ -151,7 +456,16 @@ export function HostModal({
 
         {!isSshConfig && (
           <Field label="分组">
-            <TextInput value={group} onChange={(e) => setGroup(e.target.value)} />
+            <TextInput
+              list="bastion-host-groups"
+              value={group}
+              onChange={(e) => setGroup(e.target.value)}
+            />
+            <datalist id="bastion-host-groups">
+              {existingGroups.map((g) => (
+                <option key={g} value={g} />
+              ))}
+            </datalist>
           </Field>
         )}
 
@@ -173,7 +487,37 @@ export function HostModal({
         </Field>
 
         <Field label="跳板机">
-          <TextInput mono value={proxyJump} onChange={(e) => setProxyJump(e.target.value)} />
+          <div className="jump-row">
+            <select
+              className="ui-select"
+              value={showCustomJumpInput ? "__custom__" : proxyJump}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v === "__custom__") {
+                  setCustomJumpMode(true);
+                } else {
+                  setCustomJumpMode(false);
+                  setProxyJump(v);
+                }
+              }}
+            >
+              <option value="">无</option>
+              {jumpCandidates.map((h) => (
+                <option key={h.id} value={h.name}>
+                  {h.name} · {h.hostname}
+                </option>
+              ))}
+              <option value="__custom__">自定义</option>
+            </select>
+            {showCustomJumpInput && (
+              <TextInput
+                mono
+                value={proxyJump}
+                onChange={(e) => setProxyJump(e.target.value)}
+                placeholder="user@bastion:22"
+              />
+            )}
+          </div>
         </Field>
 
         {!isSshConfig && (
@@ -185,52 +529,52 @@ export function HostModal({
               options={[
                 { value: "auto", label: "自动" },
                 { value: "key", label: "私钥" },
-                { value: "agent", label: "Agent" },
                 { value: "password", label: "密码" },
+                { value: "agent", label: "Agent" },
               ]}
             />
           </Field>
         )}
 
-        <Field label="私钥" full>
-          <TextInput
-            mono
-            list="bastion-local-keys"
-            value={identityFile}
-            onChange={(e) => setIdentityFile(e.target.value)}
-            placeholder="~/.ssh/id_ed25519"
-          />
-          <datalist id="bastion-local-keys">
-            {localKeys.map((k) => (
-              <option key={k.path} value={k.path} />
-            ))}
-          </datalist>
-        </Field>
+        {showKeyPicker && (
+          <Field label="私钥" full>
+            <KeyPickerField
+              value={identityFile}
+              onChange={setIdentityFile}
+              localKeys={localKeys}
+              defaultKeyName={name.trim() || hostname.trim()}
+              allowAutoLabel={!isSshConfig && authKind === "auto"}
+              onKeysChanged={onKeysChanged}
+            />
+          </Field>
+        )}
+
+        {showPasswordField && (
+          <Field label="密码" full>
+            <TextInput
+              type="password"
+              value={password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                setClearPassword(false);
+              }}
+              placeholder={initial?.has_saved_password ? "••••••••" : ""}
+            />
+            {initial?.has_saved_password && !password && (
+              <Button
+                variant="ghost"
+                size="sm"
+                style={{ alignSelf: "flex-start", paddingLeft: 0 }}
+                onClick={() => setClearPassword((v) => !v)}
+              >
+                {clearPassword ? "保留已存密码" : "清除已存密码"}
+              </Button>
+            )}
+          </Field>
+        )}
 
         {!isSshConfig && (
           <>
-            <Field label="密码" full>
-              <TextInput
-                type="password"
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                  setClearPassword(false);
-                }}
-                placeholder={initial?.has_saved_password ? "••••••••" : ""}
-              />
-              {initial?.has_saved_password && !password && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  style={{ alignSelf: "flex-start", paddingLeft: 0 }}
-                  onClick={() => setClearPassword((v) => !v)}
-                >
-                  {clearPassword ? "保留已存密码" : "清除已存密码"}
-                </Button>
-              )}
-            </Field>
-
             <Field label="启动命令">
               <TextInput
                 mono
@@ -647,20 +991,49 @@ export function SettingsModal({
   localKeys,
   sshAgentAvailable,
   onSave,
+  onKeysChanged,
+  onNotify,
   onClose,
 }: {
   settings: BastionSettings;
   localKeys: LocalSshKeyInfo[];
   sshAgentAvailable: boolean;
   onSave: (next: BastionSettings) => Promise<void>;
+  onKeysChanged: () => Promise<void>;
+  onNotify: (msg: string, isError?: boolean) => void;
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState<BastionSettings>(settings);
+  const fileRef = useRef<HTMLInputElement | null>(null);
 
   const apply = (patch: Partial<BastionSettings>) => {
     const next = { ...draft, ...patch };
     setDraft(next);
     void onSave(next);
+  };
+
+  const handleImportKey = async () => {
+    if (isTauriRuntime()) {
+      try {
+        const picked = await pickPrivateKeyFile();
+        if (!picked) return;
+        await importSshKeyFile(picked);
+        await onKeysChanged();
+      } catch (err) {
+        onNotify(parseIpcError(err).message, true);
+      }
+      return;
+    }
+    fileRef.current?.click();
+  };
+
+  const handleDeleteKey = async (path: string) => {
+    try {
+      await deleteManagedSshKey(path);
+      await onKeysChanged();
+    } catch (err) {
+      onNotify(parseIpcError(err).message, true);
+    }
   };
 
   return (
@@ -761,12 +1134,34 @@ export function SettingsModal({
             justifyContent: "space-between",
             alignItems: "center",
             marginBottom: 8,
+            gap: 8,
           }}
         >
           <span style={{ fontWeight: 600 }}>本地密钥 · {localKeys.length}</span>
-          <Badge tone={sshAgentAvailable ? "success" : "neutral"}>
-            SSH Agent · {sshAgentAvailable ? "已连接" : "未运行"}
-          </Badge>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <Badge tone={sshAgentAvailable ? "success" : "neutral"}>
+              SSH Agent · {sshAgentAvailable ? "已连接" : "未运行"}
+            </Badge>
+            <Button variant="secondary" size="sm" onClick={() => void handleImportKey()}>
+              <Upload size={12} />
+              导入
+            </Button>
+            <input
+              ref={fileRef}
+              type="file"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (!f) return;
+                void f
+                  .text()
+                  .then((text) => importSshKeyContent(f.name, text))
+                  .then(() => onKeysChanged())
+                  .catch((err) => onNotify(parseIpcError(err).message, true));
+                e.target.value = "";
+              }}
+            />
+          </div>
         </div>
         {localKeys.map((k) => (
           <div
@@ -775,15 +1170,43 @@ export function SettingsModal({
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
-              padding: "7px 0",
+              padding: "6px 0",
               borderBottom: "1px solid var(--border)",
               gap: 8,
             }}
           >
-            <span className="mono" style={{ fontWeight: 500, fontSize: 13 }}>
+            <span
+              className="mono"
+              title={k.path}
+              style={{
+                fontWeight: 500,
+                fontSize: 12,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+              }}
+            >
               {k.name}
+              {(k.encrypted || k.has_passphrase_hint) && (
+                <Lock size={11} style={{ color: "var(--text-muted)" }} />
+              )}
             </span>
-            <Badge mono>{k.key_type}</Badge>
+            <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+              <Badge mono>{k.key_type}</Badge>
+              {k.managed && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  title="删除"
+                  onClick={() => void handleDeleteKey(k.path)}
+                >
+                  <Trash2 size={12} />
+                </Button>
+              )}
+            </div>
           </div>
         ))}
       </div>

@@ -796,6 +796,8 @@ export function App() {
           defaultTarget={hostModalTarget}
           defaultUser={boot?.default_user ?? "root"}
           localKeys={boot?.local_keys ?? []}
+          existingHosts={allHosts}
+          onKeysChanged={refreshBootstrap}
           onSaveVault={async (host, pw, clearPw) => {
             try {
               await upsertHost(host, pw, clearPw);
@@ -907,6 +909,8 @@ export function App() {
           localKeys={boot.local_keys}
           sshAgentAvailable={boot.ssh_agent_available}
           onSave={handleSaveSettings}
+          onKeysChanged={refreshBootstrap}
+          onNotify={notify}
           onClose={() => setSettingsOpen(false)}
         />
       )}

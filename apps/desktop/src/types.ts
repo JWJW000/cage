@@ -76,8 +76,10 @@ export interface LocalSshKeyInfo {
   pub_path?: string | null;
   key_type: string;
   fingerprint?: string | null;
-  has_passphrase_hint: boolean;
+  encrypted?: boolean;
+  has_passphrase_hint?: boolean;
   permissions_ok: boolean;
+  managed?: boolean;
 }
 
 export interface BastionSettings {

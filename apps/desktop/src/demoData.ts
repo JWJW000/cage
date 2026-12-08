@@ -4,6 +4,7 @@ import type {
   CommandSnippet,
   ConnectRequest,
   HostProfile,
+  LocalSshKeyInfo,
   ServerTelemetry,
   SessionSummary,
   SftpDirListing,
@@ -241,6 +242,30 @@ export class DemoBackend {
   sshConfigHosts: HostProfile[] = structuredClone(DEMO_SSH_CONFIG);
   tunnels: TunnelSpec[] = structuredClone(DEMO_TUNNELS);
   snippets: CommandSnippet[] = structuredClone(DEMO_SNIPPETS);
+  localKeys: LocalSshKeyInfo[] = [
+    {
+      name: "id_ed25519",
+      path: "~/.ssh/id_ed25519",
+      pub_path: "~/.ssh/id_ed25519.pub",
+      key_type: "ssh-ed25519",
+      fingerprint: "SHA256:8xKpQ4vL2nT9bR7mJ3wC6yF1dS5hA0zE9uV4kX2nP8Q",
+      encrypted: false,
+      has_passphrase_hint: false,
+      permissions_ok: true,
+      managed: false,
+    },
+    {
+      name: "id_rsa_legacy",
+      path: "~/.ssh/id_rsa_legacy",
+      pub_path: "~/.ssh/id_rsa_legacy.pub",
+      key_type: "ssh-rsa",
+      fingerprint: "SHA256:mN2bV9cX7zL4kJ1hG6fD3sA8pO5iU2yT0rE9wQ4mK1A",
+      encrypted: true,
+      has_passphrase_hint: true,
+      permissions_ok: true,
+      managed: false,
+    },
+  ];
   settings: BastionSettings = {
     theme: "dark",
     terminal_theme: "graphite",
@@ -263,30 +288,45 @@ export class DemoBackend {
       ssh_config_hosts: structuredClone(this.sshConfigHosts),
       tunnels: structuredClone(this.tunnels),
       snippets: structuredClone(this.snippets),
-      local_keys: [
-        {
-          name: "id_ed25519",
-          path: "~/.ssh/id_ed25519",
-          pub_path: "~/.ssh/id_ed25519.pub",
-          key_type: "ssh-ed25519",
-          fingerprint: "SHA256:8xKpQ4vL2nT9bR7mJ3wC6yF1dS5hA0zE9uV4kX2nP8Q",
-          has_passphrase_hint: false,
-          permissions_ok: true,
-        },
-        {
-          name: "id_rsa_legacy",
-          path: "~/.ssh/id_rsa_legacy",
-          pub_path: "~/.ssh/id_rsa_legacy.pub",
-          key_type: "ssh-rsa",
-          fingerprint: "SHA256:mN2bV9cX7zL4kJ1hG6fD3sA8pO5iU2yT0rE9wQ4mK1A",
-          has_passphrase_hint: true,
-          permissions_ok: true,
-        },
-      ],
+      local_keys: structuredClone(this.localKeys),
       settings: structuredClone(this.settings),
       ssh_agent_available: true,
       default_user: "jw000",
     };
+  }
+
+  importSshKey(name: string, content: string): LocalSshKeyInfo {
+    const trimmed = content.trim();
+    if (!trimmed) {
+      throw new Error(JSON.stringify({ code: "ERROR", message: "私钥内容不能为空" }));
+    }
+    if (trimmed.startsWith("ssh-ed25519 ") || trimmed.startsWith("ssh-rsa ")) {
+      throw new Error(JSON.stringify({ code: "ERROR", message: "检测到公钥文件，请上传私钥文件" }));
+    }
+    if (!trimmed.includes("BEGIN ") || !trimmed.includes("PRIVATE KEY")) {
+      throw new Error(JSON.stringify({ code: "ERROR", message: "无效的 SSH 私钥格式" }));
+    }
+    const cleanName = (name.trim().replace(/[^a-zA-Z0-9._-]/g, "_") || "imported.pem").slice(0, 64);
+    const keyPath = `~/.config/bastion/keys/${cleanName}`;
+    const info: LocalSshKeyInfo = {
+      name: cleanName,
+      path: keyPath,
+      pub_path: null,
+      key_type: trimmed.includes("RSA") ? "ssh-rsa" : "ssh-ed25519",
+      fingerprint: "SHA256:ImportedDemoKeyFingerprint0123456789abcd",
+      encrypted: trimmed.includes("ENCRYPTED"),
+      has_passphrase_hint: trimmed.includes("ENCRYPTED"),
+      permissions_ok: true,
+      managed: true,
+    };
+    this.localKeys = [info, ...this.localKeys.filter((k) => k.path !== keyPath)];
+    return structuredClone(info);
+  }
+
+  deleteManagedSshKey(path: string): boolean {
+    const prev = this.localKeys.length;
+    this.localKeys = this.localKeys.filter((k) => !(k.managed && k.path === path));
+    return this.localKeys.length !== prev;
   }
 
   connectSsh(req: ConnectRequest): SessionSummary {

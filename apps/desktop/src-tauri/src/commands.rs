@@ -4,7 +4,7 @@ use bastion_core::keychain;
 use bastion_core::ssh::sftp::{self, SftpDirListing};
 use bastion_core::ssh::telemetry::{self, ServerTelemetry};
 use bastion_core::ssh::{ActiveTunnelInfo, ConnectRequest, SessionSummary};
-use bastion_core::ssh_config::{self, SshConfigHostInput};
+use bastion_core::ssh_config::{self, LocalSshKeyInfo, SshConfigHostInput};
 use bastion_core::vault::{self, BastionSettings, CommandSnippet, HostProfile, TunnelSpec};
 use bastion_core::{load_workspace_bootstrap, BastionError, WorkspaceBootstrap};
 use std::path::PathBuf;
@@ -483,6 +483,69 @@ pub async fn list_active_tunnels(
     state: State<'_, AppState>,
 ) -> Result<Vec<ActiveTunnelInfo>, String> {
     Ok(state.ssh.tunnels.list_active().await)
+}
+
+#[tauri::command]
+pub async fn pick_private_key_file() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = tokio::task::spawn_blocking(|| {
+            Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    r#"POSIX path of (choose file with prompt "选择 SSH 私钥" invisibles true)"#,
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if p.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(p))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn import_ssh_key_file(
+    source_path: String,
+    name: Option<String>,
+) -> Result<LocalSshKeyInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        ssh_config::import_private_key_file(std::path::Path::new(&source_path), name.as_deref())
+            .map_err(err_to_ipc)
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
+}
+
+#[tauri::command]
+pub async fn import_ssh_key_content(
+    name: String,
+    content: String,
+) -> Result<LocalSshKeyInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        ssh_config::import_private_key_content(&name, &content).map_err(err_to_ipc)
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
+}
+
+#[tauri::command]
+pub async fn delete_managed_ssh_key(path: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || ssh_config::delete_managed_ssh_key(&path).map_err(err_to_ipc))
+        .await
+        .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]

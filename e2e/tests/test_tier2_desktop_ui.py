@@ -45,13 +45,37 @@ class TestBastionDesktopUi(unittest.TestCase):
             }""")
             self.assertEqual(bad_ui_copy, [], f"Found parenthetical annotations in UI labels: {bad_ui_copy}")
 
-            # 2. Add a new vault host via HostModal (segmented control + fields)
+            # 2. Add a new vault host via HostModal: upload + paste private key, select existing key
             page.get_by_test_id("new-host-btn").click()
             page.get_by_test_id("host-modal").wait_for(state="visible")
-            self._snap(page, "02_host_modal_dark")
             modal = page.get_by_test_id("host-modal")
             modal.locator("input").nth(0).fill("edge-sg-01")
             modal.locator("input").nth(2).fill("10.88.0.9")
+
+            # Upload a private key file via real file input -> validates & displays key chip
+            modal.get_by_test_id("host-key-file-input").set_input_files(
+                {
+                    "name": "aws-sg-prod.pem",
+                    "mimeType": "application/x-pem-file",
+                    "buffer": b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----\n",
+                }
+            )
+            modal.get_by_test_id("host-key-chip").wait_for(state="visible")
+            self.assertIn("aws-sg-prod.pem", modal.get_by_test_id("host-key-chip").inner_text())
+            page.wait_for_timeout(180)
+            self._snap(page, "02_host_modal_dark")
+
+            # Also verify inline paste private key flow works
+            modal.get_by_test_id("host-key-paste-btn").click()
+            modal.get_by_test_id("host-key-paste-panel").wait_for(state="visible")
+            modal.get_by_test_id("host-key-paste-name").fill("pasted-deploy.pem")
+            modal.get_by_test_id("host-key-paste-content").fill(
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----\n"
+            )
+            modal.get_by_test_id("host-key-paste-submit").click()
+            modal.get_by_test_id("host-key-paste-panel").wait_for(state="detached")
+            self.assertIn("pasted-deploy.pem", modal.get_by_test_id("host-key-chip").inner_text())
+
             modal.get_by_role("button", name="保存").click()
             page.get_by_test_id("host-card-edge-sg-01").wait_for(state="visible")
 
@@ -145,6 +169,7 @@ class TestBastionDesktopUi(unittest.TestCase):
             # 9. Switch to Light theme via Settings segmented control
             page.get_by_test_id("open-settings-btn").click()
             page.get_by_test_id("settings-modal").wait_for(state="visible")
+            page.wait_for_timeout(180)
             self._snap(page, "05_settings_dark")
             page.get_by_test_id("settings-theme-segment").get_by_role("tab", name="浅色").click()
             page.get_by_test_id("settings-modal").get_by_role("button", name="完成").click()

@@ -7,6 +7,7 @@ import type {
   CommandSnippet,
   ConnectRequest,
   HostProfile,
+  LocalSshKeyInfo,
   ServerTelemetry,
   SessionSummary,
   SftpDirListing,
@@ -350,6 +351,35 @@ export async function stopTunnel(tunnelId: string): Promise<void> {
 export async function listActiveTunnels(): Promise<ActiveTunnelInfo[]> {
   if (!isTauriRuntime()) return Array.from(demoBackend.activeTunnels.values());
   return invoke<ActiveTunnelInfo[]>("list_active_tunnels");
+}
+
+export async function pickPrivateKeyFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_private_key_file");
+}
+
+export async function importSshKeyFile(
+  sourcePath: string,
+  name?: string | null,
+): Promise<LocalSshKeyInfo> {
+  if (!isTauriRuntime()) return demoBackend.importSshKey(name || sourcePath.split("/").pop() || "imported.pem", "-----BEGIN OPENSSH PRIVATE KEY-----\ndemo\n-----END OPENSSH PRIVATE KEY-----\n");
+  return invoke<LocalSshKeyInfo>("import_ssh_key_file", {
+    sourcePath,
+    name: name ?? null,
+  });
+}
+
+export async function importSshKeyContent(
+  name: string,
+  content: string,
+): Promise<LocalSshKeyInfo> {
+  if (!isTauriRuntime()) return demoBackend.importSshKey(name, content);
+  return invoke<LocalSshKeyInfo>("import_ssh_key_content", { name, content });
+}
+
+export async function deleteManagedSshKey(path: string): Promise<boolean> {
+  if (!isTauriRuntime()) return demoBackend.deleteManagedSshKey(path);
+  return invoke<boolean>("delete_managed_ssh_key", { path });
 }
 
 export async function pickLocalFile(): Promise<string | null> {

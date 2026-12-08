@@ -4,6 +4,7 @@ use bastion_core::keychain;
 use bastion_core::ssh::sftp::{self, SftpDirListing};
 use bastion_core::ssh::telemetry::{self, ServerTelemetry};
 use bastion_core::ssh::{ActiveTunnelInfo, ConnectRequest, SessionSummary};
+use bastion_core::ssh_config::{self, SshConfigHostInput};
 use bastion_core::vault::{self, BastionSettings, CommandSnippet, HostProfile, TunnelSpec};
 use bastion_core::{load_workspace_bootstrap, BastionError, WorkspaceBootstrap};
 use std::path::PathBuf;
@@ -47,6 +48,34 @@ pub fn delete_host(host_id: String) -> Result<(), String> {
     vault::delete_host(&host_id).map_err(err_to_ipc)?;
     let _ = keychain::delete_host_password(&host_id);
     Ok(())
+}
+
+#[tauri::command]
+pub fn upsert_ssh_config_host(input: SshConfigHostInput) -> Result<(), String> {
+    ssh_config::upsert_ssh_config_host(&input).map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub fn delete_ssh_config_host(alias: String, config_file: Option<String>) -> Result<bool, String> {
+    ssh_config::delete_ssh_config_host(&alias, config_file.as_deref()).map_err(err_to_ipc)
+}
+
+#[derive(serde::Serialize)]
+pub struct SshConfigRawDoc {
+    pub path: String,
+    pub content: String,
+}
+
+#[tauri::command]
+pub fn read_ssh_config_raw(config_file: Option<String>) -> Result<SshConfigRawDoc, String> {
+    let (path, content) =
+        ssh_config::read_ssh_config_raw(config_file.as_deref()).map_err(err_to_ipc)?;
+    Ok(SshConfigRawDoc { path, content })
+}
+
+#[tauri::command]
+pub fn write_ssh_config_raw(config_file: Option<String>, content: String) -> Result<(), String> {
+    ssh_config::write_ssh_config_raw(config_file.as_deref(), &content).map_err(err_to_ipc)
 }
 
 #[tauri::command]

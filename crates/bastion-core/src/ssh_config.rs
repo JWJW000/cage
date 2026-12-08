@@ -1,7 +1,9 @@
 use crate::vault::{expand_tilde, HostProfile};
+use crate::{BastionError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,8 +17,24 @@ pub struct LocalSshKeyInfo {
     pub permissions_ok: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshConfigHostInput {
+    /// Existing alias when updating; None when appending a new Host block
+    pub original_alias: Option<String>,
+    /// Optional explicit file path (e.g. an Include file); defaults to ~/.ssh/config
+    pub config_file: Option<String>,
+    pub alias: String,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+    pub keepalive_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct RawHostBlock {
+    source_file: PathBuf,
     patterns: Vec<String>,
     hostname: Option<String>,
     user: Option<String>,
@@ -31,7 +49,6 @@ fn split_ssh_config_line(line: &str) -> Option<(String, String)> {
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
-    // Strip trailing inline comments outside quotes
     let mut unquoted = String::with_capacity(trimmed.len());
     let mut in_quotes = false;
     for ch in trimmed.chars() {
@@ -125,7 +142,9 @@ fn collect_include_paths(base_dir: &Path, spec: &str) -> Vec<PathBuf> {
         };
         let s = p.to_string_lossy();
         if s.contains('*') || s.contains('?') {
-            if let (Some(parent), Some(fname)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
+            if let (Some(parent), Some(fname)) =
+                (p.parent(), p.file_name().and_then(|n| n.to_str()))
+            {
                 if let Ok(entries) = fs::read_dir(parent) {
                     let mut matched: Vec<PathBuf> = entries
                         .flatten()
@@ -149,7 +168,12 @@ fn collect_include_paths(base_dir: &Path, spec: &str) -> Vec<PathBuf> {
     out
 }
 
-fn parse_blocks_recursive(path: &Path, depth: usize, seen: &mut HashSet<PathBuf>, out: &mut Vec<RawHostBlock>) {
+fn parse_blocks_recursive(
+    path: &Path,
+    depth: usize,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<RawHostBlock>,
+) {
     if depth > 4 {
         return;
     }
@@ -185,6 +209,7 @@ fn parse_blocks_recursive(path: &Path, depth: usize, seen: &mut HashSet<PathBuf>
                 }
                 let patterns: Vec<String> = val.split_whitespace().map(str::to_string).collect();
                 current = Some(RawHostBlock {
+                    source_file: canon.clone(),
                     patterns,
                     ..Default::default()
                 });
@@ -197,6 +222,7 @@ fn parse_blocks_recursive(path: &Path, depth: usize, seen: &mut HashSet<PathBuf>
             }
             _ => {
                 let blk = current.get_or_insert_with(|| RawHostBlock {
+                    source_file: canon.clone(),
                     patterns: vec!["*".into()],
                     ..Default::default()
                 });
@@ -235,6 +261,12 @@ fn parse_blocks_recursive(path: &Path, depth: usize, seen: &mut HashSet<PathBuf>
     }
 }
 
+pub fn default_ssh_config_path() -> Result<PathBuf> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| BastionError::NotFound("无法定位用户主目录".into()))?;
+    Ok(home.join(".ssh").join("config"))
+}
+
 pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
     let mut blocks = Vec::new();
     let mut seen = HashSet::new();
@@ -244,18 +276,18 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "root".into());
 
-    let mut concrete_aliases: Vec<String> = Vec::new();
+    let mut concrete_aliases: Vec<(String, PathBuf)> = Vec::new();
     let mut seen_alias: HashSet<String> = HashSet::new();
     for blk in &blocks {
         for pat in &blk.patterns {
             if !is_wildcard_pattern(pat) && seen_alias.insert(pat.clone()) {
-                concrete_aliases.push(pat.clone());
+                concrete_aliases.push((pat.clone(), blk.source_file.clone()));
             }
         }
     }
 
     let mut hosts = Vec::new();
-    for alias in concrete_aliases {
+    for (alias, origin_file) in concrete_aliases {
         let mut hostname: Option<String> = None;
         let mut user: Option<String> = None;
         let mut port: Option<u16> = None;
@@ -304,11 +336,12 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
             identity_file,
             proxy_jump,
             group: "SSH Config".into(),
-            tags: vec!["~/.ssh/config".into()],
-            color: "teal".into(),
+            tags: vec![],
+            color: "blue".into(),
             startup_command: None,
             keepalive_secs: keepalive_secs.unwrap_or(20),
             source: "ssh_config".into(),
+            config_file: Some(origin_file.display().to_string()),
             last_connected_at: None,
             has_saved_password: false,
         });
@@ -317,14 +350,524 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
 }
 
 pub fn parse_default_ssh_config() -> Vec<HostProfile> {
-    let Some(home) = dirs::home_dir() else {
+    let Ok(cfg_path) = default_ssh_config_path() else {
         return Vec::new();
     };
-    let cfg_path = home.join(".ssh").join("config");
     if !cfg_path.is_file() {
         return Vec::new();
     }
     parse_ssh_config_file(&cfg_path)
+}
+
+fn validate_single_line(field_name: &str, value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+        return Err(BastionError::InvalidInput(format!(
+            "{field_name} 不能包含换行或控制字符"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_alias(alias: &str) -> Result<String> {
+    let clean = validate_single_line("别名", alias)?;
+    if clean.is_empty()
+        || clean.chars().any(char::is_whitespace)
+        || is_wildcard_pattern(&clean)
+    {
+        return Err(BastionError::InvalidInput(
+            "SSH Config 别名不能为空且不能包含空格或通配符".into(),
+        ));
+    }
+    Ok(clean)
+}
+
+fn format_ssh_value(val: &str) -> String {
+    if val.chars().any(char::is_whitespace) {
+        format!("\"{}\"", val.replace('"', "\\\""))
+    } else {
+        val.to_string()
+    }
+}
+
+fn atomic_write_ssh_config(path: &Path, content: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(BastionError::SafetyBlocked(format!(
+                "拒绝写入符号链接: {}",
+                path.display()
+            )));
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| BastionError::InvalidInput("无效 SSH Config 路径".into()))?;
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+    {
+        let mut f = fs::File::create(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+/// Split an SSH config file into raw top-level sections:
+/// Preamble lines before the first Host/Match, followed by each Host/Match section verbatim.
+#[derive(Debug, Clone)]
+struct ConfigSection {
+    /// None for preamble/Match; Some(patterns) for Host blocks
+    host_patterns: Option<Vec<String>>,
+    lines: Vec<String>,
+}
+
+fn split_sections(raw: &str) -> Vec<ConfigSection> {
+    let mut sections: Vec<ConfigSection> = Vec::new();
+    let mut current = ConfigSection {
+        host_patterns: None,
+        lines: Vec::new(),
+    };
+
+    for line in raw.lines() {
+        if let Some((key, val)) = split_ssh_config_line(line) {
+            if key == "host" || key == "match" {
+                if !current.lines.is_empty() || current.host_patterns.is_some() {
+                    sections.push(current);
+                }
+                let patterns = if key == "host" {
+                    Some(val.split_whitespace().map(str::to_string).collect())
+                } else {
+                    None
+                };
+                current = ConfigSection {
+                    host_patterns: patterns,
+                    lines: vec![line.to_string()],
+                };
+                continue;
+            }
+        }
+        current.lines.push(line.to_string());
+    }
+    if !current.lines.is_empty() || current.host_patterns.is_some() {
+        sections.push(current);
+    }
+    sections
+}
+
+fn build_new_host_lines(input: &SshConfigHostInput, alias: &str, hostname: &str, username: &str) -> Vec<String> {
+    let mut lines = vec![format!("Host {alias}")];
+    lines.push(format!("    HostName {}", format_ssh_value(hostname)));
+    if !username.is_empty() {
+        lines.push(format!("    User {}", format_ssh_value(username)));
+    }
+    if input.port > 0 && input.port != 22 {
+        lines.push(format!("    Port {}", input.port));
+    }
+    if let Some(ref key) = input.identity_file {
+        let k = key.trim();
+        if !k.is_empty() {
+            lines.push(format!("    IdentityFile {}", format_ssh_value(k)));
+        }
+    }
+    if let Some(ref jump) = input.proxy_jump {
+        let j = jump.trim();
+        if !j.is_empty() {
+            lines.push(format!("    ProxyJump {}", format_ssh_value(j)));
+        }
+    }
+    if let Some(ka) = input.keepalive_secs {
+        if ka > 0 && ka != 20 {
+            lines.push(format!("    ServerAliveInterval {}", ka.clamp(5, 300)));
+        }
+    }
+    lines
+}
+
+fn update_section_in_place(
+    existing_lines: &[String],
+    input: &SshConfigHostInput,
+    alias: &str,
+    hostname: &str,
+    username: &str,
+) -> Vec<String> {
+    // Detect indentation style from existing directives (default 4 spaces)
+    let indent = existing_lines
+        .iter()
+        .skip(1)
+        .find_map(|l| {
+            let trimmed = l.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let ws_len = l.len() - l.trim_start().len();
+            if ws_len > 0 {
+                Some(l[..ws_len].to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "    ".to_string());
+
+    let mut out = Vec::with_capacity(existing_lines.len() + 4);
+    out.push(format!("Host {alias}"));
+
+    let desired_id = input
+        .identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(format_ssh_value);
+    let desired_jump = input
+        .proxy_jump
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(format_ssh_value);
+    let desired_port = if input.port > 0 && input.port != 22 {
+        Some(input.port.to_string())
+    } else {
+        None
+    };
+    let desired_keepalive = input
+        .keepalive_secs
+        .filter(|&s| s > 0)
+        .map(|s| s.clamp(5, 300).to_string());
+
+    let mut wrote_hostname = false;
+    let mut wrote_user = false;
+    let mut wrote_port = false;
+    let mut wrote_id = false;
+    let mut wrote_jump = false;
+    let mut wrote_keepalive = false;
+
+    // Preserve trailing blank lines separately so inserted directives sit inside the block
+    let mut trailing_blanks = Vec::new();
+    let mut body_end = existing_lines.len();
+    while body_end > 1 && existing_lines[body_end - 1].trim().is_empty() {
+        trailing_blanks.push(existing_lines[body_end - 1].clone());
+        body_end -= 1;
+    }
+    trailing_blanks.reverse();
+
+    for line in &existing_lines[1..body_end] {
+        let Some((key, _val)) = split_ssh_config_line(line) else {
+            out.push(line.clone());
+            continue;
+        };
+        match key.as_str() {
+            "hostname" => {
+                if !wrote_hostname {
+                    out.push(format!("{indent}HostName {}", format_ssh_value(hostname)));
+                    wrote_hostname = true;
+                }
+            }
+            "user" => {
+                if !wrote_user && !username.is_empty() {
+                    out.push(format!("{indent}User {}", format_ssh_value(username)));
+                    wrote_user = true;
+                }
+            }
+            "port" => {
+                if !wrote_port {
+                    if let Some(ref p) = desired_port {
+                        out.push(format!("{indent}Port {p}"));
+                    }
+                    wrote_port = true;
+                }
+            }
+            "identityfile" => {
+                if !wrote_id {
+                    if let Some(ref idf) = desired_id {
+                        out.push(format!("{indent}IdentityFile {idf}"));
+                    }
+                    wrote_id = true;
+                }
+            }
+            "proxyjump" => {
+                if !wrote_jump {
+                    if let Some(ref pj) = desired_jump {
+                        out.push(format!("{indent}ProxyJump {pj}"));
+                    }
+                    wrote_jump = true;
+                }
+            }
+            "serveraliveinterval" => {
+                if !wrote_keepalive {
+                    if let Some(ref ka) = desired_keepalive {
+                        out.push(format!("{indent}ServerAliveInterval {ka}"));
+                    }
+                    wrote_keepalive = true;
+                }
+            }
+            _ => {
+                // Preserve any extra user directives (ForwardAgent, ControlMaster, etc.)
+                out.push(line.clone());
+            }
+        }
+    }
+
+    if !wrote_hostname {
+        out.push(format!("{indent}HostName {}", format_ssh_value(hostname)));
+    }
+    if !wrote_user && !username.is_empty() {
+        out.push(format!("{indent}User {}", format_ssh_value(username)));
+    }
+    if !wrote_port {
+        if let Some(ref p) = desired_port {
+            out.push(format!("{indent}Port {p}"));
+        }
+    }
+    if !wrote_id {
+        if let Some(ref idf) = desired_id {
+            out.push(format!("{indent}IdentityFile {idf}"));
+        }
+    }
+    if !wrote_jump {
+        if let Some(ref pj) = desired_jump {
+            out.push(format!("{indent}ProxyJump {pj}"));
+        }
+    }
+    if !wrote_keepalive {
+        if let Some(ref ka) = desired_keepalive {
+            if ka != "20" {
+                out.push(format!("{indent}ServerAliveInterval {ka}"));
+            }
+        }
+    }
+
+    out.extend(trailing_blanks);
+    out
+}
+
+fn render_sections(sections: &[ConfigSection]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for sec in sections {
+        lines.extend(sec.lines.iter().cloned());
+    }
+    // Collapse 3+ consecutive empty lines into at most 1 blank line
+    let mut normalized: Vec<String> = Vec::with_capacity(lines.len());
+    let mut empty_run = 0usize;
+    for l in lines {
+        if l.trim().is_empty() {
+            empty_run += 1;
+            if empty_run <= 1 && !normalized.is_empty() {
+                normalized.push(String::new());
+            }
+        } else {
+            empty_run = 0;
+            normalized.push(l);
+        }
+    }
+    while normalized.last().is_some_and(|l| l.trim().is_empty()) {
+        normalized.pop();
+    }
+    if normalized.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", normalized.join("\n"))
+    }
+}
+
+pub fn upsert_ssh_config_host_at(path: &Path, input: &SshConfigHostInput) -> Result<()> {
+    let alias = validate_alias(&input.alias)?;
+    let hostname = validate_single_line("主机地址", &input.hostname)?;
+    if hostname.is_empty() {
+        return Err(BastionError::InvalidInput("主机地址不能为空".into()));
+    }
+    let username = validate_single_line("用户名", &input.username)?;
+    if let Some(ref k) = input.identity_file {
+        validate_single_line("私钥路径", k)?;
+    }
+    if let Some(ref j) = input.proxy_jump {
+        validate_single_line("跳板机", j)?;
+    }
+
+    let raw = fs::read_to_string(path).unwrap_or_default();
+    let mut sections = split_sections(&raw);
+
+    let target_match = input
+        .original_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Prevent colliding with an unrelated existing concrete alias
+    let duplicate_exists = sections.iter().any(|s| {
+        s.host_patterns.as_ref().is_some_and(|pats| {
+            pats.iter().any(|p| {
+                p == &alias && target_match.is_none_or(|orig| orig != alias)
+            })
+        })
+    });
+    if duplicate_exists {
+        return Err(BastionError::InvalidInput(format!(
+            "SSH Config 中已存在别名 {alias}"
+        )));
+    }
+
+    if let Some(orig) = target_match {
+        if let Some(sec_idx) = sections.iter().position(|s| {
+            s.host_patterns
+                .as_ref()
+                .is_some_and(|pats| pats.iter().any(|p| p == orig))
+        }) {
+            let pats = sections[sec_idx].host_patterns.clone().unwrap_or_default();
+            if pats.len() == 1 {
+                let updated = update_section_in_place(
+                    &sections[sec_idx].lines,
+                    input,
+                    &alias,
+                    &hostname,
+                    &username,
+                );
+                sections[sec_idx].host_patterns = Some(vec![alias]);
+                sections[sec_idx].lines = updated;
+            } else {
+                // Multi-alias Host block: detach only `orig` and append a dedicated block for the edited alias
+                let remaining: Vec<String> =
+                    pats.into_iter().filter(|p| p != orig).collect();
+                sections[sec_idx].host_patterns = Some(remaining.clone());
+                if !sections[sec_idx].lines.is_empty() {
+                    sections[sec_idx].lines[0] = format!("Host {}", remaining.join(" "));
+                }
+                let mut cloned = update_section_in_place(
+                    &sections[sec_idx].lines,
+                    input,
+                    &alias,
+                    &hostname,
+                    &username,
+                );
+                if !sections.is_empty() {
+                    cloned.insert(0, String::new());
+                }
+                sections.push(ConfigSection {
+                    host_patterns: Some(vec![alias]),
+                    lines: cloned,
+                });
+            }
+            let rendered = render_sections(&sections);
+            return atomic_write_ssh_config(path, &rendered);
+        }
+    }
+
+    let mut new_lines = build_new_host_lines(input, &alias, &hostname, &username);
+    if !sections.is_empty() {
+        new_lines.insert(0, String::new());
+    }
+    sections.push(ConfigSection {
+        host_patterns: Some(vec![alias]),
+        lines: new_lines,
+    });
+    let rendered = render_sections(&sections);
+    atomic_write_ssh_config(path, &rendered)
+}
+
+pub fn delete_ssh_config_host_at(path: &Path, alias: &str) -> Result<bool> {
+    let target = validate_alias(alias)?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(path)?;
+    let mut sections = split_sections(&raw);
+    let mut modified = false;
+
+    let mut next_sections = Vec::with_capacity(sections.len());
+    for mut sec in sections.drain(..) {
+        if let Some(ref pats) = sec.host_patterns {
+            if pats.iter().any(|p| p == &target) {
+                modified = true;
+                if pats.len() == 1 {
+                    continue;
+                }
+                let remaining: Vec<String> =
+                    pats.iter().filter(|p| p.as_str() != target).cloned().collect();
+                sec.host_patterns = Some(remaining.clone());
+                if !sec.lines.is_empty() {
+                    sec.lines[0] = format!("Host {}", remaining.join(" "));
+                }
+            }
+        }
+        next_sections.push(sec);
+    }
+
+    if modified {
+        let rendered = render_sections(&next_sections);
+        atomic_write_ssh_config(path, &rendered)?;
+    }
+    Ok(modified)
+}
+
+fn resolve_target_config_path(config_file: Option<&str>) -> Result<PathBuf> {
+    let default_cfg = default_ssh_config_path()?;
+    let ssh_dir = default_cfg
+        .parent()
+        .ok_or_else(|| BastionError::InvalidInput("无效 ~/.ssh 目录".into()))?;
+    let Some(cf) = config_file.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default_cfg);
+    };
+    let expanded = expand_tilde(cf);
+    let canon_ssh = fs::canonicalize(ssh_dir).unwrap_or_else(|_| ssh_dir.to_path_buf());
+    let candidate = if expanded.exists() {
+        fs::canonicalize(&expanded).unwrap_or(expanded)
+    } else if let Some(parent) = expanded.parent() {
+        let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        match expanded.file_name() {
+            Some(fname) => canon_parent.join(fname),
+            None => expanded,
+        }
+    } else {
+        expanded
+    };
+    if !candidate.starts_with(&canon_ssh) {
+        return Err(BastionError::SafetyBlocked(
+            "仅允许编辑 ~/.ssh 目录下的配置文件".into(),
+        ));
+    }
+    Ok(candidate)
+}
+
+pub fn upsert_ssh_config_host(input: &SshConfigHostInput) -> Result<()> {
+    let path = resolve_target_config_path(input.config_file.as_deref())?;
+    upsert_ssh_config_host_at(&path, input)
+}
+
+pub fn delete_ssh_config_host(alias: &str, config_file: Option<&str>) -> Result<bool> {
+    let path = resolve_target_config_path(config_file)?;
+    delete_ssh_config_host_at(&path, alias)
+}
+
+pub fn read_ssh_config_raw(config_file: Option<&str>) -> Result<(String, String)> {
+    let path = resolve_target_config_path(config_file)?;
+    let content = if path.is_file() {
+        fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    Ok((path.display().to_string(), content))
+}
+
+pub fn write_ssh_config_raw(config_file: Option<&str>, content: &str) -> Result<()> {
+    let path = resolve_target_config_path(config_file)?;
+    atomic_write_ssh_config(&path, content)
 }
 
 pub fn scan_local_ssh_keys_in(ssh_dir: &Path) -> Vec<LocalSshKeyInfo> {
@@ -356,8 +899,8 @@ pub fn scan_local_ssh_keys_in(ssh_dir: &Path) -> Vec<LocalSshKeyInfo> {
         if !first_line.contains("PRIVATE KEY") {
             continue;
         }
-        let encrypted = raw.contains("ENCRYPTED")
-            || russh::keys::load_secret_key(&path, None).is_err();
+        let encrypted =
+            raw.contains("ENCRYPTED") || russh::keys::load_secret_key(&path, None).is_err();
 
         let pub_candidate = PathBuf::from(format!("{}.pub", path.display()));
         let (pub_path, key_type, fingerprint) = if pub_candidate.is_file() {

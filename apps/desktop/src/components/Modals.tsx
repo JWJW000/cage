@@ -1,29 +1,47 @@
-import { KeyRound, Search, ShieldAlert, ShieldCheck, Terminal, X } from "lucide-react";
+import { FileCode2, KeyRound, Save, Search, ShieldAlert, ShieldCheck, Terminal } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { readSshConfigRaw, writeSshConfigRaw } from "../api";
 import type {
   BastionSettings,
   CommandSnippet,
   HostProfile,
   LocalSshKeyInfo,
   SessionSummary,
+  SshConfigHostInput,
   StructuredIpcError,
 } from "../types";
-
-const COLORS = ["blue", "green", "amber", "purple", "cyan", "red"];
+import {
+  Badge,
+  Button,
+  ColorPicker,
+  Dialog,
+  Field,
+  SegmentedControl,
+  Switch,
+  TextInput,
+} from "./ui";
 
 export function HostModal({
   initial,
+  defaultTarget = "vault",
   defaultUser,
   localKeys,
-  onSave,
+  onSaveVault,
+  onSaveSshConfig,
   onClose,
 }: {
   initial: HostProfile | null;
+  defaultTarget?: "vault" | "ssh_config";
   defaultUser: string;
   localKeys: LocalSshKeyInfo[];
-  onSave: (host: HostProfile, password: string | null, clearPassword: boolean) => Promise<void>;
+  onSaveVault: (host: HostProfile, password: string | null, clearPassword: boolean) => Promise<void>;
+  onSaveSshConfig: (input: SshConfigHostInput) => Promise<void>;
   onClose: () => void;
 }) {
+  const isEditing = Boolean(initial);
+  const [target, setTarget] = useState<"vault" | "ssh_config">(
+    initial?.source === "ssh_config" ? "ssh_config" : defaultTarget,
+  );
   const [name, setName] = useState(initial?.name ?? "");
   const [group, setGroup] = useState(initial?.group ?? "默认");
   const [hostname, setHostname] = useState(initial?.hostname ?? "");
@@ -38,30 +56,49 @@ export function HostModal({
   const [clearPassword, setClearPassword] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  const isSshConfig = target === "ssh_config";
+
   const handleSubmit = async () => {
     if (!hostname.trim()) return;
     setSaving(true);
     try {
       const parsedPort = Number.parseInt(port, 10);
-      const profile: HostProfile = {
-        id: initial?.id ?? `host-${Date.now()}`,
-        name: name.trim() || hostname.trim(),
-        hostname: hostname.trim(),
-        port: Number.isNaN(parsedPort) ? 22 : parsedPort,
-        username: username.trim() || defaultUser,
-        auth_kind: authKind,
-        identity_file: identityFile.trim() || null,
-        proxy_jump: proxyJump.trim() || null,
-        group: group.trim() || "默认",
-        tags: initial?.tags ?? [],
-        color,
-        startup_command: startupCommand.trim() || null,
-        keepalive_secs: initial?.keepalive_secs ?? 20,
-        source: "vault",
-        last_connected_at: initial?.last_connected_at ?? null,
-        has_saved_password: initial?.has_saved_password ?? false,
-      };
-      await onSave(profile, password ? password : null, clearPassword);
+      const effectivePort = Number.isNaN(parsedPort) ? 22 : parsedPort;
+      if (isSshConfig) {
+        const alias = (name.trim() || hostname.trim()).replace(/\s+/g, "-");
+        await onSaveSshConfig({
+          original_alias: initial?.source === "ssh_config" ? initial.name : null,
+          config_file: initial?.config_file ?? null,
+          alias,
+          hostname: hostname.trim(),
+          port: effectivePort,
+          username: username.trim() || defaultUser,
+          identity_file: identityFile.trim() || null,
+          proxy_jump: proxyJump.trim() || null,
+          keepalive_secs: initial?.keepalive_secs ?? 20,
+        });
+      } else {
+        const profile: HostProfile = {
+          id: initial?.id ?? `host-${Date.now()}`,
+          name: name.trim() || hostname.trim(),
+          hostname: hostname.trim(),
+          port: effectivePort,
+          username: username.trim() || defaultUser,
+          auth_kind: authKind,
+          identity_file: identityFile.trim() || null,
+          proxy_jump: proxyJump.trim() || null,
+          group: group.trim() || "默认",
+          tags: initial?.tags ?? [],
+          color,
+          startup_command: startupCommand.trim() || null,
+          keepalive_secs: initial?.keepalive_secs ?? 20,
+          source: "vault",
+          config_file: null,
+          last_connected_at: initial?.last_connected_at ?? null,
+          has_saved_password: initial?.has_saved_password ?? false,
+        };
+        await onSaveVault(profile, password ? password : null, clearPassword);
+      }
       onClose();
     } finally {
       setSaving(false);
@@ -69,77 +106,111 @@ export function HostModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" data-testid="host-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <span>{initial ? "编辑主机" : "新建主机"}</span>
-          <button className="btn btn-ghost btn-icon btn-sm" onClick={onClose}>
-            <X size={15} />
-          </button>
-        </div>
-        <div className="modal-body">
-          <div className="form-grid">
-            <div className="field">
-              <label>名称</label>
-              <input
-                autoFocus
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="prod-api"
-              />
-            </div>
-            <div className="field">
-              <label>分组</label>
-              <input value={group} onChange={(e) => setGroup(e.target.value)} />
-            </div>
-            <div className="field">
-              <label>地址</label>
-              <input
-                className="mono"
-                value={hostname}
-                onChange={(e) => setHostname(e.target.value)}
-                placeholder="10.0.0.1"
-              />
-            </div>
-            <div className="field">
-              <label>端口</label>
-              <input className="mono" value={port} onChange={(e) => setPort(e.target.value)} />
-            </div>
-            <div className="field">
-              <label>用户</label>
-              <input
-                className="mono"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label>认证</label>
-              <select value={authKind} onChange={(e) => setAuthKind(e.target.value)}>
-                <option value="auto">自动</option>
-                <option value="key">私钥</option>
-                <option value="agent">SSH Agent</option>
-                <option value="password">密码</option>
-              </select>
-            </div>
-            <div className="field full">
-              <label>私钥</label>
-              <input
-                className="mono"
-                list="bastion-local-keys"
-                value={identityFile}
-                onChange={(e) => setIdentityFile(e.target.value)}
-                placeholder="~/.ssh/id_ed25519"
-              />
-              <datalist id="bastion-local-keys">
-                {localKeys.map((k) => (
-                  <option key={k.path} value={k.path} />
-                ))}
-              </datalist>
-            </div>
-            <div className="field full">
-              <label>密码</label>
-              <input
+    <Dialog
+      onClose={onClose}
+      title={isEditing ? (isSshConfig ? "编辑 SSH Config" : "编辑主机") : "新建主机"}
+      testId="host-modal"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            variant="primary"
+            disabled={!hostname.trim() || (isSshConfig && !name.trim() && !hostname.trim()) || saving}
+            onClick={() => void handleSubmit()}
+          >
+            {saving ? "保存中" : "保存"}
+          </Button>
+        </>
+      }
+    >
+      {!isEditing && (
+        <SegmentedControl
+          fullWidth
+          testId="host-target-segment"
+          value={target}
+          onChange={setTarget}
+          options={[
+            { value: "vault", label: "本地主机" },
+            { value: "ssh_config", label: "SSH Config" },
+          ]}
+        />
+      )}
+
+      <div className="form-grid">
+        <Field label={isSshConfig ? "别名" : "名称"} full={isSshConfig}>
+          <TextInput
+            autoFocus
+            mono={isSshConfig}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="prod-api"
+          />
+        </Field>
+
+        {!isSshConfig && (
+          <Field label="分组">
+            <TextInput value={group} onChange={(e) => setGroup(e.target.value)} />
+          </Field>
+        )}
+
+        <Field label="地址">
+          <TextInput
+            mono
+            value={hostname}
+            onChange={(e) => setHostname(e.target.value)}
+            placeholder="10.0.0.1"
+          />
+        </Field>
+
+        <Field label="端口">
+          <TextInput mono value={port} onChange={(e) => setPort(e.target.value)} />
+        </Field>
+
+        <Field label="用户">
+          <TextInput mono value={username} onChange={(e) => setUsername(e.target.value)} />
+        </Field>
+
+        <Field label="跳板机">
+          <TextInput mono value={proxyJump} onChange={(e) => setProxyJump(e.target.value)} />
+        </Field>
+
+        {!isSshConfig && (
+          <Field label="认证" full>
+            <SegmentedControl
+              fullWidth
+              value={authKind}
+              onChange={setAuthKind}
+              options={[
+                { value: "auto", label: "自动" },
+                { value: "key", label: "私钥" },
+                { value: "agent", label: "Agent" },
+                { value: "password", label: "密码" },
+              ]}
+            />
+          </Field>
+        )}
+
+        <Field label="私钥" full>
+          <TextInput
+            mono
+            list="bastion-local-keys"
+            value={identityFile}
+            onChange={(e) => setIdentityFile(e.target.value)}
+            placeholder="~/.ssh/id_ed25519"
+          />
+          <datalist id="bastion-local-keys">
+            {localKeys.map((k) => (
+              <option key={k.path} value={k.path} />
+            ))}
+          </datalist>
+        </Field>
+
+        {!isSshConfig && (
+          <>
+            <Field label="密码" full>
+              <TextInput
                 type="password"
                 value={password}
                 onChange={(e) => {
@@ -149,79 +220,113 @@ export function HostModal({
                 placeholder={initial?.has_saved_password ? "••••••••" : ""}
               />
               {initial?.has_saved_password && !password && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   style={{ alignSelf: "flex-start", paddingLeft: 0 }}
                   onClick={() => setClearPassword((v) => !v)}
                 >
                   {clearPassword ? "保留已存密码" : "清除已存密码"}
-                </button>
+                </Button>
               )}
-            </div>
-            <div className="field">
-              <label>跳板机</label>
-              <input
-                className="mono"
-                value={proxyJump}
-                onChange={(e) => setProxyJump(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label>颜色</label>
-              <div style={{ display: "flex", gap: 8, paddingTop: 7 }}>
-                {COLORS.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => setColor(c)}
-                    style={{
-                      width: 20,
-                      height: 20,
-                      borderRadius: "50%",
-                      border: color === c ? "2px solid var(--text-primary)" : "2px solid transparent",
-                      background:
-                        c === "blue"
-                          ? "#4c8bf5"
-                          : c === "green"
-                            ? "#34c77b"
-                            : c === "amber"
-                              ? "#e6a23c"
-                              : c === "purple"
-                                ? "#a78bfa"
-                                : c === "cyan"
-                                  ? "#38bdf8"
-                                  : "#ef5f5f",
-                      cursor: "pointer",
-                    }}
-                  />
-                ))}
-              </div>
-            </div>
-            <div className="field full">
-              <label>启动命令</label>
-              <input
-                className="mono"
+            </Field>
+
+            <Field label="启动命令">
+              <TextInput
+                mono
                 value={startupCommand}
                 onChange={(e) => setStartupCommand(e.target.value)}
               />
-            </div>
-          </div>
-        </div>
-        <div className="modal-footer">
-          <button className="btn" onClick={onClose}>
-            取消
-          </button>
-          <button
-            className="btn btn-primary"
-            disabled={!hostname.trim() || saving}
-            onClick={() => void handleSubmit()}
-          >
-            {saving ? "保存中" : "保存"}
-          </button>
-        </div>
+            </Field>
+
+            <Field label="颜色">
+              <ColorPicker value={color} onChange={setColor} />
+            </Field>
+          </>
+        )}
       </div>
-    </div>
+    </Dialog>
+  );
+}
+
+export function SshConfigEditorModal({
+  onSaved,
+  onNotify,
+  onClose,
+}: {
+  onSaved: () => Promise<void>;
+  onNotify: (msg: string, isError?: boolean) => void;
+  onClose: () => void;
+}) {
+  const [path, setPath] = useState("~/.ssh/config");
+  const [content, setContent] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [savedFlag, setSavedFlag] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void readSshConfigRaw()
+      .then((doc) => {
+        if (!active) return;
+        setPath(doc.path);
+        setContent(doc.content);
+      })
+      .catch((err) => onNotify(String(err), true))
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [onNotify]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      await writeSshConfigRaw(content);
+      await onSaved();
+      setSavedFlag(true);
+      window.setTimeout(() => setSavedFlag(false), 1200);
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog
+      size="lg"
+      onClose={onClose}
+      icon={<FileCode2 size={15} style={{ color: "var(--accent)" }} />}
+      title={<span className="mono">{path}</span>}
+      testId="ssh-config-editor-modal"
+      headerRight={
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={loading || saving}
+          onClick={() => void handleSave()}
+        >
+          <Save size={13} />
+          {saving ? "保存中" : savedFlag ? "已保存" : "保存"}
+        </Button>
+      }
+    >
+      <textarea
+        className="editor-textarea mono"
+        value={content}
+        disabled={loading}
+        onChange={(e) => setContent(e.target.value)}
+        onKeyDown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+            e.preventDefault();
+            void handleSave();
+          }
+        }}
+      />
+    </Dialog>
   );
 }
 
@@ -239,66 +344,59 @@ export function HostKeyModal({
   const isMismatch = error.code === "HOST_KEY_MISMATCH";
 
   return (
-    <div className="modal-backdrop" onClick={onCancel}>
-      <div className="modal-card" data-testid="host-key-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-            {isMismatch ? (
-              <ShieldAlert size={16} style={{ color: "var(--red)" }} />
-            ) : (
-              <ShieldCheck size={16} style={{ color: "var(--amber)" }} />
-            )}
-            {isMismatch ? "主机密钥不匹配" : "确认主机指纹"}
-          </span>
-          <button className="btn btn-ghost btn-icon btn-sm" onClick={onCancel}>
-            <X size={15} />
-          </button>
-        </div>
-        <div className="modal-body">
-          {isMismatch ? (
-            <>
-              <div className="danger-banner">远端指纹与本地记录不一致，已阻止连接</div>
-              <div className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                {error.host}:{error.port} · {error.key_type}
-              </div>
-              <div className="field">
-                <label>本地指纹</label>
-                <div className="fingerprint-box mono">{error.expected_fingerprint}</div>
-              </div>
-              <div className="field">
-                <label>远端指纹</label>
-                <div className="fingerprint-box mono">{error.actual_fingerprint}</div>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="mono" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-                {error.host}:{error.port} · {error.key_type}
-              </div>
-              <div className="field">
-                <label>SHA-256</label>
-                <div className="fingerprint-box mono">{error.fingerprint}</div>
-              </div>
-            </>
-          )}
-        </div>
-        <div className="modal-footer">
-          <button className="btn" onClick={onCancel}>
+    <Dialog
+      onClose={onCancel}
+      icon={
+        isMismatch ? (
+          <ShieldAlert size={16} style={{ color: "var(--red)" }} />
+        ) : (
+          <ShieldCheck size={16} style={{ color: "var(--amber)" }} />
+        )
+      }
+      title={isMismatch ? "主机密钥不匹配" : "确认主机指纹"}
+      testId="host-key-modal"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onCancel}>
             {isMismatch ? "关闭" : "取消"}
-          </button>
+          </Button>
           {!isMismatch && (
             <>
-              <button className="btn" onClick={onAcceptOnce}>
+              <Button variant="secondary" onClick={onAcceptOnce}>
                 仅本次
-              </button>
-              <button className="btn btn-primary" onClick={onTrustAndSave}>
+              </Button>
+              <Button variant="primary" onClick={onTrustAndSave}>
                 信任并连接
-              </button>
+              </Button>
             </>
           )}
-        </div>
-      </div>
-    </div>
+        </>
+      }
+    >
+      {isMismatch ? (
+        <>
+          <div className="danger-banner">远端指纹与本地记录不一致，已阻止连接</div>
+          <div className="mono" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+            {error.host}:{error.port} · {error.key_type}
+          </div>
+          <Field label="本地指纹">
+            <div className="fingerprint-box mono">{error.expected_fingerprint}</div>
+          </Field>
+          <Field label="远端指纹">
+            <div className="fingerprint-box mono">{error.actual_fingerprint}</div>
+          </Field>
+        </>
+      ) : (
+        <>
+          <div className="mono" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+            {error.host}:{error.port} · {error.key_type}
+          </div>
+          <Field label="SHA-256">
+            <div className="fingerprint-box mono">{error.fingerprint}</div>
+          </Field>
+        </>
+      )}
+    </Dialog>
   );
 }
 
@@ -318,66 +416,55 @@ export function AuthPromptModal({
   const [saveKeychain, setSaveKeychain] = useState(canSaveKeychain);
 
   return (
-    <div className="modal-backdrop" onClick={onCancel}>
-      <div className="modal-card" data-testid="auth-prompt-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-            <KeyRound size={15} style={{ color: "var(--accent)" }} />
-            {targetLabel}
-          </span>
-          <button className="btn btn-ghost btn-icon btn-sm" onClick={onCancel}>
-            <X size={15} />
-          </button>
-        </div>
-        <div className="modal-body">
-          <div className="field">
-            <label>密码</label>
-            <input
-              autoFocus
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") onSubmit(password, passphrase, saveKeychain);
-              }}
-            />
-          </div>
-          <div className="field">
-            <label>私钥口令</label>
-            <input
-              type="password"
-              value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") onSubmit(password, passphrase, saveKeychain);
-              }}
-            />
-          </div>
-          {canSaveKeychain && (
-            <div className="switch-row">
-              <span>保存到钥匙串</span>
-              <button
-                type="button"
-                className={`toggle${saveKeychain ? " on" : ""}`}
-                onClick={() => setSaveKeychain((v) => !v)}
-              />
-            </div>
-          )}
-        </div>
-        <div className="modal-footer">
-          <button className="btn" onClick={onCancel}>
+    <Dialog
+      size="sm"
+      onClose={onCancel}
+      icon={<KeyRound size={15} style={{ color: "var(--accent)" }} />}
+      title={targetLabel}
+      testId="auth-prompt-modal"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onCancel}>
             取消
-          </button>
-          <button
-            className="btn btn-primary"
+          </Button>
+          <Button
+            variant="primary"
             disabled={!password && !passphrase}
             onClick={() => onSubmit(password, passphrase, saveKeychain)}
           >
             连接
-          </button>
+          </Button>
+        </>
+      }
+    >
+      <Field label="密码">
+        <TextInput
+          autoFocus
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") onSubmit(password, passphrase, saveKeychain);
+          }}
+        />
+      </Field>
+      <Field label="私钥口令">
+        <TextInput
+          type="password"
+          value={passphrase}
+          onChange={(e) => setPassphrase(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") onSubmit(password, passphrase, saveKeychain);
+          }}
+        />
+      </Field>
+      {canSaveKeychain && (
+        <div className="switch-row">
+          <span>保存到钥匙串</span>
+          <Switch checked={saveKeychain} onChange={setSaveKeychain} ariaLabel="保存到钥匙串" />
         </div>
-      </div>
-    </div>
+      )}
+    </Dialog>
   );
 }
 
@@ -491,7 +578,7 @@ export function QuickConnectModal({
   }, [query]);
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="ui-backdrop" onClick={onClose}>
       <div
         className="palette-card"
         data-testid="quick-connect-palette"
@@ -529,6 +616,7 @@ export function QuickConnectModal({
             items.map((item, i) => (
               <button
                 key={item.id}
+                type="button"
                 className={`palette-item${i === idx ? " selected" : ""}`}
                 onMouseEnter={() => setIdx(i)}
                 onClick={() => {
@@ -576,132 +664,129 @@ export function SettingsModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" data-testid="settings-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <span>偏好设置</span>
-          <button className="btn btn-ghost btn-icon btn-sm" onClick={onClose}>
-            <X size={15} />
-          </button>
-        </div>
-        <div className="modal-body">
-          <div className="form-grid">
-            <div className="field">
-              <label>外观</label>
-              <select
-                value={draft.theme}
-                onChange={(e) => {
-                  const theme = e.target.value;
-                  const terminal_theme =
-                    theme === "light" && draft.terminal_theme === "graphite"
-                      ? "porcelain"
-                      : theme === "dark" && draft.terminal_theme === "porcelain"
-                        ? "graphite"
-                        : draft.terminal_theme;
-                  apply({ theme, terminal_theme });
-                }}
-              >
-                <option value="dark">深色</option>
-                <option value="light">浅色</option>
-              </select>
-            </div>
-            <div className="field">
-              <label>终端配色</label>
-              <select
-                value={draft.terminal_theme}
-                onChange={(e) => apply({ terminal_theme: e.target.value })}
-              >
-                <option value="graphite">Graphite</option>
-                <option value="porcelain">Porcelain</option>
-                <option value="tokyo-night">Tokyo Night</option>
-                <option value="nord">Nord</option>
-              </select>
-            </div>
-            <div className="field">
-              <label>字号</label>
-              <input
-                type="number"
-                min={10}
-                max={22}
-                className="mono"
-                value={draft.terminal_font_size}
-                onChange={(e) =>
-                  apply({
-                    terminal_font_size: Math.max(10, Math.min(22, Number(e.target.value) || 13)),
-                  })
-                }
-              />
-            </div>
-            <div className="field">
-              <label>光标</label>
-              <select
-                value={draft.cursor_style}
-                onChange={(e) => apply({ cursor_style: e.target.value })}
-              >
-                <option value="bar">竖线</option>
-                <option value="block">方块</option>
-                <option value="underline">下划线</option>
-              </select>
-            </div>
-            <div className="field full">
-              <label>字体</label>
-              <input
-                className="mono"
-                value={draft.terminal_font_family}
-                onChange={(e) => apply({ terminal_font_family: e.target.value })}
-              />
-            </div>
-          </div>
+    <Dialog
+      onClose={onClose}
+      title="偏好设置"
+      testId="settings-modal"
+      footer={
+        <Button variant="primary" onClick={onClose}>
+          完成
+        </Button>
+      }
+    >
+      <Field label="外观">
+        <SegmentedControl
+          fullWidth
+          testId="settings-theme-segment"
+          value={draft.theme === "light" ? "light" : "dark"}
+          onChange={(theme) => {
+            const terminal_theme =
+              theme === "light" && draft.terminal_theme === "graphite"
+                ? "porcelain"
+                : theme === "dark" && draft.terminal_theme === "porcelain"
+                  ? "graphite"
+                  : draft.terminal_theme;
+            apply({ theme, terminal_theme });
+          }}
+          options={[
+            { value: "dark", label: "深色" },
+            { value: "light", label: "浅色" },
+          ]}
+        />
+      </Field>
 
-          <div className="switch-row">
-            <span>严格校验主机指纹</span>
-            <button
-              type="button"
-              className={`toggle${draft.strict_host_key ? " on" : ""}`}
-              onClick={() => apply({ strict_host_key: !draft.strict_host_key })}
-            />
-          </div>
+      <Field label="终端配色">
+        <SegmentedControl
+          fullWidth
+          value={draft.terminal_theme}
+          onChange={(terminal_theme) => apply({ terminal_theme })}
+          options={[
+            { value: "graphite", label: "Graphite" },
+            { value: "porcelain", label: "Porcelain" },
+            { value: "tokyo-night", label: "Tokyo Night" },
+            { value: "nord", label: "Nord" },
+          ]}
+        />
+      </Field>
 
-          <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12 }}>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: 8,
-              }}
-            >
-              <span style={{ fontWeight: 600 }}>本地密钥 · {localKeys.length}</span>
-              <span className={`badge ${sshAgentAvailable ? "green" : ""}`}>
-                SSH Agent · {sshAgentAvailable ? "已连接" : "未运行"}
-              </span>
-            </div>
-            {localKeys.map((k) => (
-              <div
-                key={k.path}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  padding: "7px 0",
-                  borderBottom: "1px solid var(--border)",
-                  gap: 8,
-                }}
-              >
-                <span className="mono" style={{ fontWeight: 500, fontSize: 13 }}>
-                  {k.name}
-                </span>
-                <span className="badge mono">{k.key_type}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-        <div className="modal-footer">
-          <button className="btn btn-primary" onClick={onClose}>
-            完成
-          </button>
-        </div>
+      <div className="form-grid">
+        <Field label="字号">
+          <TextInput
+            type="number"
+            min={10}
+            max={22}
+            mono
+            value={draft.terminal_font_size}
+            onChange={(e) =>
+              apply({
+                terminal_font_size: Math.max(10, Math.min(22, Number(e.target.value) || 13)),
+              })
+            }
+          />
+        </Field>
+        <Field label="光标">
+          <SegmentedControl
+            fullWidth
+            value={draft.cursor_style}
+            onChange={(cursor_style) => apply({ cursor_style })}
+            options={[
+              { value: "bar", label: "竖线" },
+              { value: "block", label: "方块" },
+              { value: "underline", label: "下划线" },
+            ]}
+          />
+        </Field>
+        <Field label="字体" full>
+          <TextInput
+            mono
+            value={draft.terminal_font_family}
+            onChange={(e) => apply({ terminal_font_family: e.target.value })}
+          />
+        </Field>
       </div>
-    </div>
+
+      <div className="switch-row">
+        <span>严格校验主机指纹</span>
+        <Switch
+          checked={draft.strict_host_key}
+          onChange={(strict_host_key) => apply({ strict_host_key })}
+          ariaLabel="严格校验主机指纹"
+        />
+      </div>
+
+      <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginBottom: 8,
+          }}
+        >
+          <span style={{ fontWeight: 600 }}>本地密钥 · {localKeys.length}</span>
+          <Badge tone={sshAgentAvailable ? "success" : "neutral"}>
+            SSH Agent · {sshAgentAvailable ? "已连接" : "未运行"}
+          </Badge>
+        </div>
+        {localKeys.map((k) => (
+          <div
+            key={k.path}
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              padding: "7px 0",
+              borderBottom: "1px solid var(--border)",
+              gap: 8,
+            }}
+          >
+            <span className="mono" style={{ fontWeight: 500, fontSize: 13 }}>
+              {k.name}
+            </span>
+            <Badge mono>{k.key_type}</Badge>
+          </div>
+        ))}
+      </div>
+    </Dialog>
   );
 }

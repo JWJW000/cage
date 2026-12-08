@@ -2,7 +2,6 @@
 
 import os
 from pathlib import Path
-import re
 import unittest
 
 from e2e.lib.browser import PreviewBrowserSession
@@ -39,23 +38,53 @@ class TestBastionDesktopUi(unittest.TestCase):
 
             # Clean UI copy check: no Chinese/English parenthetical explanations in buttons/headings
             bad_ui_copy = page.evaluate("""() => {
-                const els = Array.from(document.querySelectorAll('button, label, h1, h2, h3, .drawer-title'));
+                const els = Array.from(document.querySelectorAll('button, label, h1, h2, h3, .ui-drawer-title'));
                 return els
                   .map(e => (e.textContent || '').trim())
                   .filter(t => /[（(][^）)]{2,}[）)]/.test(t));
             }""")
             self.assertEqual(bad_ui_copy, [], f"Found parenthetical annotations in UI labels: {bad_ui_copy}")
 
-            # 2. Add a new host via HostModal
+            # 2. Add a new vault host via HostModal (segmented control + fields)
             page.get_by_test_id("new-host-btn").click()
             page.get_by_test_id("host-modal").wait_for(state="visible")
+            self._snap(page, "02_host_modal_dark")
             modal = page.get_by_test_id("host-modal")
             modal.locator("input").nth(0).fill("edge-sg-01")
             modal.locator("input").nth(2).fill("10.88.0.9")
             modal.get_by_role("button", name="保存").click()
             page.get_by_test_id("host-card-edge-sg-01").wait_for(state="visible")
 
-            # 3. Connect to prod-api-01 -> GPU xterm.js terminal + live telemetry micro-bar
+            # 3. Edit and delete real SSH Config entries + open raw ~/.ssh/config editor
+            page.get_by_test_id("sidebar-group-SSH Config").click()
+            page.get_by_test_id("host-card-staging-web").wait_for(state="visible")
+            page.get_by_test_id("host-card-staging-web").hover()
+            page.get_by_test_id("edit-host-staging-web").click()
+            page.get_by_test_id("host-modal").wait_for(state="visible")
+            ssh_modal = page.get_by_test_id("host-modal")
+            ssh_modal.locator("input").nth(0).fill("staging-api")
+            ssh_modal.locator("input").nth(2).fill("2222")
+            ssh_modal.get_by_role("button", name="保存").click()
+            page.get_by_test_id("host-card-staging-api").wait_for(state="visible")
+
+            page.get_by_test_id("host-card-bastion-edge").hover()
+            page.get_by_test_id("delete-host-bastion-edge").click()
+            page.get_by_test_id("confirm-dialog").wait_for(state="visible")
+            page.get_by_test_id("confirm-dialog-submit").click()
+            page.get_by_test_id("host-card-bastion-edge").wait_for(state="detached")
+
+            page.get_by_test_id("edit-raw-ssh-config-btn").click()
+            page.get_by_test_id("ssh-config-editor-modal").wait_for(state="visible")
+            raw_area = page.get_by_test_id("ssh-config-editor-modal").locator("textarea")
+            self.assertIn("Host staging-api", raw_area.input_value())
+            self.assertIn("Port 2222", raw_area.input_value())
+            page.get_by_test_id("ssh-config-editor-modal").get_by_role("button", name="保存").click()
+            page.get_by_test_id("ssh-config-editor-modal").get_by_role("button", name="已保存").wait_for(state="visible")
+            page.keyboard.press("Escape")
+
+            page.get_by_test_id("sidebar-group-全部").click()
+
+            # 4. Connect to prod-api-01 -> GPU xterm.js terminal + live telemetry micro-bar
             page.get_by_test_id("host-card-prod-api-01").get_by_role("button", name="连接").click()
             page.get_by_test_id("telemetry-bar").wait_for(state="visible", timeout=5000)
             page.wait_for_timeout(300)
@@ -64,11 +93,11 @@ class TestBastionDesktopUi(unittest.TestCase):
             self.assertRegex(telemetry_text, r"CPU\s+\d+\.\d+%")
             self.assertIn("ms", telemetry_text)
 
-            # 4. Open SFTP browser -> edit remote file -> save -> create folder
+            # 5. Open SFTP browser -> edit remote file -> save with inline feedback
             page.get_by_test_id("toggle-sftp-btn").click()
             page.get_by_test_id("sftp-drawer").wait_for(state="visible")
             page.get_by_test_id("sftp-row-docker-compose.yml").wait_for(state="visible")
-            self._snap(page, "02_terminal_sftp_dark")
+            self._snap(page, "03_terminal_sftp_dark")
 
             page.get_by_test_id("sftp-row-docker-compose.yml").click()
             page.get_by_test_id("remote-editor-modal").wait_for(state="visible")
@@ -77,44 +106,42 @@ class TestBastionDesktopUi(unittest.TestCase):
             editor.fill(editor.input_value() + "\n# edited-by-e2e\n")
             page.get_by_test_id("remote-editor-modal").get_by_role("button", name="保存").click()
             page.get_by_test_id("remote-editor-modal").get_by_role("button", name="已保存").wait_for(state="visible")
-            page.get_by_test_id("remote-editor-modal").locator("button").last.click()
+            page.keyboard.press("Escape")
 
-            # 5. Open Port Forwarding drawer -> verify auto-started tunnel + toggle Grafana tunnel
+            # 6. Open Port Forwarding drawer -> toggle Grafana tunnel switch
             page.get_by_test_id("toggle-tunnels-btn").click()
             page.get_by_test_id("tunnels-drawer").wait_for(state="visible")
             self.assertTrue(page.get_by_test_id("tunnel-card-demo-tun-pg").is_visible())
-            page.get_by_test_id("tunnel-card-demo-tun-grafana").locator(".toggle").click()
+            page.get_by_test_id("tunnel-card-demo-tun-grafana").locator('button[role="switch"]').click()
             page.wait_for_timeout(150)
-            self._snap(page, "03_terminal_tunnels_dark")
+            self._snap(page, "04_terminal_tunnels_dark")
 
-            # 6. Open Snippets drawer & toggle Split Pane
+            # 7. Open Snippets drawer & toggle Split Pane
             page.get_by_test_id("toggle-snippets-btn").click()
             page.get_by_test_id("snippets-drawer").wait_for(state="visible")
             page.get_by_test_id("toggle-split-btn").click()
             page.wait_for_timeout(200)
             self.assertGreaterEqual(page.locator(".xterm").count(), 2)
-            self._snap(page, "04_split_snippets_dark")
 
-            # 7. Open Command Palette (⌘K button)
+            # 8. Open Command Palette
             page.get_by_test_id("open-palette-btn").click()
             page.get_by_test_id("quick-connect-palette").wait_for(state="visible")
             page.keyboard.press("Escape")
 
-            # 8. Switch to Light Porcelain theme via Settings modal & verify layout
+            # 9. Switch to Light theme via Settings segmented control
             page.get_by_test_id("open-settings-btn").click()
             page.get_by_test_id("settings-modal").wait_for(state="visible")
-            page.get_by_test_id("settings-modal").locator("select").first.select_option("light")
+            self._snap(page, "05_settings_dark")
+            page.get_by_test_id("settings-theme-segment").get_by_role("tab", name="浅色").click()
             page.get_by_test_id("settings-modal").get_by_role("button", name="完成").click()
             page.wait_for_timeout(200)
             self.assertEqual(page.evaluate("() => document.documentElement.dataset.theme"), "light")
             self.assertFalse(self.session.has_horizontal_overflow(page))
-            self._snap(page, "05_terminal_light")
 
             page.get_by_test_id("tab-hosts").click()
             page.wait_for_timeout(150)
             self._snap(page, "06_hosts_light")
 
-            # Zero console errors & zero uncaught page errors
             self.assertEqual(self.session.console_errors, [])
             self.assertEqual(self.session.page_errors, [])
         finally:

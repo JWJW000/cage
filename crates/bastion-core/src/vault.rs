@@ -28,6 +28,8 @@ pub struct HostProfile {
     pub keepalive_secs: u64,
     /// "vault" | "ssh_config"
     pub source: String,
+    #[serde(default)]
+    pub config_file: Option<String>,
     pub last_connected_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub has_saved_password: bool,
@@ -50,6 +52,7 @@ impl Default for HostProfile {
             startup_command: None,
             keepalive_secs: 20,
             source: "vault".into(),
+            config_file: None,
             last_connected_at: None,
             has_saved_password: false,
         }

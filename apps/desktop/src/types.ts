@@ -13,8 +13,26 @@ export interface HostProfile {
   startup_command?: string | null;
   keepalive_secs: number;
   source: "vault" | "ssh_config" | string;
+  config_file?: string | null;
   last_connected_at?: string | null;
   has_saved_password: boolean;
+}
+
+export interface SshConfigHostInput {
+  original_alias?: string | null;
+  config_file?: string | null;
+  alias: string;
+  hostname: string;
+  port: number;
+  username: string;
+  identity_file?: string | null;
+  proxy_jump?: string | null;
+  keepalive_secs?: number | null;
+}
+
+export interface SshConfigRawDoc {
+  path: string;
+  content: string;
 }
 
 export interface TunnelSpec {

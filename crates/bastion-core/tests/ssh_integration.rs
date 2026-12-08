@@ -475,3 +475,135 @@ async fn real_local_pty_spawns_echoes_resizes_and_closes() {
     pty_reg.close(&summary.session_id).await.unwrap();
     assert!(!pty_reg.has(&summary.session_id).await);
 }
+
+#[test]
+fn edits_and_deletes_ssh_config_preserving_comments_and_extra_directives() {
+    use bastion_core::ssh_config::{
+        delete_ssh_config_host_at, parse_ssh_config_file, upsert_ssh_config_host_at,
+        SshConfigHostInput,
+    };
+
+    let tmp = make_temp_dir("sshcfg_edit");
+    let cfg = tmp.join("config");
+    std::fs::write(
+        &cfg,
+        r#"# Global header comment
+Host prod-a prod-b
+    HostName 10.1.0.1
+    User ubuntu
+    ForwardAgent yes
+
+Host staging
+    HostName 10.2.0.5
+    User deploy
+    Port 2222
+    ControlMaster auto
+
+Host *
+    ServerAliveInterval 30
+"#,
+    )
+    .unwrap();
+
+    // 1. Edit single-alias block in place: preserves ControlMaster and global Host *
+    upsert_ssh_config_host_at(
+        &cfg,
+        &SshConfigHostInput {
+            original_alias: Some("staging".into()),
+            config_file: None,
+            alias: "staging-new".into(),
+            hostname: "10.2.0.99".into(),
+            port: 2200,
+            username: "ops".into(),
+            identity_file: Some("~/.ssh/id_ed25519".into()),
+            proxy_jump: Some("bastion-gw".into()),
+            keepalive_secs: Some(30),
+        },
+    )
+    .unwrap();
+
+    let after_edit = std::fs::read_to_string(&cfg).unwrap();
+    assert!(after_edit.contains("# Global header comment"));
+    assert!(after_edit.contains("ControlMaster auto"));
+    assert!(after_edit.contains("Host staging-new"));
+    assert!(!after_edit.contains("Host staging\n"));
+    assert!(after_edit.contains("HostName 10.2.0.99"));
+    assert!(after_edit.contains("Port 2200"));
+    assert!(after_edit.contains("ProxyJump bastion-gw"));
+
+    // 2. Delete one alias from a multi-alias block: prod-b MUST remain intact
+    let deleted = delete_ssh_config_host_at(&cfg, "prod-a").unwrap();
+    assert!(deleted);
+    let hosts = parse_ssh_config_file(&cfg);
+    assert!(hosts.iter().all(|h| h.name != "prod-a"));
+    assert!(hosts.iter().any(|h| h.name == "prod-b"));
+    assert!(hosts.iter().any(|h| h.name == "staging-new"));
+
+    // 3. Delete single-alias block completely
+    assert!(delete_ssh_config_host_at(&cfg, "staging-new").unwrap());
+    let hosts_after = parse_ssh_config_file(&cfg);
+    assert!(hosts_after.iter().all(|h| h.name != "staging-new"));
+
+    // 4. Append new Host block
+    upsert_ssh_config_host_at(
+        &cfg,
+        &SshConfigHostInput {
+            original_alias: None,
+            config_file: None,
+            alias: "edge-01".into(),
+            hostname: "203.0.113.5".into(),
+            port: 22,
+            username: "root".into(),
+            identity_file: None,
+            proxy_jump: None,
+            keepalive_secs: None,
+        },
+    )
+    .unwrap();
+    let hosts_final = parse_ssh_config_file(&cfg);
+    let edge = hosts_final.iter().find(|h| h.name == "edge-01").unwrap();
+    assert_eq!(edge.hostname, "203.0.113.5");
+    assert_eq!(edge.username, "root");
+
+    // 5. Reject injection & wildcard aliases
+    assert!(upsert_ssh_config_host_at(
+        &cfg,
+        &SshConfigHostInput {
+            original_alias: None,
+            config_file: None,
+            alias: "bad*alias".into(),
+            hostname: "1.2.3.4".into(),
+            port: 22,
+            username: "root".into(),
+            identity_file: None,
+            proxy_jump: None,
+            keepalive_secs: None,
+        },
+    )
+    .is_err());
+
+    assert!(upsert_ssh_config_host_at(
+        &cfg,
+        &SshConfigHostInput {
+            original_alias: None,
+            config_file: None,
+            alias: "ok-alias".into(),
+            hostname: "1.2.3.4\nProxyCommand evil".into(),
+            port: 22,
+            username: "root".into(),
+            identity_file: None,
+            proxy_jump: None,
+            keepalive_secs: None,
+        },
+    )
+    .is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

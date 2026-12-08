@@ -1,7 +1,8 @@
-import { ExternalLink, Plus, Trash2, X } from "lucide-react";
+import { ExternalLink, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { deleteTunnel, openLocalUrl, startTunnel, stopTunnel, upsertTunnel } from "../api";
 import type { ActiveTunnelInfo, TunnelSpec } from "../types";
+import { Badge, Button, DrawerShell, Field, SegmentedControl, Switch, TextInput } from "./ui";
 
 interface TunnelsPanelProps {
   sessionId: string;
@@ -73,11 +74,8 @@ export function TunnelsPanel({
   const handleToggle = async (spec: TunnelSpec) => {
     setBusyId(spec.id);
     try {
-      if (activeById.has(spec.id)) {
-        await stopTunnel(spec.id);
-      } else {
-        await startTunnel(sessionId, spec);
-      }
+      if (activeById.has(spec.id)) await stopTunnel(spec.id);
+      else await startTunnel(sessionId, spec);
       await onRefresh();
     } catch (err) {
       onNotify(String(err), true);
@@ -96,165 +94,143 @@ export function TunnelsPanel({
     }
   };
 
-  const kindLabel = (k: string) =>
-    k === "local" ? "-L" : k === "remote" ? "-R" : "-D";
+  const kindLabel = (k: string) => (k === "local" ? "-L" : k === "remote" ? "-R" : "-D");
 
   return (
-    <aside className="tool-drawer" data-testid="tunnels-drawer">
-      <div className="drawer-header">
-        <span className="drawer-title">端口转发</span>
-        <div style={{ display: "flex", gap: 4 }}>
-          <button className="btn btn-primary btn-sm" onClick={() => setCreating((v) => !v)}>
-            <Plus size={13} />
-            新建
-          </button>
-          <button className="btn btn-ghost btn-icon btn-sm" title="关闭" onClick={onClose}>
-            <X size={14} />
-          </button>
+    <DrawerShell
+      title="端口转发"
+      testId="tunnels-drawer"
+      onClose={onClose}
+      actions={
+        <Button variant="primary" size="sm" onClick={() => setCreating((v) => !v)}>
+          <Plus size={13} />
+          新建
+        </Button>
+      }
+    >
+      {creating && (
+        <div className="item-card" style={{ marginBottom: 12 }}>
+          <SegmentedControl
+            fullWidth
+            value={kind}
+            onChange={setKind}
+            options={[
+              { value: "local", label: "本地 -L" },
+              { value: "remote", label: "远端 -R" },
+              { value: "dynamic", label: "SOCKS5 -D" },
+            ]}
+          />
+          <div className="form-grid">
+            <Field label="名称" full>
+              <TextInput value={name} onChange={(e) => setName(e.target.value)} />
+            </Field>
+            <Field label="监听端口" full={kind === "dynamic"}>
+              <TextInput mono value={bindPort} onChange={(e) => setBindPort(e.target.value)} />
+            </Field>
+            {kind !== "dynamic" && (
+              <>
+                <Field label="目标端口">
+                  <TextInput mono value={targetPort} onChange={(e) => setTargetPort(e.target.value)} />
+                </Field>
+                <Field label="目标地址" full>
+                  <TextInput mono value={targetHost} onChange={(e) => setTargetHost(e.target.value)} />
+                </Field>
+              </>
+            )}
+          </div>
+          <div className="switch-row">
+            <span>自动开启</span>
+            <Switch checked={autoStart} onChange={setAutoStart} ariaLabel="自动开启" />
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+            <Button variant="secondary" size="sm" onClick={() => setCreating(false)}>
+              取消
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => void handleCreate()}>
+              启动
+            </Button>
+          </div>
         </div>
-      </div>
+      )}
 
-      <div className="drawer-scroll">
-        {creating && (
-          <div className="item-card" style={{ marginBottom: 12 }}>
-            <div className="form-grid">
-              <div className="field full">
-                <label>名称</label>
-                <input value={name} onChange={(e) => setName(e.target.value)} />
-              </div>
-              <div className="field">
-                <label>方向</label>
-                <select
-                  value={kind}
-                  onChange={(e) => setKind(e.target.value as "local" | "remote" | "dynamic")}
-                >
-                  <option value="local">本地 -L</option>
-                  <option value="remote">远端 -R</option>
-                  <option value="dynamic">SOCKS5 -D</option>
-                </select>
-              </div>
-              <div className="field">
-                <label>监听端口</label>
-                <input
-                  className="mono"
-                  value={bindPort}
-                  onChange={(e) => setBindPort(e.target.value)}
-                />
-              </div>
-              {kind !== "dynamic" && (
-                <>
-                  <div className="field">
-                    <label>目标地址</label>
-                    <input
-                      className="mono"
-                      value={targetHost}
-                      onChange={(e) => setTargetHost(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label>目标端口</label>
-                    <input
-                      className="mono"
-                      value={targetPort}
-                      onChange={(e) => setTargetPort(e.target.value)}
-                    />
-                  </div>
-                </>
-              )}
-            </div>
-            <div className="switch-row">
-              <span>自动开启</span>
-              <button
-                type="button"
-                className={`toggle${autoStart ? " on" : ""}`}
-                onClick={() => setAutoStart((v) => !v)}
-              />
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-              <button className="btn btn-sm" onClick={() => setCreating(false)}>
-                取消
-              </button>
-              <button className="btn btn-primary btn-sm" onClick={() => void handleCreate()}>
-                启动
-              </button>
-            </div>
-          </div>
-        )}
-
-        {sessionTunnels.length === 0 && adHocActive.length === 0 ? (
-          <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)" }}>
-            暂无隧道
-          </div>
-        ) : (
-          <>
-            {sessionTunnels.map((spec) => {
-              const active = activeById.get(spec.id);
-              const isRunning = Boolean(active);
-              return (
-                <div key={spec.id} className="item-card" data-testid={`tunnel-card-${spec.id}`}>
-                  <div className="item-card-row">
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                      <span className={`badge mono ${isRunning ? "green" : ""}`}>
-                        {kindLabel(spec.kind)}
-                      </span>
-                      <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {spec.name}
-                      </span>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <button
-                        type="button"
-                        disabled={busyId === spec.id}
-                        className={`toggle${isRunning ? " on" : ""}`}
-                        onClick={() => void handleToggle(spec)}
-                      />
-                      <button
-                        className="btn btn-ghost btn-icon btn-sm"
-                        title="删除"
-                        onClick={() => void handleDelete(spec)}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                  <div className="item-card-row">
-                    <span className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                      {spec.kind === "dynamic"
-                        ? `socks5://${spec.bind_host}:${active?.bind_port ?? spec.bind_port}`
-                        : `:${active?.bind_port ?? spec.bind_port} → ${spec.target_host}:${spec.target_port}`}
-                    </span>
-                    {active && spec.kind === "local" && (
-                      <button
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => void openLocalUrl(active.bind_port)}
-                      >
-                        <ExternalLink size={12} />
-                        打开
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-            {adHocActive.map((active) => (
-              <div key={active.tunnel_id} className="item-card">
+      {sessionTunnels.length === 0 && adHocActive.length === 0 ? (
+        <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)" }}>
+          暂无隧道
+        </div>
+      ) : (
+        <>
+          {sessionTunnels.map((spec) => {
+            const active = activeById.get(spec.id);
+            const isRunning = Boolean(active);
+            return (
+              <div key={spec.id} className="item-card" data-testid={`tunnel-card-${spec.id}`}>
                 <div className="item-card-row">
-                  <span className="badge mono green">{kindLabel(active.kind)}</span>
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => void stopTunnel(active.tunnel_id).then(onRefresh)}
-                  >
-                    停止
-                  </button>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                    <Badge mono tone={isRunning ? "success" : "neutral"}>
+                      {kindLabel(spec.kind)}
+                    </Badge>
+                    <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {spec.name}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <Switch
+                      checked={isRunning}
+                      disabled={busyId === spec.id}
+                      onChange={() => void handleToggle(spec)}
+                      ariaLabel={spec.name}
+                    />
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      title="删除"
+                      onClick={() => void handleDelete(spec)}
+                    >
+                      <Trash2 size={13} />
+                    </Button>
+                  </div>
                 </div>
-                <div className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                  :{active.bind_port} → {active.target_host}:{active.target_port}
+                <div className="item-card-row">
+                  <span className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    {spec.kind === "dynamic"
+                      ? `socks5://${spec.bind_host}:${active?.bind_port ?? spec.bind_port}`
+                      : `:${active?.bind_port ?? spec.bind_port} → ${spec.target_host}:${spec.target_port}`}
+                  </span>
+                  {active && spec.kind === "local" && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => void openLocalUrl(active.bind_port)}
+                    >
+                      <ExternalLink size={12} />
+                      打开
+                    </Button>
+                  )}
                 </div>
               </div>
-            ))}
-          </>
-        )}
-      </div>
-    </aside>
+            );
+          })}
+          {adHocActive.map((active) => (
+            <div key={active.tunnel_id} className="item-card">
+              <div className="item-card-row">
+                <Badge mono tone="success">
+                  {kindLabel(active.kind)}
+                </Badge>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void stopTunnel(active.tunnel_id).then(onRefresh)}
+                >
+                  停止
+                </Button>
+              </div>
+              <div className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                :{active.bind_port} → {active.target_host}:{active.target_port}
+              </div>
+            </div>
+          ))}
+        </>
+      )}
+    </DrawerShell>
   );
 }

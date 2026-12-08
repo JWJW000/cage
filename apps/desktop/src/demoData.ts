@@ -8,6 +8,8 @@ import type {
   SessionSummary,
   SftpDirListing,
   SftpEntry,
+  SshConfigHostInput,
+  SshConfigRawDoc,
   TunnelSpec,
   WorkspaceBootstrap,
 } from "./types";
@@ -515,6 +517,109 @@ export class DemoBackend {
 
   stopTunnel(tunnelId: string) {
     this.activeTunnels.delete(tunnelId);
+  }
+
+  upsertSshConfigHost(input: SshConfigHostInput) {
+    const alias = input.alias.trim();
+    const targetMatch = input.original_alias?.trim();
+    const next: HostProfile = {
+      id: `sshcfg:${alias}`,
+      name: alias,
+      hostname: input.hostname.trim(),
+      port: input.port || 22,
+      username: input.username.trim() || "root",
+      auth_kind: input.identity_file ? "key" : "auto",
+      identity_file: input.identity_file?.trim() || null,
+      proxy_jump: input.proxy_jump?.trim() || null,
+      group: "SSH Config",
+      tags: [],
+      color: "blue",
+      startup_command: null,
+      keepalive_secs: input.keepalive_secs || 20,
+      source: "ssh_config",
+      config_file: input.config_file || "~/.ssh/config",
+      last_connected_at: null,
+      has_saved_password: false,
+    };
+    const idx = this.sshConfigHosts.findIndex(
+      (h) => h.name === (targetMatch || alias),
+    );
+    if (idx >= 0) this.sshConfigHosts[idx] = next;
+    else this.sshConfigHosts.push(next);
+  }
+
+  deleteSshConfigHost(alias: string): boolean {
+    const before = this.sshConfigHosts.length;
+    this.sshConfigHosts = this.sshConfigHosts.filter((h) => h.name !== alias);
+    return this.sshConfigHosts.length < before;
+  }
+
+  readSshConfigRaw(): SshConfigRawDoc {
+    const blocks = this.sshConfigHosts.map((h) => {
+      const lines = [
+        `Host ${h.name}`,
+        `    HostName ${h.hostname}`,
+        `    User ${h.username}`,
+      ];
+      if (h.port !== 22) lines.push(`    Port ${h.port}`);
+      if (h.identity_file) lines.push(`    IdentityFile ${h.identity_file}`);
+      if (h.proxy_jump) lines.push(`    ProxyJump ${h.proxy_jump}`);
+      return lines.join("\n");
+    });
+    return {
+      path: "~/.ssh/config",
+      content: `${blocks.join("\n\n")}\n`,
+    };
+  }
+
+  writeSshConfigRaw(content: string) {
+    const parsed: HostProfile[] = [];
+    let cur: HostProfile | null = null;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const m = line.match(/^(\S+)[\s=]+(.+)$/);
+      if (!m) continue;
+      const key = m[1].toLowerCase();
+      const val = m[2].trim().replace(/^"|"$/g, "");
+      if (key === "host") {
+        if (cur) parsed.push(cur);
+        const alias = val.split(/\s+/)[0];
+        if (!alias || alias.includes("*")) {
+          cur = null;
+        } else {
+          cur = {
+            id: `sshcfg:${alias}`,
+            name: alias,
+            hostname: alias,
+            port: 22,
+            username: "root",
+            auth_kind: "auto",
+            identity_file: null,
+            proxy_jump: null,
+            group: "SSH Config",
+            tags: [],
+            color: "blue",
+            startup_command: null,
+            keepalive_secs: 20,
+            source: "ssh_config",
+            config_file: "~/.ssh/config",
+            last_connected_at: null,
+            has_saved_password: false,
+          };
+        }
+      } else if (cur) {
+        if (key === "hostname") cur.hostname = val;
+        else if (key === "user") cur.username = val;
+        else if (key === "port") cur.port = Number.parseInt(val, 10) || 22;
+        else if (key === "identityfile") {
+          cur.identity_file = val;
+          cur.auth_kind = "key";
+        } else if (key === "proxyjump") cur.proxy_jump = val;
+      }
+    }
+    if (cur) parsed.push(cur);
+    this.sshConfigHosts = parsed;
   }
 }
 

@@ -11,6 +11,8 @@ import type {
   SessionSummary,
   SftpDirListing,
   SftpTransferProgress,
+  SshConfigHostInput,
+  SshConfigRawDoc,
   TerminalExitEvent,
   TerminalOutputChunk,
   TunnelSpec,
@@ -104,6 +106,45 @@ export async function deleteHost(hostId: string): Promise<void> {
     return;
   }
   return invoke("delete_host", { hostId });
+}
+
+export async function upsertSshConfigHost(input: SshConfigHostInput): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.upsertSshConfigHost(input);
+    return;
+  }
+  return invoke("upsert_ssh_config_host", { input });
+}
+
+export async function deleteSshConfigHost(
+  alias: string,
+  configFile?: string | null,
+): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return demoBackend.deleteSshConfigHost(alias);
+  }
+  return invoke<boolean>("delete_ssh_config_host", {
+    alias,
+    configFile: configFile ?? null,
+  });
+}
+
+export async function readSshConfigRaw(configFile?: string | null): Promise<SshConfigRawDoc> {
+  if (!isTauriRuntime()) {
+    return demoBackend.readSshConfigRaw();
+  }
+  return invoke<SshConfigRawDoc>("read_ssh_config_raw", { configFile: configFile ?? null });
+}
+
+export async function writeSshConfigRaw(
+  content: string,
+  configFile?: string | null,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.writeSshConfigRaw(content);
+    return;
+  }
+  return invoke("write_ssh_config_raw", { configFile: configFile ?? null, content });
 }
 
 export async function upsertTunnel(spec: TunnelSpec): Promise<TunnelSpec> {

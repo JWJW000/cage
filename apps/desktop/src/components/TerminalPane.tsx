@@ -8,6 +8,7 @@ import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { decodeBase64Bytes, terminalResize, terminalWrite } from "../api";
 import type { BastionSettings } from "../types";
+import { Button } from "./ui";
 
 export const TERMINAL_THEMES: Record<string, ITheme> = {
   graphite: {
@@ -339,22 +340,15 @@ export function TerminalPane({
               }
             }}
           />
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
-            title="上一项"
-            onClick={() => runSearch("prev")}
-          >
+          <Button variant="ghost" size="icon" title="上一项" onClick={() => runSearch("prev")}>
             <ChevronUp size={14} />
-          </button>
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
-            title="下一项"
-            onClick={() => runSearch("next")}
-          >
+          </Button>
+          <Button variant="ghost" size="icon" title="下一项" onClick={() => runSearch("next")}>
             <ChevronDown size={14} />
-          </button>
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
             title="关闭"
             onClick={() => {
               setSearchOpen(false);
@@ -362,7 +356,7 @@ export function TerminalPane({
             }}
           >
             <X size={14} />
-          </button>
+          </Button>
         </div>
       )}
       <div ref={containerRef} className="xterm-mount" />

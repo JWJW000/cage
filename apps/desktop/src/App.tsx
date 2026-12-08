@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   connectSsh,
   deleteHost,
+  deleteSshConfigHost,
   disconnectSession,
   getBootstrap,
   listActiveTunnels,
@@ -23,6 +24,7 @@ import {
   subscribeTerminalEvents,
   terminalWrite,
   upsertHost,
+  upsertSshConfigHost,
 } from "./api";
 import { HostsDashboard } from "./components/HostsDashboard";
 import {
@@ -31,11 +33,13 @@ import {
   HostModal,
   QuickConnectModal,
   SettingsModal,
+  SshConfigEditorModal,
 } from "./components/Modals";
 import { SftpBrowser } from "./components/SftpBrowser";
 import { SnippetsDrawer } from "./components/SnippetsDrawer";
 import { TerminalPane, type TerminalController } from "./components/TerminalPane";
 import { TunnelsPanel } from "./components/TunnelsPanel";
+import { Button, ConfirmDialog } from "./components/ui";
 import {
   parseIpcError,
   type ActiveTunnelInfo,
@@ -100,21 +104,25 @@ export function App() {
   const [connectingId, setConnectingId] = useState<string | null>(null);
 
   const [hostModalOpen, setHostModalOpen] = useState(false);
+  const [hostModalTarget, setHostModalTarget] = useState<"vault" | "ssh_config">("vault");
   const [editingHost, setEditingHost] = useState<HostProfile | null>(null);
+  const [deletingHost, setDeletingHost] = useState<HostProfile | null>(null);
+  const [rawSshConfigOpen, setRawSshConfigOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hostKeyFlow, setHostKeyFlow] = useState<PendingConnectFlow | null>(null);
   const [authFlow, setAuthFlow] = useState<PendingConnectFlow | null>(null);
-  const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
+  const [errorToast, setErrorToast] = useState<string | null>(null);
 
   const controllersRef = useRef<Map<string, TerminalController>>(new Map());
   const [pendingChunks, setPendingChunks] = useState<Record<string, string[]>>({});
   const toastTimerRef = useRef<number | null>(null);
 
   const notify = useCallback((msg: string, isError = false) => {
-    setToast({ msg, isError });
+    if (!isError) return;
+    setErrorToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), isError ? 3600 : 1800);
+    toastTimerRef.current = window.setTimeout(() => setErrorToast(null), 3600);
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
@@ -123,7 +131,7 @@ export function App() {
       setBoot(b);
       setActiveTunnels(tuns);
     } catch (err) {
-      notify(String(err), true);
+      notify(parseIpcError(err).message, true);
     }
   }, [notify]);
 
@@ -374,6 +382,20 @@ export function App() {
     setBoot((prev) => (prev ? { ...prev, settings: saved } : prev));
   }, []);
 
+  const handleConfirmDeleteHost = useCallback(async () => {
+    if (!deletingHost) return;
+    try {
+      if (deletingHost.source === "ssh_config") {
+        await deleteSshConfigHost(deletingHost.name, deletingHost.config_file);
+      } else {
+        await deleteHost(deletingHost.id);
+      }
+      await refreshBootstrap();
+    } catch (err) {
+      notify(parseIpcError(err).message, true);
+    }
+  }, [deletingHost, notify, refreshBootstrap]);
+
   const allHosts = useMemo(
     () => [...(boot?.vault_hosts ?? []), ...(boot?.ssh_config_hosts ?? [])],
     [boot],
@@ -389,6 +411,7 @@ export function App() {
       <header className="titlebar" data-tauri-drag-region>
         <div className="tab-strip">
           <button
+            type="button"
             className={`tab-btn${activeTab === "hosts" ? " active" : ""}`}
             data-testid="tab-hosts"
             onClick={() => setActiveTab("hosts")}
@@ -421,6 +444,7 @@ export function App() {
                 />
                 <span className="tab-label">{s.label}</span>
                 <button
+                  type="button"
                   className="tab-close"
                   title="关闭"
                   onClick={(e) => {
@@ -434,32 +458,35 @@ export function App() {
             );
           })}
 
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
+          <Button
+            variant="ghost"
+            size="icon"
             title="新建本地终端 (⌘T)"
             onClick={() => void handleOpenLocalShell()}
           >
             <Plus size={14} />
-          </button>
+          </Button>
         </div>
 
         <div className="titlebar-actions">
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
+          <Button
+            variant="ghost"
+            size="icon"
             data-testid="open-palette-btn"
             title="快速连接 (⌘K)"
             onClick={() => setPaletteOpen(true)}
           >
             <Search size={14} />
-          </button>
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
             data-testid="open-settings-btn"
             title="偏好设置 (⌘,)"
             onClick={() => setSettingsOpen(true)}
           >
             <Settings size={14} />
-          </button>
+          </Button>
         </div>
       </header>
 
@@ -472,18 +499,18 @@ export function App() {
             onQuickConnect={handleQuickConnect}
             onConnectHost={handleConnectHost}
             onOpenLocalShell={handleOpenLocalShell}
-            onNewHost={() => {
+            onNewHost={(defaultTarget) => {
               setEditingHost(null);
+              setHostModalTarget(defaultTarget);
               setHostModalOpen(true);
             }}
             onEditHost={(h) => {
               setEditingHost(h);
+              setHostModalTarget(h.source === "ssh_config" ? "ssh_config" : "vault");
               setHostModalOpen(true);
             }}
-            onDeleteHost={async (h) => {
-              await deleteHost(h.id);
-              await refreshBootstrap();
-            }}
+            onRequestDeleteHost={(h) => setDeletingHost(h)}
+            onOpenRawSshConfig={() => setRawSshConfigOpen(true)}
           />
         )}
 
@@ -514,57 +541,67 @@ export function App() {
                 </div>
 
                 <div className="session-toolbar-right">
-                  <button
-                    className="btn btn-ghost btn-sm"
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     title="查找 (⌘F)"
                     onClick={() => controllersRef.current.get(activeSession.session_id)?.openSearch()}
                   >
                     <Search size={13} />
                     查找
-                  </button>
-                  <button
-                    className={`btn btn-ghost btn-sm${splitSecondId ? " active" : ""}`}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    active={Boolean(splitSecondId)}
                     data-testid="toggle-split-btn"
                     onClick={() => void handleToggleSplit()}
                   >
                     <Columns2 size={13} />
                     分屏
-                  </button>
+                  </Button>
                   {activeSession.kind === "ssh" && (
                     <>
-                      <button
-                        className={`btn btn-ghost btn-sm${rightTool === "sftp" ? " active" : ""}`}
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        active={rightTool === "sftp"}
                         data-testid="toggle-sftp-btn"
                         onClick={() => setRightTool((t) => (t === "sftp" ? "none" : "sftp"))}
                       >
                         <FolderOpen size={13} />
                         SFTP
-                      </button>
-                      <button
-                        className={`btn btn-ghost btn-sm${rightTool === "tunnels" ? " active" : ""}`}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        active={rightTool === "tunnels"}
                         data-testid="toggle-tunnels-btn"
                         onClick={() => setRightTool((t) => (t === "tunnels" ? "none" : "tunnels"))}
                       >
                         <ArrowLeftRight size={13} />
                         端口转发{sessionTunnelCount > 0 ? ` · ${sessionTunnelCount}` : ""}
-                      </button>
+                      </Button>
                     </>
                   )}
-                  <button
-                    className={`btn btn-ghost btn-sm${rightTool === "snippets" ? " active" : ""}`}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    active={rightTool === "snippets"}
                     data-testid="toggle-snippets-btn"
                     onClick={() => setRightTool((t) => (t === "snippets" ? "none" : "snippets"))}
                   >
                     <Code2 size={13} />
                     命令片段
-                  </button>
-                  <button
-                    className="btn btn-ghost btn-sm"
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     onClick={() => void handleCloseSession(activeSession.session_id)}
                   >
                     <Unplug size={13} />
                     断开
-                  </button>
+                  </Button>
                 </div>
               </div>
             )}
@@ -671,15 +708,54 @@ export function App() {
       {hostModalOpen && (
         <HostModal
           initial={editingHost}
+          defaultTarget={hostModalTarget}
           defaultUser={boot?.default_user ?? "root"}
           localKeys={boot?.local_keys ?? []}
-          onSave={async (host, pw, clearPw) => {
-            await upsertHost(host, pw, clearPw);
-            await refreshBootstrap();
+          onSaveVault={async (host, pw, clearPw) => {
+            try {
+              await upsertHost(host, pw, clearPw);
+              await refreshBootstrap();
+            } catch (err) {
+              notify(parseIpcError(err).message, true);
+              throw err;
+            }
+          }}
+          onSaveSshConfig={async (input) => {
+            try {
+              await upsertSshConfigHost(input);
+              await refreshBootstrap();
+            } catch (err) {
+              notify(parseIpcError(err).message, true);
+              throw err;
+            }
           }}
           onClose={() => setHostModalOpen(false)}
         />
       )}
+
+      {rawSshConfigOpen && (
+        <SshConfigEditorModal
+          onSaved={refreshBootstrap}
+          onNotify={notify}
+          onClose={() => setRawSshConfigOpen(false)}
+        />
+      )}
+
+      <ConfirmDialog
+        open={Boolean(deletingHost)}
+        title={deletingHost ? `删除 ${deletingHost.name}` : "删除主机"}
+        detail={
+          deletingHost
+            ? `${deletingHost.username}@${deletingHost.hostname}${
+                deletingHost.port !== 22 ? `:${deletingHost.port}` : ""
+              }`
+            : undefined
+        }
+        confirmLabel="删除"
+        danger
+        onConfirm={handleConfirmDeleteHost}
+        onClose={() => setDeletingHost(null)}
+      />
 
       {hostKeyFlow && (
         <HostKeyModal
@@ -750,9 +826,9 @@ export function App() {
         />
       )}
 
-      {toast && (
-        <div className={`toast${toast.isError ? " error" : ""}`} data-testid="toast">
-          {toast.msg}
+      {errorToast && (
+        <div className="toast" data-testid="toast">
+          {errorToast}
         </div>
       )}
     </div>

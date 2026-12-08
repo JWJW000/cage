@@ -9,9 +9,9 @@ import {
   Pencil,
   RefreshCw,
   Save,
+  Search,
   Trash2,
   Upload,
-  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -27,6 +27,7 @@ import {
   sftpWriteText,
 } from "../api";
 import type { SftpEntry, SftpTransferProgress } from "../types";
+import { Button, Dialog, DrawerShell, TextInput } from "./ui";
 
 interface SftpBrowserProps {
   sessionId: string;
@@ -144,8 +145,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       const localPath = await pickLocalFile();
       if (!localPath) return;
       const baseName = localPath.split("/").pop() || "upload.bin";
-      const remotePath = joinRemote(cwd, baseName);
-      await sftpUpload(sessionId, localPath, remotePath);
+      await sftpUpload(sessionId, localPath, joinRemote(cwd, baseName));
       await loadDir(cwd);
     } catch (err) {
       onNotify(String(err), true);
@@ -202,134 +202,116 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       : 0;
 
   return (
-    <aside className="tool-drawer" data-testid="sftp-drawer">
-      <div className="drawer-header">
-        <span className="drawer-title">SFTP</span>
-        <div style={{ display: "flex", gap: 2 }}>
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
-            title="上一级"
-            onClick={() => void loadDir(parentRemote(cwd))}
-          >
-            <ArrowUp size={14} />
-          </button>
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
-            title="新建目录"
-            onClick={() => setNewFolderOpen((v) => !v)}
-          >
-            <FolderPlus size={14} />
-          </button>
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
-            title="上传"
-            onClick={() => void handleUpload()}
-          >
-            <Upload size={14} />
-          </button>
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
-            title={showHidden ? "隐藏点文件" : "显示隐藏文件"}
-            onClick={() => setShowHidden((v) => !v)}
-          >
-            {showHidden ? <Eye size={14} /> : <EyeOff size={14} />}
-          </button>
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
-            title="刷新"
-            onClick={() => void loadDir(cwd)}
-          >
-            <RefreshCw size={14} />
-          </button>
-          <button className="btn btn-ghost btn-icon btn-sm" title="关闭" onClick={onClose}>
-            <X size={14} />
-          </button>
-        </div>
-      </div>
-
-      <div className="breadcrumb-bar mono">
-        {crumbs.map((c, idx) => (
-          <span key={c.path} style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
-            {idx > 1 && <span style={{ color: "var(--text-muted)" }}>/</span>}
-            <button className="crumb-btn" onClick={() => void loadDir(c.path)}>
-              {c.label}
-            </button>
-          </span>
-        ))}
-      </div>
-
-      <div style={{ padding: "8px 12px 4px", display: "flex", flexDirection: "column", gap: 6 }}>
-        <input
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          placeholder="筛选"
-          style={{
-            width: "100%",
-            height: 30,
-            padding: "0 10px",
-            borderRadius: 7,
-            border: "1px solid var(--border)",
-            background: "var(--bg-canvas)",
-            outline: "none",
-            fontSize: 13,
-          }}
-        />
-        {newFolderOpen && (
-          <div style={{ display: "flex", gap: 6 }}>
-            <input
-              autoFocus
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              placeholder="目录名"
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void handleCreateFolder();
-                if (e.key === "Escape") setNewFolderOpen(false);
-              }}
-              style={{
-                flex: 1,
-                height: 30,
-                padding: "0 9px",
-                borderRadius: 7,
-                border: "1px solid var(--accent)",
-                background: "var(--bg-canvas)",
-                outline: "none",
-                fontSize: 13,
-              }}
-            />
-            <button className="btn btn-primary btn-sm" onClick={() => void handleCreateFolder()}>
-              创建
-            </button>
-          </div>
-        )}
-        {renaming && (
-          <div style={{ display: "flex", gap: 6 }}>
-            <input
-              autoFocus
-              value={renameTarget}
-              onChange={(e) => setRenameTarget(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void handleRenameSubmit();
-                if (e.key === "Escape") setRenaming(null);
-              }}
-              style={{
-                flex: 1,
-                height: 30,
-                padding: "0 9px",
-                borderRadius: 7,
-                border: "1px solid var(--accent)",
-                background: "var(--bg-canvas)",
-                outline: "none",
-                fontSize: 13,
-              }}
-            />
-            <button className="btn btn-primary btn-sm" onClick={() => void handleRenameSubmit()}>
-              确定
-            </button>
-          </div>
-        )}
-      </div>
-
-      <div className="drawer-scroll">
+    <>
+      <DrawerShell
+        title="SFTP"
+        testId="sftp-drawer"
+        onClose={onClose}
+        actions={
+          <>
+            <Button
+              variant="ghost"
+              size="icon"
+              title="上一级"
+              onClick={() => void loadDir(parentRemote(cwd))}
+            >
+              <ArrowUp size={14} />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              title="新建目录"
+              onClick={() => setNewFolderOpen((v) => !v)}
+            >
+              <FolderPlus size={14} />
+            </Button>
+            <Button variant="ghost" size="icon" title="上传" onClick={() => void handleUpload()}>
+              <Upload size={14} />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              title={showHidden ? "隐藏点文件" : "显示隐藏文件"}
+              onClick={() => setShowHidden((v) => !v)}
+            >
+              {showHidden ? <Eye size={14} /> : <EyeOff size={14} />}
+            </Button>
+            <Button variant="ghost" size="icon" title="刷新" onClick={() => void loadDir(cwd)}>
+              <RefreshCw size={14} />
+            </Button>
+          </>
+        }
+        subHeader={
+          <>
+            <div className="breadcrumb-bar mono">
+              {crumbs.map((c, idx) => (
+                <span key={c.path} style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+                  {idx > 1 && <span style={{ color: "var(--text-muted)" }}>/</span>}
+                  <button type="button" className="crumb-btn" onClick={() => void loadDir(c.path)}>
+                    {c.label}
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div style={{ padding: "8px 12px 4px", display: "flex", flexDirection: "column", gap: 6 }}>
+              <TextInput
+                leadingIcon={<Search size={13} />}
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                placeholder="筛选"
+              />
+              {newFolderOpen && (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <TextInput
+                    autoFocus
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    placeholder="目录名"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleCreateFolder();
+                      if (e.key === "Escape") setNewFolderOpen(false);
+                    }}
+                  />
+                  <Button variant="primary" size="sm" onClick={() => void handleCreateFolder()}>
+                    创建
+                  </Button>
+                </div>
+              )}
+              {renaming && (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <TextInput
+                    autoFocus
+                    value={renameTarget}
+                    onChange={(e) => setRenameTarget(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleRenameSubmit();
+                      if (e.key === "Escape") setRenaming(null);
+                    }}
+                  />
+                  <Button variant="primary" size="sm" onClick={() => void handleRenameSubmit()}>
+                    确定
+                  </Button>
+                </div>
+              )}
+            </div>
+          </>
+        }
+        footer={
+          progress && !progress.done ? (
+            <div className="progress-strip">
+              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <span>
+                  {progress.direction === "upload" ? "上传" : "下载"} · {progress.file_name}
+                </span>
+                <span className="mono">{pct}%</span>
+              </div>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${pct}%` }} />
+              </div>
+            </div>
+          ) : undefined
+        }
+      >
         {loading && entries.length === 0 ? (
           <div style={{ padding: 20, textAlign: "center", color: "var(--text-muted)" }}>
             加载中
@@ -356,16 +338,18 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
                 {!entry.is_dir && <span className="sftp-meta mono">{formatSize(entry.size)}</span>}
                 <div className="sftp-row-actions" onClick={(e) => e.stopPropagation()}>
                   {!entry.is_dir && (
-                    <button
-                      className="btn btn-ghost btn-icon btn-sm"
+                    <Button
+                      variant="ghost"
+                      size="icon"
                       title="下载"
                       onClick={() => void handleDownload(entry)}
                     >
                       <Download size={13} />
-                    </button>
+                    </Button>
                   )}
-                  <button
-                    className="btn btn-ghost btn-icon btn-sm"
+                  <Button
+                    variant="ghost"
+                    size="icon"
                     title="重命名"
                     onClick={() => {
                       setRenaming(entry);
@@ -373,75 +357,53 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
                     }}
                   >
                     <Pencil size={13} />
-                  </button>
-                  <button
-                    className="btn btn-ghost btn-icon btn-sm"
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
                     title="删除"
                     onClick={() => void handleDelete(entry)}
                   >
                     <Trash2 size={13} />
-                  </button>
+                  </Button>
                 </div>
               </div>
             ))}
           </div>
         )}
-      </div>
-
-      {progress && !progress.done && (
-        <div className="progress-strip">
-          <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <span>
-              {progress.direction === "upload" ? "上传" : "下载"} · {progress.file_name}
-            </span>
-            <span className="mono">{pct}%</span>
-          </div>
-          <div className="progress-track">
-            <div className="progress-fill" style={{ width: `${pct}%` }} />
-          </div>
-        </div>
-      )}
+      </DrawerShell>
 
       {editorFile && (
-        <div className="modal-backdrop" onClick={() => setEditorFile(null)}>
-          <div
-            className="modal-card wide"
-            data-testid="remote-editor-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-header">
-              <span className="mono">{editorFile.path}</span>
-              <div style={{ display: "flex", gap: 6 }}>
-                <button
-                  className="btn btn-primary btn-sm"
-                  disabled={savingEditor}
-                  onClick={() => void handleSaveEditor()}
-                >
-                  <Save size={13} />
-                  {savingEditor ? "保存中" : savedFlag ? "已保存" : "保存"}
-                </button>
-                <button
-                  className="btn btn-ghost btn-icon btn-sm"
-                  onClick={() => setEditorFile(null)}
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
-            <textarea
-              className="editor-textarea mono"
-              value={editorFile.content}
-              onChange={(e) => setEditorFile({ ...editorFile, content: e.target.value })}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-                  e.preventDefault();
-                  void handleSaveEditor();
-                }
-              }}
-            />
-          </div>
-        </div>
+        <Dialog
+          size="lg"
+          onClose={() => setEditorFile(null)}
+          title={<span className="mono">{editorFile.path}</span>}
+          testId="remote-editor-modal"
+          headerRight={
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={savingEditor}
+              onClick={() => void handleSaveEditor()}
+            >
+              <Save size={13} />
+              {savingEditor ? "保存中" : savedFlag ? "已保存" : "保存"}
+            </Button>
+          }
+        >
+          <textarea
+            className="editor-textarea mono"
+            value={editorFile.content}
+            onChange={(e) => setEditorFile({ ...editorFile, content: e.target.value })}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                e.preventDefault();
+                void handleSaveEditor();
+              }
+            }}
+          />
+        </Dialog>
       )}
-    </aside>
+    </>
   );
 }

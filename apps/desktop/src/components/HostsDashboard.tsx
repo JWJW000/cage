@@ -1,5 +1,7 @@
 import {
+  FileCode2,
   FolderOpen,
+  Layers,
   Pencil,
   Plus,
   Search,
@@ -10,6 +12,7 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { HostProfile } from "../types";
+import { ACCENT_COLORS, Button, EmptyState, TextInput } from "./ui";
 
 interface HostsDashboardProps {
   vaultHosts: HostProfile[];
@@ -18,19 +21,11 @@ interface HostsDashboardProps {
   onQuickConnect: (spec: string) => Promise<void>;
   onConnectHost: (host: HostProfile, openTool?: "sftp") => Promise<void>;
   onOpenLocalShell: () => Promise<void>;
-  onNewHost: () => void;
+  onNewHost: (defaultTarget: "vault" | "ssh_config") => void;
   onEditHost: (host: HostProfile) => void;
-  onDeleteHost: (host: HostProfile) => Promise<void>;
+  onRequestDeleteHost: (host: HostProfile) => void;
+  onOpenRawSshConfig: () => void;
 }
-
-const COLOR_MAP: Record<string, string> = {
-  blue: "#4c8bf5",
-  green: "#34c77b",
-  amber: "#e6a23c",
-  red: "#ef5f5f",
-  purple: "#a78bfa",
-  cyan: "#38bdf8",
-};
 
 export function HostsDashboard({
   vaultHosts,
@@ -41,7 +36,8 @@ export function HostsDashboard({
   onOpenLocalShell,
   onNewHost,
   onEditHost,
-  onDeleteHost,
+  onRequestDeleteHost,
+  onOpenRawSshConfig,
 }: HostsDashboardProps) {
   const [quickSpec, setQuickSpec] = useState("");
   const [search, setSearch] = useState("");
@@ -53,15 +49,11 @@ export function HostsDashboard({
   );
 
   const navGroups = useMemo(() => {
-    const items: Array<{ label: string; count: number }> = [
-      { label: "全部", count: allHosts.length },
+    const items: Array<{ label: string; count: number; kind: "all" | "vault" | "ssh_config" | "custom" }> = [
+      { label: "全部", count: allHosts.length, kind: "all" },
+      { label: "已保存", count: vaultHosts.length, kind: "vault" },
+      { label: "SSH Config", count: sshConfigHosts.length, kind: "ssh_config" },
     ];
-    if (vaultHosts.length > 0) {
-      items.push({ label: "已保存", count: vaultHosts.length });
-    }
-    if (sshConfigHosts.length > 0) {
-      items.push({ label: "SSH Config", count: sshConfigHosts.length });
-    }
     const customCounts = new Map<string, number>();
     for (const h of vaultHosts) {
       if (h.group && h.group !== "默认" && h.group !== "SSH Config") {
@@ -69,7 +61,7 @@ export function HostsDashboard({
       }
     }
     for (const g of Array.from(customCounts.keys()).sort()) {
-      items.push({ label: g, count: customCounts.get(g) ?? 0 });
+      items.push({ label: g, count: customCounts.get(g) ?? 0, kind: "custom" });
     }
     return items;
   }, [allHosts.length, vaultHosts, sshConfigHosts]);
@@ -102,6 +94,8 @@ export function HostsDashboard({
     void onQuickConnect(trimmed);
   };
 
+  const defaultCreateTarget = selectedGroup === "SSH Config" ? "ssh_config" : "vault";
+
   return (
     <div className="hosts-layout" data-testid="hosts-dashboard">
       <aside className="hosts-sidebar">
@@ -109,34 +103,45 @@ export function HostsDashboard({
           {navGroups.map((g) => (
             <button
               key={g.label}
+              type="button"
+              data-testid={`sidebar-group-${g.label}`}
               className={`nav-item${selectedGroup === g.label ? " active" : ""}`}
               onClick={() => setSelectedGroup(g.label)}
             >
-              <span>{g.label}</span>
+              <span className="nav-item-label">
+                {g.kind === "ssh_config" ? (
+                  <FileCode2 size={14} />
+                ) : g.kind === "all" ? (
+                  <Layers size={14} />
+                ) : (
+                  <Server size={14} />
+                )}
+                <span>{g.label}</span>
+              </span>
               <span className="nav-count mono">{g.count}</span>
             </button>
           ))}
         </nav>
 
         <div className="sidebar-foot">
-          <button
-            className="btn btn-primary"
+          <Button
+            variant="primary"
             style={{ width: "100%" }}
             data-testid="new-host-btn"
-            onClick={onNewHost}
+            onClick={() => onNewHost(defaultCreateTarget)}
           >
             <Plus size={14} />
             新建主机
-          </button>
-          <button
-            className="btn"
+          </Button>
+          <Button
+            variant="secondary"
             style={{ width: "100%" }}
             data-testid="open-local-shell-btn"
             onClick={() => void onOpenLocalShell()}
           >
             <Terminal size={14} />
             本地终端
-          </button>
+          </Button>
         </div>
       </aside>
 
@@ -154,44 +159,57 @@ export function HostsDashboard({
                 if (e.key === "Enter") submitQuick();
               }}
             />
-            <button
-              className="btn btn-primary btn-sm"
+            <Button
+              variant="primary"
+              size="sm"
               disabled={!quickSpec.trim() || connectingId === "__quick__"}
               onClick={submitQuick}
             >
               {connectingId === "__quick__" ? "连接中" : "连接"}
-            </button>
+            </Button>
           </div>
 
           <div className="hosts-header-row">
             <span className="section-heading">{selectedGroup}</span>
-            <div className="search-box">
-              <Search size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
-              <input
+            <div className="hosts-header-right">
+              {selectedGroup === "SSH Config" && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="edit-raw-ssh-config-btn"
+                  onClick={onOpenRawSshConfig}
+                >
+                  <FileCode2 size={13} />
+                  编辑源码
+                </Button>
+              )}
+              <TextInput
+                leadingIcon={<Search size={14} />}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="搜索"
+                style={{ width: 210 }}
               />
             </div>
           </div>
 
           {filtered.length === 0 ? (
-            <div className="empty-state">
-              <Server size={28} style={{ color: "var(--text-muted)" }} />
-              <div style={{ fontWeight: 600, fontSize: 15 }}>
-                {allHosts.length === 0 ? "暂无主机" : "无匹配主机"}
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button className="btn btn-primary" onClick={onNewHost}>
-                  <Plus size={14} />
-                  新建主机
-                </button>
-                <button className="btn" onClick={() => void onOpenLocalShell()}>
-                  <Terminal size={14} />
-                  本地终端
-                </button>
-              </div>
-            </div>
+            <EmptyState
+              icon={<Server size={28} />}
+              title={allHosts.length === 0 ? "暂无主机" : "无匹配主机"}
+              actions={
+                <>
+                  <Button variant="primary" onClick={() => onNewHost(defaultCreateTarget)}>
+                    <Plus size={14} />
+                    新建主机
+                  </Button>
+                  <Button variant="secondary" onClick={() => void onOpenLocalShell()}>
+                    <Terminal size={14} />
+                    本地终端
+                  </Button>
+                </>
+              }
+            />
           ) : (
             <div className="host-list">
               {filtered.map((host) => {
@@ -203,22 +221,24 @@ export function HostsDashboard({
                     data-testid={`host-card-${host.name}`}
                     onDoubleClick={() => void onConnectHost(host)}
                   >
-                    <div className="host-row-left">
+                    <div className="host-name-cell">
                       <span
                         className="host-dot"
-                        style={{ background: COLOR_MAP[host.color] ?? COLOR_MAP.blue }}
+                        style={{ background: ACCENT_COLORS[host.color] ?? ACCENT_COLORS.blue }}
                       />
                       <span className="host-name">{host.name}</span>
-                      <span className="host-endpoint mono">
-                        {host.username}@{host.hostname}
-                        {host.port !== 22 ? `:${host.port}` : ""}
-                      </span>
+                    </div>
+
+                    <div className="host-endpoint mono">
+                      {host.username}@{host.hostname}
+                      {host.port !== 22 ? `:${host.port}` : ""}
                     </div>
 
                     <div className="host-row-right">
                       <div className="host-row-tools">
-                        <button
-                          className="btn btn-ghost btn-icon btn-sm"
+                        <Button
+                          variant="ghost"
+                          size="icon"
                           title="SFTP"
                           disabled={isBusy}
                           onClick={(e) => {
@@ -227,34 +247,35 @@ export function HostsDashboard({
                           }}
                         >
                           <FolderOpen size={14} />
-                        </button>
-                        {host.source === "vault" && (
-                          <>
-                            <button
-                              className="btn btn-ghost btn-icon btn-sm"
-                              title="编辑"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onEditHost(host);
-                              }}
-                            >
-                              <Pencil size={13} />
-                            </button>
-                            <button
-                              className="btn btn-ghost btn-icon btn-sm"
-                              title="删除"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void onDeleteHost(host);
-                              }}
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          </>
-                        )}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title="编辑"
+                          data-testid={`edit-host-${host.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onEditHost(host);
+                          }}
+                        >
+                          <Pencil size={13} />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title="删除"
+                          data-testid={`delete-host-${host.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRequestDeleteHost(host);
+                          }}
+                        >
+                          <Trash2 size={13} />
+                        </Button>
                       </div>
-                      <button
-                        className="host-connect-btn"
+                      <Button
+                        variant="secondary"
+                        size="sm"
                         disabled={isBusy}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -262,7 +283,7 @@ export function HostsDashboard({
                         }}
                       >
                         {isBusy ? "连接中" : "连接"}
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 );

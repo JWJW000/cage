@@ -1,7 +1,8 @@
-import { CornerDownLeft, Play, Plus, Trash2, X } from "lucide-react";
+import { CornerDownLeft, Play, Plus, Search, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { deleteSnippet, upsertSnippet } from "../api";
 import type { CommandSnippet } from "../types";
+import { Button, DrawerShell, Field, TextInput } from "./ui";
 
 interface SnippetsDrawerProps {
   snippets: CommandSnippet[];
@@ -62,114 +63,102 @@ export function SnippetsDrawer({
   };
 
   return (
-    <aside className="tool-drawer" data-testid="snippets-drawer">
-      <div className="drawer-header">
-        <span className="drawer-title">命令片段</span>
-        <div style={{ display: "flex", gap: 4 }}>
-          <button className="btn btn-primary btn-sm" onClick={() => setCreating((v) => !v)}>
-            <Plus size={13} />
-            新建
-          </button>
-          <button className="btn btn-ghost btn-icon btn-sm" title="关闭" onClick={onClose}>
-            <X size={14} />
-          </button>
-        </div>
-      </div>
-
-      <div style={{ padding: "8px 12px 6px", display: "flex", flexDirection: "column", gap: 8 }}>
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜索"
-          style={{
-            width: "100%",
-            height: 30,
-            padding: "0 10px",
-            borderRadius: 7,
-            border: "1px solid var(--border)",
-            background: "var(--bg-canvas)",
-            outline: "none",
-            fontSize: 13,
-          }}
-        />
-        <div className="pill-group">
-          {groups.map((g) => (
-            <button
-              key={g}
-              className={`pill${group === g ? " active" : ""}`}
-              onClick={() => setGroup(g)}
-            >
-              {g}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="drawer-scroll">
-        {creating && (
-          <div className="item-card" style={{ marginBottom: 12 }}>
-            <div className="form-grid">
-              <div className="field">
-                <label>名称</label>
-                <input value={name} onChange={(e) => setName(e.target.value)} />
-              </div>
-              <div className="field">
-                <label>分组</label>
-                <input value={newGroup} onChange={(e) => setNewGroup(e.target.value)} />
-              </div>
-              <div className="field full">
-                <label>命令</label>
-                <textarea
-                  rows={2}
-                  className="mono"
-                  value={command}
-                  onChange={(e) => setCommand(e.target.value)}
-                />
-              </div>
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-              <button className="btn btn-sm" onClick={() => setCreating(false)}>
-                取消
+    <DrawerShell
+      title="命令片段"
+      testId="snippets-drawer"
+      onClose={onClose}
+      actions={
+        <Button variant="primary" size="sm" onClick={() => setCreating((v) => !v)}>
+          <Plus size={13} />
+          新建
+        </Button>
+      }
+      subHeader={
+        <div style={{ padding: "8px 12px 6px", display: "flex", flexDirection: "column", gap: 8 }}>
+          <TextInput
+            leadingIcon={<Search size={13} />}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索"
+          />
+          <div className="pill-group">
+            {groups.map((g) => (
+              <button
+                key={g}
+                type="button"
+                className={`pill${group === g ? " active" : ""}`}
+                onClick={() => setGroup(g)}
+              >
+                {g}
               </button>
-              <button className="btn btn-primary btn-sm" onClick={() => void handleSave()}>
-                保存
-              </button>
+            ))}
+          </div>
+        </div>
+      }
+    >
+      {creating && (
+        <div className="item-card" style={{ marginBottom: 12 }}>
+          <div className="form-grid">
+            <Field label="名称">
+              <TextInput value={name} onChange={(e) => setName(e.target.value)} />
+            </Field>
+            <Field label="分组">
+              <TextInput value={newGroup} onChange={(e) => setNewGroup(e.target.value)} />
+            </Field>
+            <Field label="命令" full>
+              <textarea
+                rows={2}
+                className="ui-textarea mono"
+                value={command}
+                onChange={(e) => setCommand(e.target.value)}
+              />
+            </Field>
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+            <Button variant="secondary" size="sm" onClick={() => setCreating(false)}>
+              取消
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => void handleSave()}>
+              保存
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {filtered.map((snip) => (
+        <div key={snip.id} className="item-card">
+          <div className="item-card-row">
+            <span style={{ fontWeight: 600 }}>{snip.name}</span>
+            <div style={{ display: "flex", gap: 4 }}>
+              <Button
+                variant="ghost"
+                size="icon"
+                title="填入"
+                onClick={() => onRunSnippet(snip.command, false)}
+              >
+                <CornerDownLeft size={13} />
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => onRunSnippet(snip.command, true)}
+              >
+                <Play size={12} />
+                执行
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                title="删除"
+                onClick={() => void deleteSnippet(snip.id).then(onRefresh)}
+              >
+                <Trash2 size={13} />
+              </Button>
             </div>
           </div>
-        )}
-
-        {filtered.map((snip) => (
-          <div key={snip.id} className="item-card">
-            <div className="item-card-row">
-              <span style={{ fontWeight: 600 }}>{snip.name}</span>
-              <div style={{ display: "flex", gap: 4 }}>
-                <button
-                  className="btn btn-ghost btn-icon btn-sm"
-                  title="填入"
-                  onClick={() => onRunSnippet(snip.command, false)}
-                >
-                  <CornerDownLeft size={13} />
-                </button>
-                <button
-                  className="btn btn-primary btn-sm"
-                  onClick={() => onRunSnippet(snip.command, true)}
-                >
-                  <Play size={12} />
-                  执行
-                </button>
-                <button
-                  className="btn btn-ghost btn-icon btn-sm"
-                  title="删除"
-                  onClick={() => void deleteSnippet(snip.id).then(onRefresh)}
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            </div>
-            <div className="snippet-cmd mono">{snip.command}</div>
-          </div>
-        ))}
-      </div>
-    </aside>
+          <div className="snippet-cmd mono">{snip.command}</div>
+        </div>
+      ))}
+    </DrawerShell>
   );
 }

@@ -206,11 +206,16 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("quick-connect-palette").wait_for(state="visible")
             page.keyboard.press("Escape")
 
-            # 9. Switch to Light theme via Settings segmented control
+            # 9. Switch to Light theme via Settings segmented control & verify Update checker UI
             page.get_by_test_id("open-settings-btn").click()
             page.get_by_test_id("settings-modal").wait_for(state="visible")
-            page.wait_for_timeout(180)
-            self._snap(page, "05_settings_dark")
+            page.get_by_test_id("settings-tab-updates").click()
+            page.get_by_test_id("check-updates-btn").click()
+            page.get_by_test_id("update-available-card").wait_for(state="visible")
+            self.assertIn("0.2.0", page.get_by_test_id("update-available-card").inner_text())
+            page.wait_for_timeout(160)
+            self._snap(page, "05_settings_updates_dark")
+            page.get_by_test_id("settings-tab-appearance").click()
             page.get_by_test_id("settings-theme-segment").get_by_role("tab", name="浅色").click()
             page.get_by_test_id("settings-modal").get_by_role("button", name="完成").click()
             page.wait_for_timeout(200)

@@ -133,6 +133,8 @@ pub struct BastionSettings {
     pub keepalive_secs: u64,
     pub strict_host_key: bool,
     pub telemetry_enabled: bool,
+    #[serde(default)]
+    pub auto_check_updates: bool,
 }
 
 impl Default for BastionSettings {
@@ -149,6 +151,7 @@ impl Default for BastionSettings {
             keepalive_secs: 20,
             strict_host_key: true,
             telemetry_enabled: true,
+            auto_check_updates: false,
         }
     }
 }

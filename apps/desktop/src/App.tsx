@@ -13,16 +13,20 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  checkForUpdates,
   connectSsh,
   deleteHost,
   deleteSshConfigHost,
   disconnectSession,
+  getAppVersion,
   getBootstrap,
+  installPendingUpdate,
   listActiveTunnels,
   openLocalShell,
   pollServerTelemetry,
   saveSettings,
   subscribeTerminalEvents,
+  subscribeUpdateProgress,
   terminalWrite,
   upsertHost,
   upsertSshConfigHost,
@@ -52,6 +56,8 @@ import {
   type SessionSummary,
   type SftpTransferProgress,
   type StructuredIpcError,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
   type WorkspaceBootstrap,
 } from "./types";
 
@@ -134,6 +140,13 @@ export function App() {
   const [hostKeyFlow, setHostKeyFlow] = useState<PendingConnectFlow | null>(null);
   const [authFlow, setAuthFlow] = useState<PendingConnectFlow | null>(null);
   const [errorToast, setErrorToast] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const autoCheckedRef = useRef(false);
 
   const controllersRef = useRef<Map<string, TerminalController>>(new Map());
   const connectReqsRef = useRef<Map<string, ConnectRequest>>(new Map());
@@ -173,7 +186,63 @@ export function App() {
 
   useEffect(() => {
     void refreshBootstrap();
+    void getAppVersion().then(setAppVersion).catch(() => {});
   }, [refreshBootstrap]);
+
+  const handleCheckUpdates = useCallback(async (silent = false) => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const res = await checkForUpdates();
+      setUpdateInfo(res);
+    } catch (err) {
+      if (!silent) {
+        setUpdateError(parseIpcError(err).message);
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    setUpdateProgress({ phase: "downloading", downloaded_bytes: 0, total_bytes: null });
+    try {
+      await installPendingUpdate();
+    } catch (err) {
+      setUpdateError(parseIpcError(err).message);
+      setInstallingUpdate(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    void subscribeUpdateProgress((evt) => {
+      setUpdateProgress(evt);
+      if (evt.phase === "error") {
+        setInstallingUpdate(false);
+        if (evt.message) setUpdateError(evt.message);
+      } else if (evt.phase === "ready") {
+        setInstallingUpdate(false);
+      }
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => {
+      cleanup?.();
+    };
+  }, []);
+
+  // Strictly opt-in startup check: zero outbound calls unless user enables auto_check_updates
+  useEffect(() => {
+    if (!boot?.settings.auto_check_updates || autoCheckedRef.current) return;
+    autoCheckedRef.current = true;
+    const timer = window.setTimeout(() => {
+      void handleCheckUpdates(true);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [boot?.settings.auto_check_updates, handleCheckUpdates]);
 
   useEffect(() => {
     const theme = boot?.settings.theme === "light" ? "light" : "dark";
@@ -592,15 +661,22 @@ export function App() {
           >
             <Search size={14} />
           </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            data-testid="open-settings-btn"
-            title="偏好设置 (⌘,)"
-            onClick={() => setSettingsOpen(true)}
-          >
-            <Settings size={14} />
-          </Button>
+          <span className="settings-btn-wrap">
+            <Button
+              variant="ghost"
+              size="icon"
+              data-testid="open-settings-btn"
+              title={
+                updateInfo?.available && updateInfo.version
+                  ? `偏好设置 · 新版本 v${updateInfo.version}`
+                  : "偏好设置 (⌘,)"
+              }
+              onClick={() => setSettingsOpen(true)}
+            >
+              <Settings size={14} />
+            </Button>
+            {updateInfo?.available && <span className="update-dot" />}
+          </span>
         </div>
       </header>
 
@@ -1002,6 +1078,14 @@ export function App() {
           settings={boot.settings}
           localKeys={boot.local_keys}
           sshAgentAvailable={boot.ssh_agent_available}
+          appVersion={appVersion}
+          updateInfo={updateInfo}
+          updateProgress={updateProgress}
+          checkingUpdate={checkingUpdate}
+          installingUpdate={installingUpdate}
+          updateError={updateError}
+          onCheckUpdates={() => handleCheckUpdates(false)}
+          onInstallUpdate={handleInstallUpdate}
           onSave={handleSaveSettings}
           onKeysChanged={refreshBootstrap}
           onNotify={notify}

@@ -17,6 +17,8 @@ import type {
   TerminalExitEvent,
   TerminalOutputChunk,
   TunnelSpec,
+  UpdateCheckResult,
+  UpdateProgressEvent,
   WorkspaceBootstrap,
 } from "./types";
 
@@ -54,6 +56,7 @@ export function decodeBase64Bytes(b64: string): Uint8Array {
 
 const demoTermListeners = new Set<(chunk: TerminalOutputChunk) => void>();
 const demoExitListeners = new Set<(evt: TerminalExitEvent) => void>();
+const demoUpdateListeners = new Set<(evt: UpdateProgressEvent) => void>();
 
 demoBackend.onTermData = (sessionId, text) => {
   const chunk: TerminalOutputChunk = {
@@ -406,6 +409,45 @@ export async function openLocalUrl(port: number): Promise<void> {
     return;
   }
   return invoke("open_local_url", { port });
+}
+
+export async function getAppVersion(): Promise<string> {
+  if (!isTauriRuntime()) return "0.1.0";
+  return invoke<string>("get_app_version");
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    return demoBackend.checkForUpdates();
+  }
+  return invoke<UpdateCheckResult>("check_for_updates");
+}
+
+export async function installPendingUpdate(): Promise<void> {
+  if (!isTauriRuntime()) {
+    await demoBackend.installPendingUpdate((evt) => {
+      for (const cb of demoUpdateListeners) cb(evt);
+    });
+    return;
+  }
+  return invoke("install_pending_update");
+}
+
+export async function subscribeUpdateProgress(
+  onProgress: (evt: UpdateProgressEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    demoUpdateListeners.add(onProgress);
+    return () => {
+      demoUpdateListeners.delete(onProgress);
+    };
+  }
+  const un = await listen<UpdateProgressEvent>("bastion://update-progress", (e) =>
+    onProgress(e.payload),
+  );
+  return () => {
+    un();
+  };
 }
 
 export async function subscribeTerminalEvents(

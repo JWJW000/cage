@@ -90,6 +90,22 @@ export interface BastionSettings {
   cursor_style: "bar" | "block" | "underline" | string;
   strict_host_key: boolean;
   default_keepalive_secs: number;
+  auto_check_updates?: boolean;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  available: boolean;
+  version?: string | null;
+  date?: string | null;
+  notes?: string | null;
+}
+
+export interface UpdateProgressEvent {
+  phase: "downloading" | "verifying" | "installing" | "ready" | "error" | string;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  message?: string | null;
 }
 
 export interface WorkspaceBootstrap {

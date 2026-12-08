@@ -12,6 +12,8 @@ import type {
   SshConfigHostInput,
   SshConfigRawDoc,
   TunnelSpec,
+  UpdateCheckResult,
+  UpdateProgressEvent,
   WorkspaceBootstrap,
 } from "./types";
 
@@ -274,6 +276,7 @@ export class DemoBackend {
     cursor_style: "bar",
     strict_host_key: true,
     default_keepalive_secs: 20,
+    auto_check_updates: false,
   };
   sessions: Map<string, SessionSummary> = new Map();
   activeTunnels: Map<string, ActiveTunnelInfo> = new Map();
@@ -327,6 +330,27 @@ export class DemoBackend {
     const prev = this.localKeys.length;
     this.localKeys = this.localKeys.filter((k) => !(k.managed && k.path === path));
     return this.localKeys.length !== prev;
+  }
+
+  checkForUpdates(): UpdateCheckResult {
+    return {
+      current_version: "0.1.0",
+      available: true,
+      version: "0.2.0",
+      date: new Date().toISOString(),
+      notes: "优化终端输入与退格响应流畅度；新增应用内签名自动更新。",
+    };
+  }
+
+  async installPendingUpdate(onProgress: (evt: UpdateProgressEvent) => void): Promise<void> {
+    const total = 12_400_000;
+    onProgress({ phase: "downloading", downloaded_bytes: 0, total_bytes: total });
+    await new Promise((r) => setTimeout(r, 80));
+    onProgress({ phase: "downloading", downloaded_bytes: Math.floor(total * 0.6), total_bytes: total });
+    await new Promise((r) => setTimeout(r, 80));
+    onProgress({ phase: "installing", downloaded_bytes: total, total_bytes: total });
+    await new Promise((r) => setTimeout(r, 60));
+    onProgress({ phase: "ready", downloaded_bytes: total, total_bytes: total });
   }
 
   connectSsh(req: ConnectRequest): SessionSummary {

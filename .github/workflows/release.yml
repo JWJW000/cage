@@ -94,11 +94,17 @@ jobs:
         working-directory: apps/desktop
         env:
           BASTION_CLI_BIN: ${{ github.workspace }}/target/aarch64-apple-darwin/release/bastion
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm tauri build --bundles app
-      - name: Package macOS .dmg & .app.tar.gz
+      - name: Package macOS .dmg, signed .app.tar.gz & updater latest.json
+        env:
+          REPO_SLUG: ${{ github.repository }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          APP="apps/desktop/src-tauri/target/release/bundle/macos/Bastion.app"
+          VER="${TAG#v}"
+          MACOS_DIR="apps/desktop/src-tauri/target/release/bundle/macos"
+          APP="${MACOS_DIR}/Bastion.app"
           test -d "$APP"
           test -x "$APP/Contents/MacOS/bastion"
           "$APP/Contents/MacOS/bastion" --version
@@ -108,7 +114,34 @@ jobs:
           cp -R "$APP" dmg-stage/Bastion.app
           ln -s /Applications dmg-stage/Applications
           hdiutil create -volname "Bastion ${TAG}" -srcfolder dmg-stage -ov -format UDZO "$DMG"
-          tar -czf "$TAR" -C "apps/desktop/src-tauri/target/release/bundle/macos" Bastion.app
+          if [ -f "${MACOS_DIR}/Bastion.app.tar.gz" ] && [ -f "${MACOS_DIR}/Bastion.app.tar.gz.sig" ]; then
+            # Preserve exact Tauri-signed tarball so Minisign verification succeeds byte-for-byte
+            cp "${MACOS_DIR}/Bastion.app.tar.gz" "$TAR"
+            cp "${MACOS_DIR}/Bastion.app.tar.gz.sig" "${TAR}.sig"
+            PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            SIG="$(cat "${TAR}.sig")"
+            URL="https://github.com/${REPO_SLUG}/releases/download/${TAG}/${TAR}"
+            python3 - "$VER" "$PUB_DATE" "$SIG" "$URL" <<'PY'
+          import json, sys
+          ver, pub_date, sig, url = sys.argv[1:5]
+          manifest = {
+              "version": ver,
+              "notes": f"Bastion v{ver}",
+              "pub_date": pub_date,
+              "platforms": {
+                  "darwin-aarch64": {
+                      "signature": sig.strip(),
+                      "url": url,
+                  }
+              },
+          }
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+          else
+            tar -czf "$TAR" -C "$MACOS_DIR" Bastion.app
+          fi
           shasum -a 256 "$DMG" > "${DMG}.sha256"
           shasum -a 256 "$TAR" > "${TAR}.sha256"
       - name: Upload macOS CLI & Desktop assets to GitHub Release
@@ -123,6 +156,8 @@ jobs:
             Bastion-${{ github.ref_name }}-macos-arm64.dmg.sha256
             Bastion-${{ github.ref_name }}-macos-arm64.app.tar.gz
             Bastion-${{ github.ref_name }}-macos-arm64.app.tar.gz.sha256
+            Bastion-${{ github.ref_name }}-macos-arm64.app.tar.gz.sig
+            latest.json
 
   publish-release:
     name: Publish GitHub Release

@@ -1693,6 +1693,57 @@ svg.lucide {
   font-size: 12.5px;
 }
 
+.settings-btn-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.update-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.update-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+.update-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-notes {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  max-height: 88px;
+  overflow-y: auto;
+}
+
+.update-status-line {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.update-status-line.is-error {
+  color: var(--red);
+}
+
 /* Error Toast */
 .toast {
   position: fixed;

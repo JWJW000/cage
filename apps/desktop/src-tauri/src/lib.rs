@@ -1,5 +1,6 @@
 mod commands;
 mod tray;
+mod updater;
 
 use base64::Engine as _;
 use bastion_core::local_pty::LocalPtyRegistry;
@@ -162,7 +163,10 @@ pub fn run() {
     };
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
+        .manage(updater::PendingUpdateState::default())
         .setup(move |app| {
             let handle = app.handle().clone();
             let _ = tray::setup_tray(&handle);
@@ -224,6 +228,9 @@ pub fn run() {
             commands::pick_local_save_path,
             commands::open_local_url,
             commands::reveal_in_finder,
+            updater::get_app_version,
+            updater::check_for_updates,
+            updater::install_pending_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Bastion desktop");

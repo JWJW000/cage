@@ -3,10 +3,10 @@ import {
   Code2,
   Columns2,
   FolderOpen,
+  Plus,
   Search,
   Server,
   Settings,
-  Terminal,
   Unplug,
   X,
 } from "lucide-react";
@@ -58,7 +58,20 @@ interface PendingConnectFlow {
   error: StructuredIpcError;
 }
 
-function parseQuickSpec(raw: string, defaultUser: string): { username: string; hostname: string; port: number } {
+const DEFAULT_SETTINGS: BastionSettings = {
+  theme: "dark",
+  terminal_theme: "graphite",
+  terminal_font_size: 13,
+  terminal_font_family: "JetBrains Mono, SF Mono, Menlo, monospace",
+  cursor_style: "bar",
+  strict_host_key: true,
+  default_keepalive_secs: 20,
+};
+
+function parseQuickSpec(
+  raw: string,
+  defaultUser: string,
+): { username: string; hostname: string; port: number } {
   const trimmed = raw.trim();
   const atIdx = trimmed.indexOf("@");
   const username = atIdx > 0 ? trimmed.slice(0, atIdx) : defaultUser;
@@ -101,7 +114,7 @@ export function App() {
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), isError ? 3600 : 1800);
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
@@ -205,7 +218,6 @@ export function App() {
     [sessions, activeTab],
   );
 
-  // Poll zero-agent server telemetry every 6s for active SSH session
   useEffect(() => {
     if (!activeSession || activeSession.kind !== "ssh" || exitedIds.has(activeSession.session_id)) {
       return;
@@ -220,7 +232,7 @@ export function App() {
         const tuns = await listActiveTunnels();
         if (!cancelled) setActiveTunnels(tuns);
       } catch {
-        // Silently ignore transient telemetry probe error
+        // Ignore transient probe errors
       }
     };
     void poll();
@@ -259,7 +271,8 @@ export function App() {
 
   const handleConnectHost = useCallback(
     async (host: HostProfile, openTool?: "sftp") => {
-      const policy: HostKeyPolicy = boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
+      const policy: HostKeyPolicy =
+        boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
       const req: ConnectRequest = {
         host_id: host.source === "vault" ? host.id : null,
         name: host.name,
@@ -289,7 +302,8 @@ export function App() {
         return;
       }
       const parsed = parseQuickSpec(spec, boot?.default_user ?? "root");
-      const policy: HostKeyPolicy = boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
+      const policy: HostKeyPolicy =
+        boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
       const req: ConnectRequest = {
         hostname: parsed.hostname,
         port: parsed.port,
@@ -355,13 +369,10 @@ export function App() {
     }
   }, [splitSecondId, sessions, activeTab]);
 
-  const handleSaveSettings = useCallback(
-    async (next: BastionSettings) => {
-      const saved = await saveSettings(next);
-      setBoot((prev) => (prev ? { ...prev, settings: saved } : prev));
-    },
-    [],
-  );
+  const handleSaveSettings = useCallback(async (next: BastionSettings) => {
+    const saved = await saveSettings(next);
+    setBoot((prev) => (prev ? { ...prev, settings: saved } : prev));
+  }, []);
 
   const allHosts = useMemo(
     () => [...(boot?.vault_hosts ?? []), ...(boot?.ssh_config_hosts ?? [])],
@@ -411,7 +422,7 @@ export function App() {
                 <span className="tab-label">{s.label}</span>
                 <button
                   className="tab-close"
-                  title="关闭会话"
+                  title="关闭"
                   onClick={(e) => {
                     e.stopPropagation();
                     void handleCloseSession(s.session_id);
@@ -422,25 +433,24 @@ export function App() {
               </div>
             );
           })}
+
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            title="新建本地终端 (⌘T)"
+            onClick={() => void handleOpenLocalShell()}
+          >
+            <Plus size={14} />
+          </button>
         </div>
 
         <div className="titlebar-actions">
           <button
-            className="btn btn-ghost btn-sm"
-            title="新建本地终端 (⌘T)"
-            onClick={() => void handleOpenLocalShell()}
-          >
-            <Terminal size={13} />
-            本地终端
-          </button>
-          <button
-            className="btn btn-ghost btn-sm mono"
+            className="btn btn-ghost btn-icon btn-sm"
             data-testid="open-palette-btn"
             title="快速连接 (⌘K)"
             onClick={() => setPaletteOpen(true)}
           >
-            <Search size={13} />
-            ⌘K
+            <Search size={14} />
           </button>
           <button
             className="btn btn-ghost btn-icon btn-sm"
@@ -473,7 +483,6 @@ export function App() {
             onDeleteHost={async (h) => {
               await deleteHost(h.id);
               await refreshBootstrap();
-              notify(`已删除 ${h.name}`);
             }}
           />
         )}
@@ -496,17 +505,18 @@ export function App() {
                     }`}
                   />
                   <span style={{ fontWeight: 600 }}>{activeSession.label}</span>
-                  <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                    {activeSession.kind === "local"
-                      ? "localhost"
-                      : `${activeSession.username}@${activeSession.hostname}:${activeSession.port}`}
-                  </span>
+                  {activeSession.kind === "ssh" && (
+                    <span className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                      {activeSession.username}@{activeSession.hostname}
+                      {activeSession.port !== 22 ? `:${activeSession.port}` : ""}
+                    </span>
+                  )}
                 </div>
 
                 <div className="session-toolbar-right">
                   <button
                     className="btn btn-ghost btn-sm"
-                    title="查找终端输出 (⌘F)"
+                    title="查找 (⌘F)"
                     onClick={() => controllersRef.current.get(activeSession.session_id)?.openSearch()}
                   >
                     <Search size={13} />
@@ -591,17 +601,7 @@ export function App() {
                     >
                       <TerminalPane
                         sessionId={s.session_id}
-                        settings={
-                          boot?.settings ?? {
-                            theme: "dark",
-                            terminal_theme: "graphite",
-                            terminal_font_size: 13,
-                            terminal_font_family: "JetBrains Mono, SF Mono, Menlo, monospace",
-                            cursor_style: "bar",
-                            strict_host_key: true,
-                            default_keepalive_secs: 20,
-                          }
-                        }
+                        settings={boot?.settings ?? DEFAULT_SETTINGS}
                         visible={isVis}
                         focusedSplit={Boolean(splitSecondId) && focusedPaneId === s.session_id}
                         onFocus={() => setFocusedPaneId(s.session_id)}
@@ -647,26 +647,19 @@ export function App() {
               )}
             </div>
 
-            {activeSession && activeSession.kind === "ssh" && (
+            {activeSession && activeSession.kind === "ssh" && currentTelemetry?.available && (
               <footer className="telemetry-bar mono" data-testid="telemetry-bar">
                 <span>
-                  {currentTelemetry?.available ? (
-                    <>
-                      {currentTelemetry.cpu_percent != null &&
-                        `CPU ${currentTelemetry.cpu_percent.toFixed(1)}%`}
-                      {currentTelemetry.mem_used_mb != null && currentTelemetry.mem_total_mb != null &&
-                        ` · 内存 ${(currentTelemetry.mem_used_mb / 1024).toFixed(1)} / ${(currentTelemetry.mem_total_mb / 1024).toFixed(0)} GB`}
-                      {currentTelemetry.disk_used_pct != null &&
-                        ` · 磁盘 ${currentTelemetry.disk_used_pct}%`}
-                      {currentTelemetry.load_1m && ` · 负载 ${currentTelemetry.load_1m}`}
-                      {currentTelemetry.uptime_text && ` · 运行 ${currentTelemetry.uptime_text}`}
-                    </>
-                  ) : (
-                    `${activeSession.hostname}:${activeSession.port}`
-                  )}
+                  {currentTelemetry.cpu_percent != null &&
+                    `CPU ${currentTelemetry.cpu_percent.toFixed(1)}%`}
+                  {currentTelemetry.mem_used_mb != null &&
+                    currentTelemetry.mem_total_mb != null &&
+                    ` · 内存 ${(currentTelemetry.mem_used_mb / 1024).toFixed(1)} / ${(currentTelemetry.mem_total_mb / 1024).toFixed(0)} GB`}
+                  {currentTelemetry.disk_used_pct != null &&
+                    ` · 磁盘 ${currentTelemetry.disk_used_pct}%`}
                 </span>
                 <span>
-                  {currentTelemetry ? `${currentTelemetry.rtt_ms} ms` : "已连接"}
+                  {currentTelemetry.rtt_ms} ms
                   {sessionTunnelCount > 0 ? ` · ${sessionTunnelCount} 隧道` : ""}
                 </span>
               </footer>
@@ -683,7 +676,6 @@ export function App() {
           onSave={async (host, pw, clearPw) => {
             await upsertHost(host, pw, clearPw);
             await refreshBootstrap();
-            notify(`已保存 ${host.name}`);
           }}
           onClose={() => setHostModalOpen(false)}
         />
@@ -715,7 +707,6 @@ export function App() {
       {authFlow && (
         <AuthPromptModal
           targetLabel={authFlow.req.name || `${authFlow.req.username}@${authFlow.req.hostname}`}
-          message={authFlow.error.message}
           canSaveKeychain={Boolean(authFlow.req.host_id)}
           onSubmit={(pw, passphrase, saveKc) => {
             const flow = authFlow;

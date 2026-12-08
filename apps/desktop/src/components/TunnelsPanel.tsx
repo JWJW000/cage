@@ -13,12 +13,6 @@ interface TunnelsPanelProps {
   onClose: () => void;
 }
 
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 export function TunnelsPanel({
   sessionId,
   hostId,
@@ -47,11 +41,11 @@ export function TunnelsPanel({
     const bp = Number.parseInt(bindPort, 10);
     const tp = kind === "dynamic" ? 0 : Number.parseInt(targetPort, 10);
     if (Number.isNaN(bp) || bp < 1 || bp > 65535) {
-      onNotify("本地端口范围需在 1–65535", true);
+      onNotify("无效端口", true);
       return;
     }
     if (kind !== "dynamic" && (Number.isNaN(tp) || tp < 1 || tp > 65535)) {
-      onNotify("目标端口范围需在 1–65535", true);
+      onNotify("无效目标端口", true);
       return;
     }
     const spec: TunnelSpec = {
@@ -71,7 +65,6 @@ export function TunnelsPanel({
       setCreating(false);
       setName("");
       await onRefresh();
-      onNotify(`已启动 ${saved.name}`);
     } catch (err) {
       onNotify(String(err), true);
     }
@@ -82,10 +75,8 @@ export function TunnelsPanel({
     try {
       if (activeById.has(spec.id)) {
         await stopTunnel(spec.id);
-        onNotify(`已停止 ${spec.name}`);
       } else {
         await startTunnel(sessionId, spec);
-        onNotify(`已启动 ${spec.name}`);
       }
       await onRefresh();
     } catch (err) {
@@ -106,21 +97,16 @@ export function TunnelsPanel({
   };
 
   const kindLabel = (k: string) =>
-    k === "local" ? "-L 本地" : k === "remote" ? "-R 远端" : "-D SOCKS5";
+    k === "local" ? "-L" : k === "remote" ? "-R" : "-D";
 
   return (
     <aside className="tool-drawer" data-testid="tunnels-drawer">
       <div className="drawer-header">
-        <span className="drawer-title">
-          端口转发 · {activeTunnels.filter((a) => a.session_id === sessionId).length} 运行中
-        </span>
+        <span className="drawer-title">端口转发</span>
         <div style={{ display: "flex", gap: 4 }}>
-          <button
-            className="btn btn-primary btn-sm"
-            onClick={() => setCreating((v) => !v)}
-          >
+          <button className="btn btn-primary btn-sm" onClick={() => setCreating((v) => !v)}>
             <Plus size={13} />
-            新建隧道
+            新建
           </button>
           <button className="btn btn-ghost btn-icon btn-sm" title="关闭" onClick={onClose}>
             <X size={14} />
@@ -134,20 +120,16 @@ export function TunnelsPanel({
             <div className="form-grid">
               <div className="field full">
                 <label>名称</label>
-                <input
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="PostgreSQL 主库"
-                />
+                <input value={name} onChange={(e) => setName(e.target.value)} />
               </div>
               <div className="field">
-                <label>转发方向</label>
+                <label>方向</label>
                 <select
                   value={kind}
                   onChange={(e) => setKind(e.target.value as "local" | "remote" | "dynamic")}
                 >
-                  <option value="local">本地转发 -L</option>
-                  <option value="remote">远端转发 -R</option>
+                  <option value="local">本地 -L</option>
+                  <option value="remote">远端 -R</option>
                   <option value="dynamic">SOCKS5 -D</option>
                 </select>
               </div>
@@ -181,7 +163,7 @@ export function TunnelsPanel({
               )}
             </div>
             <div className="switch-row">
-              <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>连接后自动开启</span>
+              <span>自动开启</span>
               <button
                 type="button"
                 className={`toggle${autoStart ? " on" : ""}`}
@@ -193,7 +175,7 @@ export function TunnelsPanel({
                 取消
               </button>
               <button className="btn btn-primary btn-sm" onClick={() => void handleCreate()}>
-                保存并启动
+                启动
               </button>
             </div>
           </div>
@@ -201,7 +183,7 @@ export function TunnelsPanel({
 
         {sessionTunnels.length === 0 && adHocActive.length === 0 ? (
           <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)" }}>
-            暂无端口转发规则
+            暂无隧道
           </div>
         ) : (
           <>
@@ -211,8 +193,8 @@ export function TunnelsPanel({
               return (
                 <div key={spec.id} className="item-card" data-testid={`tunnel-card-${spec.id}`}>
                   <div className="item-card-row">
-                    <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                      <span className={`badge ${isRunning ? "green" : ""}`}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <span className={`badge mono ${isRunning ? "green" : ""}`}>
                         {kindLabel(spec.kind)}
                       </span>
                       <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
@@ -235,35 +217,29 @@ export function TunnelsPanel({
                       </button>
                     </div>
                   </div>
-                  <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                    {spec.kind === "dynamic"
-                      ? `socks5://${spec.bind_host}:${active?.bind_port ?? spec.bind_port}`
-                      : `${spec.bind_host}:${active?.bind_port ?? spec.bind_port} → ${spec.target_host}:${spec.target_port}`}
+                  <div className="item-card-row">
+                    <span className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                      {spec.kind === "dynamic"
+                        ? `socks5://${spec.bind_host}:${active?.bind_port ?? spec.bind_port}`
+                        : `:${active?.bind_port ?? spec.bind_port} → ${spec.target_host}:${spec.target_port}`}
+                    </span>
+                    {active && spec.kind === "local" && (
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => void openLocalUrl(active.bind_port)}
+                      >
+                        <ExternalLink size={12} />
+                        打开
+                      </button>
+                    )}
                   </div>
-                  {active && (
-                    <div className="item-card-row" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      <span className="mono">
-                        {active.active_connections} 连接 · ↑ {formatBytes(active.bytes_up)} · ↓{" "}
-                        {formatBytes(active.bytes_down)}
-                      </span>
-                      {spec.kind === "local" && (
-                        <button
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => void openLocalUrl(active.bind_port)}
-                        >
-                          <ExternalLink size={12} />
-                          打开
-                        </button>
-                      )}
-                    </div>
-                  )}
                 </div>
               );
             })}
             {adHocActive.map((active) => (
               <div key={active.tunnel_id} className="item-card">
                 <div className="item-card-row">
-                  <span className="badge green">{kindLabel(active.kind)}</span>
+                  <span className="badge mono green">{kindLabel(active.kind)}</span>
                   <button
                     className="btn btn-sm"
                     onClick={() => void stopTunnel(active.tunnel_id).then(onRefresh)}
@@ -271,8 +247,8 @@ export function TunnelsPanel({
                     停止
                   </button>
                 </div>
-                <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                  {active.bind_host}:{active.bind_port} → {active.target_host}:{active.target_port}
+                <div className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                  :{active.bind_port} → {active.target_host}:{active.target_port}
                 </div>
               </div>
             ))}

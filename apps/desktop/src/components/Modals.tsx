@@ -85,20 +85,20 @@ export function HostModal({
                 autoFocus
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="prod-api-01"
+                placeholder="prod-api"
               />
             </div>
             <div className="field">
               <label>分组</label>
-              <input value={group} onChange={(e) => setGroup(e.target.value)} placeholder="生产环境" />
+              <input value={group} onChange={(e) => setGroup(e.target.value)} />
             </div>
             <div className="field">
-              <label>主机地址</label>
+              <label>地址</label>
               <input
                 className="mono"
                 value={hostname}
                 onChange={(e) => setHostname(e.target.value)}
-                placeholder="10.24.0.18"
+                placeholder="10.0.0.1"
               />
             </div>
             <div className="field">
@@ -106,7 +106,7 @@ export function HostModal({
               <input className="mono" value={port} onChange={(e) => setPort(e.target.value)} />
             </div>
             <div className="field">
-              <label>用户名</label>
+              <label>用户</label>
               <input
                 className="mono"
                 value={username}
@@ -114,16 +114,16 @@ export function HostModal({
               />
             </div>
             <div className="field">
-              <label>认证方式</label>
+              <label>认证</label>
               <select value={authKind} onChange={(e) => setAuthKind(e.target.value)}>
-                <option value="auto">自动探测</option>
-                <option value="key">私钥文件</option>
+                <option value="auto">自动</option>
+                <option value="key">私钥</option>
                 <option value="agent">SSH Agent</option>
                 <option value="password">密码</option>
               </select>
             </div>
             <div className="field full">
-              <label>私钥路径</label>
+              <label>私钥</label>
               <input
                 className="mono"
                 list="bastion-local-keys"
@@ -146,7 +146,7 @@ export function HostModal({
                   setPassword(e.target.value);
                   setClearPassword(false);
                 }}
-                placeholder={initial?.has_saved_password ? "已保存于钥匙串，留空保持不变" : "可选"}
+                placeholder={initial?.has_saved_password ? "••••••••" : ""}
               />
               {initial?.has_saved_password && !password && (
                 <button
@@ -155,7 +155,7 @@ export function HostModal({
                   style={{ alignSelf: "flex-start", paddingLeft: 0 }}
                   onClick={() => setClearPassword((v) => !v)}
                 >
-                  {clearPassword ? "已标记清除已存密码" : "清除已存密码"}
+                  {clearPassword ? "保留已存密码" : "清除已存密码"}
                 </button>
               )}
             </div>
@@ -165,12 +165,11 @@ export function HostModal({
                 className="mono"
                 value={proxyJump}
                 onChange={(e) => setProxyJump(e.target.value)}
-                placeholder="bastion-edge"
               />
             </div>
             <div className="field">
-              <label>标记颜色</label>
-              <div style={{ display: "flex", gap: 8, paddingTop: 6 }}>
+              <label>颜色</label>
+              <div style={{ display: "flex", gap: 8, paddingTop: 7 }}>
                 {COLORS.map((c) => (
                   <button
                     key={c}
@@ -192,7 +191,7 @@ export function HostModal({
                                 ? "#a78bfa"
                                 : c === "cyan"
                                   ? "#38bdf8"
-                                  : "#e55353",
+                                  : "#ef5f5f",
                       cursor: "pointer",
                     }}
                   />
@@ -200,12 +199,11 @@ export function HostModal({
               </div>
             </div>
             <div className="field full">
-              <label>登录后执行命令</label>
+              <label>启动命令</label>
               <input
                 className="mono"
                 value={startupCommand}
                 onChange={(e) => setStartupCommand(e.target.value)}
-                placeholder="可选，例如 cd /srv/app"
               />
             </div>
           </div>
@@ -219,7 +217,7 @@ export function HostModal({
             disabled={!hostname.trim() || saving}
             onClick={() => void handleSubmit()}
           >
-            {saving ? "保存中…" : "保存"}
+            {saving ? "保存中" : "保存"}
           </button>
         </div>
       </div>
@@ -259,28 +257,26 @@ export function HostKeyModal({
         <div className="modal-body">
           {isMismatch ? (
             <>
-              <div className="danger-banner">
-                远端主机的密钥指纹与本地记录不一致，可能存在中间人攻击或服务器重装。连接已阻止。
-              </div>
-              <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+              <div className="danger-banner">远端指纹与本地记录不一致，已阻止连接</div>
+              <div className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
                 {error.host}:{error.port} · {error.key_type}
               </div>
               <div className="field">
-                <label>本地记录指纹</label>
+                <label>本地指纹</label>
                 <div className="fingerprint-box mono">{error.expected_fingerprint}</div>
               </div>
               <div className="field">
-                <label>当前远端指纹</label>
+                <label>远端指纹</label>
                 <div className="fingerprint-box mono">{error.actual_fingerprint}</div>
               </div>
             </>
           ) : (
             <>
-              <div className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+              <div className="mono" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
                 {error.host}:{error.port} · {error.key_type}
               </div>
               <div className="field">
-                <label>SHA-256 指纹</label>
+                <label>SHA-256</label>
                 <div className="fingerprint-box mono">{error.fingerprint}</div>
               </div>
             </>
@@ -293,7 +289,7 @@ export function HostKeyModal({
           {!isMismatch && (
             <>
               <button className="btn" onClick={onAcceptOnce}>
-                仅本次允许
+                仅本次
               </button>
               <button className="btn btn-primary" onClick={onTrustAndSave}>
                 信任并连接
@@ -308,13 +304,11 @@ export function HostKeyModal({
 
 export function AuthPromptModal({
   targetLabel,
-  message,
   canSaveKeychain,
   onSubmit,
   onCancel,
 }: {
   targetLabel: string;
-  message: string;
   canSaveKeychain: boolean;
   onSubmit: (password: string, passphrase: string, saveToKeychain: boolean) => void;
   onCancel: () => void;
@@ -329,18 +323,15 @@ export function AuthPromptModal({
         <div className="modal-header">
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             <KeyRound size={15} style={{ color: "var(--accent)" }} />
-            身份验证 · {targetLabel}
+            {targetLabel}
           </span>
           <button className="btn btn-ghost btn-icon btn-sm" onClick={onCancel}>
             <X size={15} />
           </button>
         </div>
         <div className="modal-body">
-          {message && (
-            <div style={{ fontSize: 12, color: "var(--amber)" }}>{message}</div>
-          )}
           <div className="field">
-            <label>登录密码</label>
+            <label>密码</label>
             <input
               autoFocus
               type="password"
@@ -357,7 +348,6 @@ export function AuthPromptModal({
               type="password"
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
-              placeholder="若私钥加密则填写"
               onKeyDown={(e) => {
                 if (e.key === "Enter") onSubmit(password, passphrase, saveKeychain);
               }}
@@ -365,7 +355,7 @@ export function AuthPromptModal({
           </div>
           {canSaveKeychain && (
             <div className="switch-row">
-              <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>保存密码到系统钥匙串</span>
+              <span>保存到钥匙串</span>
               <button
                 type="button"
                 className={`toggle${saveKeychain ? " on" : ""}`}
@@ -383,7 +373,7 @@ export function AuthPromptModal({
             disabled={!password && !passphrase}
             onClick={() => onSubmit(password, passphrase, saveKeychain)}
           >
-            继续连接
+            连接
           </button>
         </div>
       </div>
@@ -422,17 +412,15 @@ export function QuickConnectModal({
     const list: Array<{
       id: string;
       title: string;
-      meta: string;
-      badge: string;
+      right?: string;
       run: () => void;
     }> = [];
 
     if (q.includes("@") || q.includes(".")) {
       list.push({
         id: "__quick__",
-        title: `连接 ${query.trim()}`,
-        meta: "SSH 直连",
-        badge: "快速连接",
+        title: query.trim(),
+        right: "直连",
         run: () => onQuickConnect(query.trim()),
       });
     }
@@ -440,9 +428,7 @@ export function QuickConnectModal({
     if (!q || "本地终端 local shell".includes(q)) {
       list.push({
         id: "__local__",
-        title: "新建本地终端",
-        meta: "localhost",
-        badge: "终端",
+        title: "本地终端",
         run: onOpenLocalShell,
       });
     }
@@ -452,8 +438,7 @@ export function QuickConnectModal({
         list.push({
           id: `sess:${s.session_id}`,
           title: s.label,
-          meta: s.kind === "local" ? "localhost" : `${s.username}@${s.hostname}:${s.port}`,
-          badge: "活动会话",
+          right: "会话",
           run: () => onSelectSession(s.session_id),
         });
       }
@@ -469,8 +454,7 @@ export function QuickConnectModal({
         list.push({
           id: `host:${h.id}`,
           title: h.name,
-          meta: `${h.username}@${h.hostname}:${h.port}`,
-          badge: h.source === "ssh_config" ? "SSH Config" : h.group,
+          right: `${h.username}@${h.hostname}`,
           run: () => onSelectHost(h),
         });
       }
@@ -482,14 +466,13 @@ export function QuickConnectModal({
           list.push({
             id: `snip:${sn.id}`,
             title: sn.name,
-            meta: sn.command,
-            badge: "命令片段",
+            right: "片段",
             run: () => onRunSnippet(sn.command),
           });
         }
       }
     }
-    return list.slice(0, 14);
+    return list.slice(0, 12);
   }, [
     query,
     hosts,
@@ -520,7 +503,7 @@ export function QuickConnectModal({
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索主机、会话、命令片段，或输入 user@host"
+            placeholder="搜索或输入 user@host"
             onKeyDown={(e) => {
               if (e.key === "Escape") onClose();
               else if (e.key === "ArrowDown") {
@@ -536,7 +519,6 @@ export function QuickConnectModal({
               }
             }}
           />
-          <span className="badge mono">ESC</span>
         </div>
         <div className="palette-list">
           {items.length === 0 ? (
@@ -554,25 +536,15 @@ export function QuickConnectModal({
                   onClose();
                 }}
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontWeight: 500, display: "flex", alignItems: "center", gap: 7 }}>
-                    <Terminal size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                    <span>{item.title}</span>
-                  </div>
-                  <div
-                    className="mono"
-                    style={{
-                      fontSize: 11.5,
-                      color: "var(--text-muted)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {item.meta}
-                  </div>
-                </div>
-                <span className="badge">{item.badge}</span>
+                <span style={{ fontWeight: 500, display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <Terminal size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                  {item.title}
+                </span>
+                {item.right && (
+                  <span className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    {item.right}
+                  </span>
+                )}
               </button>
             ))
           )}
@@ -615,7 +587,7 @@ export function SettingsModal({
         <div className="modal-body">
           <div className="form-grid">
             <div className="field">
-              <label>界面外观</label>
+              <label>外观</label>
               <select
                 value={draft.theme}
                 onChange={(e) => {
@@ -646,7 +618,7 @@ export function SettingsModal({
               </select>
             </div>
             <div className="field">
-              <label>终端字号</label>
+              <label>字号</label>
               <input
                 type="number"
                 min={10}
@@ -654,12 +626,14 @@ export function SettingsModal({
                 className="mono"
                 value={draft.terminal_font_size}
                 onChange={(e) =>
-                  apply({ terminal_font_size: Math.max(10, Math.min(22, Number(e.target.value) || 13)) })
+                  apply({
+                    terminal_font_size: Math.max(10, Math.min(22, Number(e.target.value) || 13)),
+                  })
                 }
               />
             </div>
             <div className="field">
-              <label>光标样式</label>
+              <label>光标</label>
               <select
                 value={draft.cursor_style}
                 onChange={(e) => apply({ cursor_style: e.target.value })}
@@ -670,7 +644,7 @@ export function SettingsModal({
               </select>
             </div>
             <div className="field full">
-              <label>终端字体</label>
+              <label>字体</label>
               <input
                 className="mono"
                 value={draft.terminal_font_family}
@@ -699,45 +673,27 @@ export function SettingsModal({
             >
               <span style={{ fontWeight: 600 }}>本地密钥 · {localKeys.length}</span>
               <span className={`badge ${sshAgentAvailable ? "green" : ""}`}>
-                SSH Agent · {sshAgentAvailable ? "可用" : "未运行"}
+                SSH Agent · {sshAgentAvailable ? "已连接" : "未运行"}
               </span>
             </div>
-            {localKeys.length === 0 ? (
-              <div style={{ color: "var(--text-muted)", fontSize: 12 }}>未检测到本地私钥</div>
-            ) : (
-              localKeys.map((k) => (
-                <div
-                  key={k.path}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    padding: "6px 0",
-                    borderBottom: "1px solid var(--border)",
-                    gap: 8,
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div className="mono" style={{ fontWeight: 500, fontSize: 12.5 }}>
-                      {k.name}
-                    </div>
-                    <div
-                      className="mono"
-                      style={{
-                        fontSize: 11,
-                        color: "var(--text-muted)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {k.fingerprint ?? k.path}
-                    </div>
-                  </div>
-                  <span className="badge mono">{k.key_type}</span>
-                </div>
-              ))
-            )}
+            {localKeys.map((k) => (
+              <div
+                key={k.path}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "7px 0",
+                  borderBottom: "1px solid var(--border)",
+                  gap: 8,
+                }}
+              >
+                <span className="mono" style={{ fontWeight: 500, fontSize: 13 }}>
+                  {k.name}
+                </span>
+                <span className="badge mono">{k.key_type}</span>
+              </div>
+            ))}
           </div>
         </div>
         <div className="modal-footer">

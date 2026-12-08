@@ -68,6 +68,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
     null,
   );
   const [savingEditor, setSavingEditor] = useState(false);
+  const [savedFlag, setSavedFlag] = useState(false);
 
   const loadDir = useCallback(
     async (targetPath: string) => {
@@ -128,7 +129,8 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
     setSavingEditor(true);
     try {
       await sftpWriteText(sessionId, editorFile.path, editorFile.content);
-      onNotify(`已保存 ${editorFile.name}`);
+      setSavedFlag(true);
+      window.setTimeout(() => setSavedFlag(false), 1200);
       await loadDir(cwd);
     } catch (err) {
       onNotify(String(err), true);
@@ -144,7 +146,6 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       const baseName = localPath.split("/").pop() || "upload.bin";
       const remotePath = joinRemote(cwd, baseName);
       await sftpUpload(sessionId, localPath, remotePath);
-      onNotify(`已上传 ${baseName}`);
       await loadDir(cwd);
     } catch (err) {
       onNotify(String(err), true);
@@ -156,7 +157,6 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       const savePath = await pickLocalSavePath(entry.name);
       if (!savePath) return;
       await sftpDownload(sessionId, entry.path, savePath);
-      onNotify(`已下载 ${entry.name}`);
     } catch (err) {
       onNotify(String(err), true);
     }
@@ -190,7 +190,6 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
   const handleDelete = async (entry: SftpEntry) => {
     try {
       await sftpDelete(sessionId, entry.path, entry.is_dir);
-      onNotify(`已删除 ${entry.name}`);
       await loadDir(cwd);
     } catch (err) {
       onNotify(String(err), true);
@@ -205,13 +204,11 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
   return (
     <aside className="tool-drawer" data-testid="sftp-drawer">
       <div className="drawer-header">
-        <span className="drawer-title">
-          SFTP · {visibleEntries.length}
-        </span>
-        <div style={{ display: "flex", gap: 4 }}>
+        <span className="drawer-title">SFTP</span>
+        <div style={{ display: "flex", gap: 2 }}>
           <button
             className="btn btn-ghost btn-icon btn-sm"
-            title="上一级目录"
+            title="上一级"
             onClick={() => void loadDir(parentRemote(cwd))}
           >
             <ArrowUp size={14} />
@@ -225,7 +222,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
           </button>
           <button
             className="btn btn-ghost btn-icon btn-sm"
-            title="上传文件"
+            title="上传"
             onClick={() => void handleUpload()}
           >
             <Upload size={14} />
@@ -265,16 +262,16 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
         <input
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          placeholder="筛选当前目录"
+          placeholder="筛选"
           style={{
             width: "100%",
-            height: 28,
-            padding: "0 9px",
+            height: 30,
+            padding: "0 10px",
             borderRadius: 7,
             border: "1px solid var(--border)",
             background: "var(--bg-canvas)",
             outline: "none",
-            fontSize: 12,
+            fontSize: 13,
           }}
         />
         {newFolderOpen && (
@@ -283,20 +280,20 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
               autoFocus
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
-              placeholder="目录名称"
+              placeholder="目录名"
               onKeyDown={(e) => {
                 if (e.key === "Enter") void handleCreateFolder();
                 if (e.key === "Escape") setNewFolderOpen(false);
               }}
               style={{
                 flex: 1,
-                height: 28,
-                padding: "0 8px",
+                height: 30,
+                padding: "0 9px",
                 borderRadius: 7,
                 border: "1px solid var(--accent)",
                 background: "var(--bg-canvas)",
                 outline: "none",
-                fontSize: 12,
+                fontSize: 13,
               }}
             />
             <button className="btn btn-primary btn-sm" onClick={() => void handleCreateFolder()}>
@@ -310,20 +307,19 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
               autoFocus
               value={renameTarget}
               onChange={(e) => setRenameTarget(e.target.value)}
-              placeholder="新名称"
               onKeyDown={(e) => {
                 if (e.key === "Enter") void handleRenameSubmit();
                 if (e.key === "Escape") setRenaming(null);
               }}
               style={{
                 flex: 1,
-                height: 28,
-                padding: "0 8px",
+                height: 30,
+                padding: "0 9px",
                 borderRadius: 7,
                 border: "1px solid var(--accent)",
                 background: "var(--bg-canvas)",
                 outline: "none",
-                fontSize: 12,
+                fontSize: 13,
               }}
             />
             <button className="btn btn-primary btn-sm" onClick={() => void handleRenameSubmit()}>
@@ -336,11 +332,11 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       <div className="drawer-scroll">
         {loading && entries.length === 0 ? (
           <div style={{ padding: 20, textAlign: "center", color: "var(--text-muted)" }}>
-            加载中…
+            加载中
           </div>
         ) : visibleEntries.length === 0 ? (
           <div style={{ padding: 20, textAlign: "center", color: "var(--text-muted)" }}>
-            目录为空
+            空目录
           </div>
         ) : (
           <div className="sftp-list">
@@ -357,9 +353,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
                   <FileCode2 size={15} style={{ color: "var(--text-secondary)", flexShrink: 0 }} />
                 )}
                 <span className="sftp-name">{entry.name}</span>
-                <span className="sftp-meta mono">
-                  {entry.is_dir ? entry.mode_octal : formatSize(entry.size)}
-                </span>
+                {!entry.is_dir && <span className="sftp-meta mono">{formatSize(entry.size)}</span>}
                 <div className="sftp-row-actions" onClick={(e) => e.stopPropagation()}>
                   {!entry.is_dir && (
                     <button
@@ -424,7 +418,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
                   onClick={() => void handleSaveEditor()}
                 >
                   <Save size={13} />
-                  {savingEditor ? "保存中" : "保存"}
+                  {savingEditor ? "保存中" : savedFlag ? "已保存" : "保存"}
                 </button>
                 <button
                   className="btn btn-ghost btn-icon btn-sm"

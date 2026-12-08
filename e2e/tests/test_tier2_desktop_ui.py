@@ -76,7 +76,7 @@ class TestBastionDesktopUi(unittest.TestCase):
             self.assertIn("ghcr.io/acme/api", editor.input_value())
             editor.fill(editor.input_value() + "\n# edited-by-e2e\n")
             page.get_by_test_id("remote-editor-modal").get_by_role("button", name="保存").click()
-            page.get_by_test_id("toast").wait_for(state="visible")
+            page.get_by_test_id("remote-editor-modal").get_by_role("button", name="已保存").wait_for(state="visible")
             page.get_by_test_id("remote-editor-modal").locator("button").last.click()
 
             # 5. Open Port Forwarding drawer -> verify auto-started tunnel + toggle Grafana tunnel

@@ -64,11 +64,11 @@ export function SnippetsDrawer({
   return (
     <aside className="tool-drawer" data-testid="snippets-drawer">
       <div className="drawer-header">
-        <span className="drawer-title">命令片段 · {filtered.length}</span>
+        <span className="drawer-title">命令片段</span>
         <div style={{ display: "flex", gap: 4 }}>
           <button className="btn btn-primary btn-sm" onClick={() => setCreating((v) => !v)}>
             <Plus size={13} />
-            新建片段
+            新建
           </button>
           <button className="btn btn-ghost btn-icon btn-sm" title="关闭" onClick={onClose}>
             <X size={14} />
@@ -80,16 +80,16 @@ export function SnippetsDrawer({
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜索片段或命令"
+          placeholder="搜索"
           style={{
             width: "100%",
-            height: 28,
-            padding: "0 9px",
+            height: 30,
+            padding: "0 10px",
             borderRadius: 7,
             border: "1px solid var(--border)",
             background: "var(--bg-canvas)",
             outline: "none",
-            fontSize: 12,
+            fontSize: 13,
           }}
         />
         <div className="pill-group">
@@ -97,7 +97,6 @@ export function SnippetsDrawer({
             <button
               key={g}
               className={`pill${group === g ? " active" : ""}`}
-              style={{ height: 24, fontSize: 11.5 }}
               onClick={() => setGroup(g)}
             >
               {g}
@@ -112,7 +111,7 @@ export function SnippetsDrawer({
             <div className="form-grid">
               <div className="field">
                 <label>名称</label>
-                <input value={name} onChange={(e) => setName(e.target.value)} placeholder="查看日志" />
+                <input value={name} onChange={(e) => setName(e.target.value)} />
               </div>
               <div className="field">
                 <label>分组</label>
@@ -125,7 +124,6 @@ export function SnippetsDrawer({
                   className="mono"
                   value={command}
                   onChange={(e) => setCommand(e.target.value)}
-                  placeholder="journalctl -u nginx -f"
                 />
               </div>
             </div>
@@ -143,22 +141,17 @@ export function SnippetsDrawer({
         {filtered.map((snip) => (
           <div key={snip.id} className="item-card">
             <div className="item-card-row">
-              <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                <span style={{ fontWeight: 600 }}>{snip.name}</span>
-                <span className="badge">{snip.group}</span>
-              </div>
+              <span style={{ fontWeight: 600 }}>{snip.name}</span>
               <div style={{ display: "flex", gap: 4 }}>
                 <button
-                  className="btn btn-ghost btn-sm"
-                  title="仅填入终端"
+                  className="btn btn-ghost btn-icon btn-sm"
+                  title="填入"
                   onClick={() => onRunSnippet(snip.command, false)}
                 >
-                  <CornerDownLeft size={12} />
-                  填入
+                  <CornerDownLeft size={13} />
                 </button>
                 <button
                   className="btn btn-primary btn-sm"
-                  title="发送到终端并执行"
                   onClick={() => onRunSnippet(snip.command, true)}
                 >
                   <Play size={12} />
@@ -169,7 +162,7 @@ export function SnippetsDrawer({
                   title="删除"
                   onClick={() => void deleteSnippet(snip.id).then(onRefresh)}
                 >
-                  <Trash2 size={12} />
+                  <Trash2 size={13} />
                 </button>
               </div>
             </div>

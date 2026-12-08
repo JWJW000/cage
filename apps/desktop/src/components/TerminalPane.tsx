@@ -325,7 +325,7 @@ export function TerminalPane({
           <input
             ref={searchInputRef}
             value={searchQuery}
-            placeholder="查找终端输出"
+            placeholder="查找"
             onChange={(e) => {
               setSearchQuery(e.target.value);
               if (e.target.value) searchRef.current?.findNext(e.target.value);

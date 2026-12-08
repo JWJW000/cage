@@ -67,7 +67,7 @@ class Tier4ScenariosTests(IsolatedE2ETestCase):
         self.assertTrue(land1.json()["ok"])
         self.assertIn("pkce", (repo / "src" / "auth.ts").read_text(encoding="utf-8"))
 
-        # wt2 now conflicts with main; landing must fail safely with exit 2 and keep main clean
+        # wt2 now conflicts with main; landing and syncing must fail safely with exit 2 and keep repos clean
         c2 = self.cage(["wt", "commit", str(wt2), "-m", "fix retry", "--all", "--json"])
         self.assertEqual(c2.returncode, 0, c2.stderr)
         land2 = self.cage(["wt", "land", str(wt2), "--strategy", "squash", "--json"])
@@ -77,6 +77,27 @@ class Tier4ScenariosTests(IsolatedE2ETestCase):
         self.assertIn("src/auth.ts", l2["conflicting_files"])
         st = subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True)
         self.assertEqual(st.strip(), "")
+
+        sync2 = self.cage(["wt", "sync", str(wt2), "--mode", "rebase", "--json"])
+        self.assertEqual(sync2.returncode, 2)
+        self.assertFalse(sync2.json()["ok"])
+        self.assertIn("src/auth.ts", sync2.json()["conflicting_files"])
+
+        # Dispatch wt3 on a non-conflicting file from older commit (actually from main, then advance main) and test clean wt sync
+        d3 = self.cage(
+            ["dispatch", "Clean docs", "--repo", str(repo), "--agent", "none", "--no-launch", "--json"]
+        )
+        self.assertEqual(d3.returncode, 0, d3.stderr)
+        wt3 = Path(d3.json()["worktree"]["worktree_path"])
+        (repo / "README.md").write_text("# main update\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "docs: main update"], check=True)
+        sync3 = self.cage(["wt", "sync", str(wt3), "--mode", "merge", "--json"])
+        self.assertEqual(sync3.returncode, 0, sync3.stderr)
+        s3 = sync3.json()
+        self.assertTrue(s3["ok"])
+        self.assertEqual(s3["synced_commits"], 1)
+        self.assertTrue((wt3 / "README.md").is_file())
 
     def test_desktop_workbench_interactive_user_journey(self):
         with PreviewBrowserSession() as browser:
@@ -88,13 +109,26 @@ class Tier4ScenariosTests(IsolatedE2ETestCase):
                 page.get_by_role("button", name="放行").click()
                 page.wait_for_timeout(150)
 
-                # 2. Open Conflict Compare modal on colliding file
+                # 2. Open Conflict Compare modal on colliding file, verify cross-diff & agent resolve CTA
                 page.get_by_role("button", name="对比冲突").first.click()
                 page.wait_for_selector(".compare-grid", timeout=4000)
+                self.assertIn("派 Agent 协调冲突", page.inner_text(".modal-card"))
                 page.get_by_role("tab", name="交叉差异").click()
                 page.wait_for_selector(".compare-single", timeout=3000)
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(120)
+
+                # 2b. Switch diff scope toggle & test 1-click base sync on behind branch
+                page.get_by_role("tab", name="未提交 · 3").click()
+                page.wait_for_timeout(100)
+                page.get_by_role("tab", name="相对 main").click()
+                page.wait_for_timeout(100)
+                page.locator(".rail-wt-item", has_text="fix/token-refresh").click()
+                page.wait_for_timeout(150)
+                page.get_by_role("button", name="同步 main").click()
+                page.wait_for_timeout(150)
+                page.locator(".rail-wt-item", has_text="agent/oauth-pkce").click()
+                page.wait_for_timeout(150)
 
                 # 3. Switch to Sessions & Handoff tab and copy handoff context
                 page.get_by_role("tab", name="会话与接力").click()
@@ -116,11 +150,12 @@ class Tier4ScenariosTests(IsolatedE2ETestCase):
                 page.wait_for_timeout(200)
                 self.assertIn("agent/refactor-session-store", page.inner_text(".wb-rail"))
 
-                # 6. Select agent/oauth-pkce (with 3 commits & dirty files), open Land Drawer and confirm land
+                # 6. Select agent/oauth-pkce (with 3 commits & dirty files), open Land Drawer, verify commits list & confirm land
                 page.locator(".rail-wt-item", has_text="agent/oauth-pkce").click()
                 page.wait_for_timeout(150)
                 page.get_by_role("button", name="审核并合入").click()
-                page.wait_for_selector(".drawer-panel", timeout=4000)
+                page.wait_for_selector(".land-commit-list", timeout=4000)
+                self.assertIn("f42e901", page.inner_text(".land-commit-list"))
                 page.get_by_role("button", name="确认合入").click()
                 page.wait_for_timeout(200)
 

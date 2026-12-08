@@ -295,6 +295,18 @@ pub(crate) enum WorktreeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Safely sync a linked worktree with latest commits from base branch (pre-checks conflicts & auto-checkpoints)
+    Sync {
+        path: Option<PathBuf>,
+        /// Base branch to sync from (defaults to repo default branch, e.g. main)
+        #[arg(long)]
+        base: Option<String>,
+        /// Sync mode: merge | rebase (default: merge)
+        #[arg(long, default_value = "merge")]
+        mode: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Safely discard uncommitted changes in a worktree (creates automatic safety checkpoint first)
     Discard {
         path: Option<PathBuf>,

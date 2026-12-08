@@ -17,6 +17,14 @@ pub struct WorktreeLandOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeCommitSummary {
+    pub short_sha: String,
+    pub subject: String,
+    pub relative_time: String,
+    pub author: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeLandPreview {
     pub worktree_path: String,
     pub main_worktree_path: String,
@@ -30,9 +38,24 @@ pub struct WorktreeLandPreview {
     pub has_conflicts: bool,
     pub conflicting_files: Vec<String>,
     pub secret_findings: Vec<crate::git_gate::StagedSecretFinding>,
+    #[serde(default)]
+    pub commits: Vec<WorktreeCommitSummary>,
     pub can_land: bool,
     pub block_reasons: Vec<String>,
     pub suggested_commit_message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeSyncResult {
+    pub ok: bool,
+    pub worktree_path: String,
+    pub branch: String,
+    pub base_branch: String,
+    pub mode: String,
+    pub synced_commits: usize,
+    pub pre_sync_checkpoint_id: Option<String>,
+    pub conflicting_files: Vec<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +216,53 @@ fn check_merge_conflicts_dry_run(
     (true, files)
 }
 
+fn collect_branch_commits(
+    wt_canon: &Path,
+    target_branch: &str,
+    limit: usize,
+) -> Vec<WorktreeCommitSummary> {
+    let lim_str = limit.clamp(1, 50).to_string();
+    let out = git_safe_cmd(wt_canon)
+        .args([
+            "log",
+            "--format=%h%x1f%s%x1f%cr%x1f%an",
+            "-n",
+            &lim_str,
+            &format!("{target_branch}..HEAD"),
+        ])
+        .output();
+    let Ok(o) = out else {
+        return Vec::new();
+    };
+    if !o.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut commits = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split('\x1f');
+        let Some(sha) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let subject = parts
+            .next()
+            .map(|s| crate::guard::redact_secrets_in_text(&sanitize_diff_text(s.trim())))
+            .unwrap_or_default();
+        let relative_time = parts.next().map(str::trim).unwrap_or("").to_string();
+        let author = parts
+            .next()
+            .map(|s| sanitize_diff_text(s.trim()))
+            .unwrap_or_default();
+        commits.push(WorktreeCommitSummary {
+            short_sha: sha.to_string(),
+            subject,
+            relative_time,
+            author,
+        });
+    }
+    commits
+}
+
 fn suggest_land_commit_message(wt_canon: &Path, source_branch: &str, target_branch: &str) -> String {
     let log_out = git_safe_cmd(wt_canon)
         .args([
@@ -298,6 +368,11 @@ pub fn preview_land_worktree(
 
     let suggested_commit_message =
         suggest_land_commit_message(&wt_canon, &source_branch, &target_branch);
+    let commits = if commits_ahead > 0 {
+        collect_branch_commits(&wt_canon, &target_branch, 25)
+    } else {
+        Vec::new()
+    };
 
     Ok(WorktreeLandPreview {
         worktree_path: wt_str,
@@ -312,6 +387,7 @@ pub fn preview_land_worktree(
         has_conflicts,
         conflicting_files,
         secret_findings,
+        commits,
         can_land: block_reasons.is_empty(),
         block_reasons,
         suggested_commit_message,
@@ -562,5 +638,120 @@ pub fn land_worktree(opts: &WorktreeLandOptions) -> Result<WorktreeLandResult> {
         message: format!(
             "已通过 {strat} 将 `{source_branch}` 合入 `{target_branch}`{sha_suffix}{cleanup_suffix}"
         ),
+    })
+}
+
+/// Safely sync a linked worktree branch with latest commits from its base branch (`merge` or `rebase`),
+/// running non-destructive `git merge-tree` conflict preflight and capturing an automatic shadow checkpoint first.
+pub fn sync_worktree_from_base(
+    worktree_path: &str,
+    base_branch_opt: Option<&str>,
+    mode_raw: &str,
+) -> Result<WorktreeSyncResult> {
+    let mode = match mode_raw.trim().to_ascii_lowercase().as_str() {
+        "" | "merge" => "merge",
+        "rebase" => "rebase",
+        other => {
+            return Err(CageError::SafetyBlocked(format!(
+                "不支持的同步方式 `{other}`（可选：merge | rebase）"
+            )));
+        }
+    };
+
+    let (wt_canon, main_canon, _, source_branch, base_branch) =
+        resolve_land_context(worktree_path, base_branch_opt)?;
+    let wt_str = wt_canon.display().to_string();
+
+    let dirty = collect_dirty_files(&wt_canon);
+    if !dirty.is_empty() {
+        return Err(CageError::SafetyBlocked(format!(
+            "工作区 `{source_branch}` 存在 {} 项未提交改动，请先提交或创建快照后再同步",
+            dirty.len()
+        )));
+    }
+
+    let (_ahead, behind) = count_ahead_behind(&wt_canon, &base_branch, "HEAD");
+    if behind == 0 {
+        return Ok(WorktreeSyncResult {
+            ok: true,
+            worktree_path: wt_str,
+            branch: source_branch,
+            base_branch: base_branch.clone(),
+            mode: mode.to_string(),
+            synced_commits: 0,
+            pre_sync_checkpoint_id: None,
+            conflicting_files: Vec::new(),
+            message: format!("已是最新，无需从 `{base_branch}` 同步"),
+        });
+    }
+
+    let (has_conflicts, conflicting_files) =
+        check_merge_conflicts_dry_run(&main_canon, &source_branch, &base_branch);
+    if has_conflicts {
+        return Ok(WorktreeSyncResult {
+            ok: false,
+            worktree_path: wt_str,
+            branch: source_branch,
+            base_branch: base_branch.clone(),
+            mode: mode.to_string(),
+            synced_commits: 0,
+            pre_sync_checkpoint_id: None,
+            conflicting_files,
+            message: format!("从 `{base_branch}` 同步存在文件冲突，已取消以保持工作区干净"),
+        });
+    }
+
+    let pre_sync_checkpoint_id = crate::checkpoint::create_checkpoint(
+        &wt_str,
+        Some(&format!("pre-sync:{base_branch}")),
+        Some("auto"),
+        false,
+    )
+    .ok()
+    .map(|r| r.checkpoint.id);
+
+    if mode == "rebase" {
+        let mut cmd = git_safe_worktree_cmd(&wt_canon)?;
+        cmd.env_remove("GIT_INDEX_FILE");
+        let out = cmd.args(["rebase", "--", &base_branch]).output()?;
+        if !out.status.success() {
+            let _ = git_safe_cmd(&wt_canon).args(["rebase", "--abort"]).output();
+            return Err(CageError::Command(format!(
+                "Rebase 同步失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+    } else {
+        let mut cmd = git_safe_worktree_cmd(&wt_canon)?;
+        cmd.env_remove("GIT_INDEX_FILE");
+        let out = cmd
+            .args([
+                "merge",
+                "--no-edit",
+                "-m",
+                &format!("Merge branch '{base_branch}' into {source_branch}"),
+                "--",
+                &base_branch,
+            ])
+            .output()?;
+        if !out.status.success() {
+            let _ = git_safe_cmd(&wt_canon).args(["merge", "--abort"]).output();
+            return Err(CageError::Command(format!(
+                "Merge 同步失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+    }
+
+    Ok(WorktreeSyncResult {
+        ok: true,
+        worktree_path: wt_str,
+        branch: source_branch,
+        base_branch: base_branch.clone(),
+        mode: mode.to_string(),
+        synced_commits: behind,
+        pre_sync_checkpoint_id,
+        conflicting_files: Vec::new(),
+        message: format!("已从 `{base_branch}` 同步 {behind} 个新提交"),
     })
 }

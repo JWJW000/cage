@@ -272,6 +272,7 @@ pub fn run() {
             commands::workbench::commit_worktree,
             commands::workbench::preview_land_worktree,
             commands::workbench::land_worktree,
+            commands::workbench::sync_worktree_from_base,
             commands::workbench::discard_worktree_changes,
             commands::workbench::prune_worktree,
             commands::workbench::list_checkpoints,

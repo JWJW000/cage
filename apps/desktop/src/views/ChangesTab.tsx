@@ -2,11 +2,16 @@ import { useState } from "react";
 import { Check, Zap } from "lucide-react";
 import { api } from "../api";
 import { DiffViewer } from "../components/DiffViewer";
+import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type { WorktreeCollision, WorktreeDiffReport, WorktreeItem } from "../types";
+
+export type DiffScope = "branch" | "working";
 
 interface Props {
   worktree: WorktreeItem;
   diff: WorktreeDiffReport | null;
+  diffScope: DiffScope;
+  onDiffScopeChange: (scope: DiffScope) => void;
   loading: boolean;
   collisions: WorktreeCollision[];
   onCompareCollision: (otherWorktreePath: string, relPath: string) => void;
@@ -17,6 +22,8 @@ interface Props {
 export function ChangesTab({
   worktree,
   diff,
+  diffScope,
+  onDiffScopeChange,
   loading,
   collisions,
   onCompareCollision,
@@ -51,6 +58,16 @@ export function ChangesTab({
     }
   };
 
+  const handleDiscardAll = async () => {
+    try {
+      const res = await api.discardWorktreeChanges(worktree.path, [], false);
+      onToast(res.message);
+      await onRefresh();
+    } catch (e) {
+      onToast(String(e), "err");
+    }
+  };
+
   const handleQuickCommit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!commitMsg.trim()) return;
@@ -70,6 +87,8 @@ export function ChangesTab({
       setCommitting(false);
     }
   };
+
+  const showScopeSwitch = !worktree.is_main && Boolean(worktree.base_branch);
 
   return (
     <div className="tab-pane">
@@ -102,25 +121,43 @@ export function ChangesTab({
         </div>
       )}
 
-      {worktree.dirty_count > 0 && (
-        <form className="quick-commit-bar" onSubmit={handleQuickCommit}>
-          <input
-            type="text"
-            className="mac-input"
-            style={{ flex: 1 }}
-            placeholder="输入提交说明，将当前改动提交到此分支…"
-            value={commitMsg}
-            onChange={(e) => setCommitMsg(e.target.value)}
-          />
-          <button
-            type="submit"
-            className="btn primary"
-            disabled={committing || !commitMsg.trim()}
-          >
-            <Check size={13} />
-            {committing ? "提交中…" : "提交改动"}
-          </button>
-        </form>
+      {(showScopeSwitch || worktree.dirty_count > 0) && (
+        <div className="changes-toolbar">
+          {showScopeSwitch && (
+            <SegmentedControl
+              value={diffScope}
+              onChange={onDiffScopeChange}
+              options={[
+                { value: "branch", label: `相对 ${worktree.base_branch}` },
+                {
+                  value: "working",
+                  label: worktree.dirty_count > 0 ? `未提交 · ${worktree.dirty_count}` : "未提交",
+                },
+              ]}
+            />
+          )}
+
+          {worktree.dirty_count > 0 && (
+            <form className="quick-commit-bar" style={{ flex: 1 }} onSubmit={handleQuickCommit}>
+              <input
+                type="text"
+                className="mac-input"
+                style={{ flex: 1 }}
+                placeholder="输入提交说明，将当前改动提交到此分支…"
+                value={commitMsg}
+                onChange={(e) => setCommitMsg(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={committing || !commitMsg.trim()}
+              >
+                <Check size={13} />
+                {committing ? "提交中…" : "提交改动"}
+              </button>
+            </form>
+          )}
+        </div>
       )}
 
       <div className="diff-host">
@@ -129,7 +166,8 @@ export function ChangesTab({
           loading={loading}
           collidingFiles={worktree.colliding_files}
           onCompareCollision={handleCompare}
-          onDiscardFile={handleDiscardFile}
+          onDiscardFile={worktree.dirty_count > 0 ? handleDiscardFile : undefined}
+          onDiscardAll={worktree.dirty_count > 0 ? handleDiscardAll : undefined}
         />
       </div>
     </div>

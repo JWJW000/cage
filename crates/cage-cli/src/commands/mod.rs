@@ -24,6 +24,7 @@ pub(crate) fn command_wants_json(command: &Option<Commands>) -> bool {
             | Some(WorktreeCommands::Compare { json: a, .. })
             | Some(WorktreeCommands::Commit { json: a, .. })
             | Some(WorktreeCommands::Land { json: a, .. })
+            | Some(WorktreeCommands::Sync { json: a, .. })
             | Some(WorktreeCommands::Discard { json: a, .. })
             | Some(WorktreeCommands::Prune { json: a, .. }) => *json || *a,
         },

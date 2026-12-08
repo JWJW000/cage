@@ -587,8 +587,8 @@ pub use dispatch::{
     dispatch_agent_worktree, slugify_task_branch, WorktreeDispatchOptions, WorktreeDispatchResult,
 };
 pub use land::{
-    land_worktree, preview_land_worktree, WorktreeLandOptions, WorktreeLandPreview,
-    WorktreeLandResult,
+    land_worktree, preview_land_worktree, sync_worktree_from_base, WorktreeCommitSummary,
+    WorktreeLandOptions, WorktreeLandPreview, WorktreeLandResult, WorktreeSyncResult,
 };
 pub use ops::{commit_worktree, discard_worktree_changes};
 pub use radar::{prune_worktree, scan_worktrees, scan_worktrees_with_live};

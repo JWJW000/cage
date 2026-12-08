@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, GitMerge, ShieldAlert, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, GitCommitHorizontal, GitMerge, ShieldAlert, X } from "lucide-react";
 import { api } from "../api";
 import { MacToggle } from "./ui/MacToggle";
 import { SegmentedControl } from "./ui/SegmentedControl";
@@ -141,42 +141,68 @@ export function LandDrawer({ open, worktree, defaultStrategy, onClose, onLanded 
             <div className="card muted">正在预检冲突与敏感凭据…</div>
           ) : (
             preview && (
-              <div className="inset-group">
-                <div className="list-row">
-                  <span className="secondary">分支进度</span>
-                  <span className="mono">
-                    ↑{preview.commits_ahead} · ↓{preview.commits_behind} · 未提交 {preview.dirty_count}
-                  </span>
+              <>
+                <div className="inset-group">
+                  <div className="list-row">
+                    <span className="secondary">分支进度</span>
+                    <span className="mono">
+                      ↑{preview.commits_ahead} · ↓{preview.commits_behind} · 未提交 {preview.dirty_count}
+                    </span>
+                  </div>
+                  <div className="list-row">
+                    <span className="secondary">合并预检</span>
+                    {preview.has_conflicts ? (
+                      <span className="tag coral">
+                        <AlertTriangle size={12} />
+                        {preview.conflicting_files.length} 个文件冲突
+                      </span>
+                    ) : (
+                      <span className="tag emerald">
+                        <CheckCircle2 size={12} />
+                        无冲突
+                      </span>
+                    )}
+                  </div>
+                  <div className="list-row">
+                    <span className="secondary">凭据检查</span>
+                    {preview.secret_findings.length > 0 ? (
+                      <span className="tag coral">
+                        <ShieldAlert size={12} />
+                        {preview.secret_findings.length} 项风险
+                      </span>
+                    ) : (
+                      <span className="tag emerald">
+                        <CheckCircle2 size={12} />
+                        通过
+                      </span>
+                    )}
+                  </div>
                 </div>
-                <div className="list-row">
-                  <span className="secondary">合并预检</span>
-                  {preview.has_conflicts ? (
-                    <span className="tag coral">
-                      <AlertTriangle size={12} />
-                      {preview.conflicting_files.length} 个文件冲突
-                    </span>
-                  ) : (
-                    <span className="tag emerald">
-                      <CheckCircle2 size={12} />
-                      无冲突
-                    </span>
-                  )}
-                </div>
-                <div className="list-row">
-                  <span className="secondary">凭据检查</span>
-                  {preview.secret_findings.length > 0 ? (
-                    <span className="tag coral">
-                      <ShieldAlert size={12} />
-                      {preview.secret_findings.length} 项风险
-                    </span>
-                  ) : (
-                    <span className="tag emerald">
-                      <CheckCircle2 size={12} />
-                      通过
-                    </span>
-                  )}
-                </div>
-              </div>
+
+                {preview.commits.length > 0 && (
+                  <div className="form-field">
+                    <div className="group-caption">待合入提交 · {preview.commits.length}</div>
+                    <div className="inset-group land-commit-list">
+                      {preview.commits.map((c) => (
+                        <div key={c.short_sha} className="land-commit-row">
+                          <GitCommitHorizontal size={13} className="muted" style={{ flexShrink: 0 }} />
+                          <span className="mono text-xs muted" style={{ flexShrink: 0 }}>
+                            {c.short_sha}
+                          </span>
+                          <span className="truncate" style={{ flex: 1 }} title={c.subject}>
+                            {c.subject}
+                          </span>
+                          {c.relative_time && (
+                            <span className="muted text-xs" style={{ flexShrink: 0 }}>
+                              {c.relative_time}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
             )
           )}
 

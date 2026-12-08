@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
+  ArrowDownToLine,
   ArrowRightLeft,
   Camera,
   Check,
@@ -26,7 +27,7 @@ import { LandDrawer } from "../components/LandDrawer";
 import { SettingsDrawer } from "../components/SettingsDrawer";
 import { ApprovalCountdown } from "../components/ui/ApprovalCountdown";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
-import { ChangesTab } from "./ChangesTab";
+import { ChangesTab, type DiffScope } from "./ChangesTab";
 import { CheckpointsTab } from "./CheckpointsTab";
 import { SessionsHandoffTab } from "./SessionsHandoffTab";
 import type {
@@ -51,16 +52,25 @@ function applyTheme(mode: ThemeMode) {
   }
 }
 
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
 export function WorkbenchApp() {
   const [bundle, setBundle] = useState<WorkbenchBundle | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [railFilter, setRailFilter] = useState<RailFilter>("all");
+  const [railQuery, setRailQuery] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<DetailTab>("changes");
+  const [diffScope, setDiffScope] = useState<DiffScope>("branch");
 
   const [diff, setDiff] = useState<WorktreeDiffReport | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
 
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const [dispatchBusy, setDispatchBusy] = useState(false);
@@ -73,6 +83,8 @@ export function WorkbenchApp() {
     wtB: string;
     relPath: string;
   }>({ open: false, wtA: "", wtB: "", relPath: "" });
+
+  const railSearchRef = useRef<HTMLInputElement | null>(null);
 
   const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err" } | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -100,18 +112,21 @@ export function WorkbenchApp() {
     return () => mq.removeEventListener("change", listener);
   }, [theme]);
 
-  const loadBundle = useCallback(async (force = false) => {
-    if (force) setRefreshing(true);
-    try {
-      const data = await api.getWorkbenchBundle(force);
-      setBundle(data);
-    } catch (e) {
-      showToast(String(e), "err");
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [showToast]);
+  const loadBundle = useCallback(
+    async (force = false) => {
+      if (force) setRefreshing(true);
+      try {
+        const data = await api.getWorkbenchBundle(force);
+        setBundle(data);
+      } catch (e) {
+        showToast(String(e), "err");
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     loadBundle(false);
@@ -119,7 +134,6 @@ export function WorkbenchApp() {
     return () => window.clearInterval(id);
   }, [loadBundle]);
 
-  // Real-time Tauri event subscriptions
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const unsubs: Array<Promise<() => void>> = [
@@ -137,29 +151,6 @@ export function WorkbenchApp() {
     };
   }, [loadBundle]);
 
-  // Global keyboard shortcuts
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
-      const k = e.key.toLowerCase();
-      if (k === "k") {
-        e.preventDefault();
-        setPaletteOpen((v) => !v);
-      } else if (k === "n") {
-        e.preventDefault();
-        setDispatchOpen(true);
-      } else if (k === "r") {
-        e.preventDefault();
-        loadBundle(true);
-      } else if (k === ",") {
-        e.preventDefault();
-        setSettingsOpen(true);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [loadBundle]);
-
   const repos = bundle?.snapshot.worktrees.repos ?? [];
   const allWorktrees = useMemo(() => {
     const out: Array<{ repo: WorktreeRepoGroup; wt: WorktreeItem }> = [];
@@ -171,7 +162,34 @@ export function WorkbenchApp() {
     return out;
   }, [repos]);
 
-  // Auto-select first interesting worktree (linked/active/colliding) on initial load
+  const filteredRepos = useMemo(() => {
+    const q = railQuery.trim().toLowerCase();
+    return repos
+      .map((r) => ({
+        ...r,
+        worktrees: r.worktrees.filter((w) => {
+          if (railFilter === "active" && !(w.active_sessions.length > 0 || w.dirty_count > 0)) {
+            return false;
+          }
+          if (railFilter === "collision" && w.colliding_files.length === 0) {
+            return false;
+          }
+          if (!q) return true;
+          return (
+            w.branch.toLowerCase().includes(q) ||
+            r.repo_name.toLowerCase().includes(q) ||
+            w.active_sessions.some((s) => s.agent_name.toLowerCase().includes(q))
+          );
+        }),
+      }))
+      .filter((r) => r.worktrees.length > 0 || (railFilter === "all" && !q));
+  }, [repos, railFilter, railQuery]);
+
+  const visibleWorktreePaths = useMemo(
+    () => filteredRepos.flatMap((r) => r.worktrees.map((w) => w.path)),
+    [filteredRepos]
+  );
+
   useEffect(() => {
     if (allWorktrees.length === 0) {
       setSelectedPath(null);
@@ -191,17 +209,76 @@ export function WorkbenchApp() {
     [allWorktrees, selectedPath]
   );
 
-  const loadDiff = useCallback(async (wt: WorktreeItem | null) => {
+  const anyOverlayOpen =
+    dispatchOpen || landOpen || settingsOpen || paletteOpen || compareState.open;
+
+  // Global keyboard-first shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod) {
+        const k = e.key.toLowerCase();
+        if (k === "k") {
+          e.preventDefault();
+          setPaletteOpen((v) => !v);
+        } else if (k === "n") {
+          e.preventDefault();
+          setDispatchOpen(true);
+        } else if (k === "r") {
+          e.preventDefault();
+          loadBundle(true);
+        } else if (k === ",") {
+          e.preventDefault();
+          setSettingsOpen(true);
+        } else if (k === "1") {
+          e.preventDefault();
+          setDetailTab("changes");
+        } else if (k === "2") {
+          e.preventDefault();
+          setDetailTab("sessions");
+        } else if (k === "3") {
+          e.preventDefault();
+          setDetailTab("checkpoints");
+        } else if (k === "l" && selectedEntry && !selectedEntry.wt.is_main) {
+          e.preventDefault();
+          setLandOpen(true);
+        } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && visibleWorktreePaths.length > 1) {
+          e.preventDefault();
+          const idx = visibleWorktreePaths.indexOf(selectedPath ?? "");
+          const delta = e.key === "ArrowDown" ? 1 : -1;
+          const next = (idx + delta + visibleWorktreePaths.length) % visibleWorktreePaths.length;
+          setSelectedPath(visibleWorktreePaths[next]);
+        }
+        return;
+      }
+
+      if (anyOverlayOpen || isEditableElement(e.target)) return;
+
+      if (e.key === "/") {
+        e.preventDefault();
+        railSearchRef.current?.focus();
+      } else if ((e.key === "j" || e.key === "k") && visibleWorktreePaths.length > 1) {
+        e.preventDefault();
+        const idx = visibleWorktreePaths.indexOf(selectedPath ?? "");
+        const delta = e.key === "j" ? 1 : -1;
+        const next = (idx + delta + visibleWorktreePaths.length) % visibleWorktreePaths.length;
+        setSelectedPath(visibleWorktreePaths[next]);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [loadBundle, selectedEntry, selectedPath, visibleWorktreePaths, anyOverlayOpen]);
+
+  const loadDiff = useCallback(async (wt: WorktreeItem | null, scope: DiffScope) => {
     if (!wt) {
       setDiff(null);
       return;
     }
     setDiffLoading(true);
     try {
-      const rep = await api.inspectWorktreeDiff(
-        wt.path,
-        !wt.is_main && wt.base_branch ? wt.base_branch : null
-      );
+      const baseRef =
+        scope === "branch" && !wt.is_main && wt.base_branch ? wt.base_branch : null;
+      const rep = await api.inspectWorktreeDiff(wt.path, baseRef);
       setDiff(rep);
     } catch {
       setDiff(null);
@@ -211,21 +288,14 @@ export function WorkbenchApp() {
   }, []);
 
   useEffect(() => {
-    loadDiff(selectedEntry?.wt ?? null);
-  }, [selectedEntry?.wt.path, selectedEntry?.wt.dirty_count, selectedEntry?.wt.ahead_count, loadDiff]);
-
-  const filteredRepos = useMemo(() => {
-    return repos
-      .map((r) => ({
-        ...r,
-        worktrees: r.worktrees.filter((w) => {
-          if (railFilter === "active") return w.active_sessions.length > 0 || w.dirty_count > 0;
-          if (railFilter === "collision") return w.colliding_files.length > 0;
-          return true;
-        }),
-      }))
-      .filter((r) => r.worktrees.length > 0 || railFilter === "all");
-  }, [repos, railFilter]);
+    loadDiff(selectedEntry?.wt ?? null, diffScope);
+  }, [
+    selectedEntry?.wt.path,
+    selectedEntry?.wt.dirty_count,
+    selectedEntry?.wt.ahead_count,
+    diffScope,
+    loadDiff,
+  ]);
 
   const selectedSessions = useMemo(() => {
     if (!selectedEntry || !bundle) return [];
@@ -253,6 +323,24 @@ export function WorkbenchApp() {
       setDetailTab("changes");
     } finally {
       setDispatchBusy(false);
+    }
+  };
+
+  const handleSyncBase = async (wt: WorktreeItem) => {
+    setSyncing(true);
+    try {
+      const res = await api.syncWorktreeFromBase(wt.path, wt.base_branch || null, "merge");
+      if (!res.ok) {
+        showToast(res.message, "err");
+      } else {
+        showToast(res.message);
+        await loadBundle(true);
+        await loadDiff(wt, diffScope);
+      }
+    } catch (e) {
+      showToast(String(e), "err");
+    } finally {
+      setSyncing(false);
     }
   };
 
@@ -284,7 +372,9 @@ export function WorkbenchApp() {
         <div className="wb-topbar-left" data-tauri-drag-region>
           <span className="wb-brand">Cage</span>
           <span className="wb-metrics mono">
-            {activeCount > 0 ? `运行中 · ${activeCount}` : `工作区 · ${bundle?.snapshot.worktrees.total_worktrees ?? 0}`}
+            {activeCount > 0
+              ? `运行中 · ${activeCount}`
+              : `工作区 · ${bundle?.snapshot.worktrees.total_worktrees ?? 0}`}
             {collisionCount > 0 ? ` · 冲突 · ${collisionCount}` : ""}
           </span>
         </div>
@@ -432,13 +522,35 @@ export function WorkbenchApp() {
             </button>
           </div>
 
+          <div className="rail-search-box">
+            <Search size={12} className="muted" />
+            <input
+              ref={railSearchRef}
+              type="text"
+              className="rail-search-input"
+              placeholder="筛选分支或仓库…"
+              value={railQuery}
+              onChange={(e) => setRailQuery(e.target.value)}
+            />
+            {railQuery && (
+              <button
+                type="button"
+                className="icon-btn sm-btn"
+                aria-label="清空"
+                onClick={() => setRailQuery("")}
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
+
           <div className="wb-rail-scroll">
             {loading && !bundle ? (
               <div className="wb-rail-empty muted">加载工作区…</div>
             ) : filteredRepos.length === 0 ? (
               <div className="wb-rail-empty">
                 <div className="muted">暂无匹配工作区</div>
-                {railFilter === "all" && (
+                {railFilter === "all" && !railQuery && (
                   <button
                     type="button"
                     className="btn sm"
@@ -505,12 +617,16 @@ export function WorkbenchApp() {
                             <span className="rail-agent-pill">{primarySess.agent_name}</span>
                           )}
                           {wt.ahead_count > 0 && <span>↑{wt.ahead_count}</span>}
+                          {wt.behind_count > 0 && (
+                            <span className="text-amber">↓{wt.behind_count}</span>
+                          )}
                           {wt.dirty_count > 0 && <span>{wt.dirty_count} 改</span>}
                           {wt.active_ports[0] && (
                             <span className="text-teal">:{wt.active_ports[0].port}</span>
                           )}
                           {!primarySess &&
                             wt.ahead_count === 0 &&
+                            wt.behind_count === 0 &&
                             wt.dirty_count === 0 &&
                             !wt.active_ports[0] && (
                               <span className="muted">{wt.is_main ? "主分支" : wt.head_short}</span>
@@ -554,6 +670,9 @@ export function WorkbenchApp() {
                     {selectedEntry.wt.ahead_count > 0 && (
                       <span className="tag accent mono">↑{selectedEntry.wt.ahead_count}</span>
                     )}
+                    {selectedEntry.wt.behind_count > 0 && (
+                      <span className="tag amber mono">↓{selectedEntry.wt.behind_count}</span>
+                    )}
                     {selectedEntry.wt.active_ports.map((p) => (
                       <span key={p.port} className="port-chip mono">
                         <button
@@ -590,6 +709,17 @@ export function WorkbenchApp() {
                 </div>
 
                 <div className="detail-actions">
+                  {!selectedEntry.wt.is_main && selectedEntry.wt.behind_count > 0 && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={syncing}
+                      onClick={() => handleSyncBase(selectedEntry.wt)}
+                    >
+                      <ArrowDownToLine size={13} />
+                      {syncing ? "同步中…" : `同步 ${selectedEntry.wt.base_branch || "主分支"}`}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn"
@@ -697,6 +827,8 @@ export function WorkbenchApp() {
                   <ChangesTab
                     worktree={selectedEntry.wt}
                     diff={diff}
+                    diffScope={diffScope}
+                    onDiffScopeChange={setDiffScope}
                     loading={diffLoading}
                     collisions={selectedCollisions}
                     onCompareCollision={(otherPath, relPath) =>
@@ -709,7 +841,7 @@ export function WorkbenchApp() {
                     }
                     onRefresh={async () => {
                       await loadBundle(true);
-                      await loadDiff(selectedEntry.wt);
+                      await loadDiff(selectedEntry.wt, diffScope);
                     }}
                     onToast={showToast}
                   />
@@ -731,7 +863,7 @@ export function WorkbenchApp() {
                     worktree={selectedEntry.wt}
                     onRefresh={async () => {
                       await loadBundle(true);
-                      await loadDiff(selectedEntry.wt);
+                      await loadDiff(selectedEntry.wt, diffScope);
                     }}
                     onToast={showToast}
                   />
@@ -775,7 +907,9 @@ export function WorkbenchApp() {
             worktreeA={compareState.wtA}
             worktreeB={compareState.wtB}
             relPath={compareState.relPath}
+            defaultAgent={bundle.snapshot.config.default_agent}
             onClose={() => setCompareState((s) => ({ ...s, open: false }))}
+            onToast={showToast}
           />
 
           <SettingsDrawer

@@ -17,10 +17,11 @@ use cage_core::worktrees::{
     dispatch_agent_worktree as core_dispatch_agent_worktree,
     inspect_worktree_diff as core_inspect_worktree_diff, land_worktree as core_land_worktree,
     preview_land_worktree as core_preview_land_worktree, prune_worktree as core_prune_worktree,
-    WorktreeCommitResult, WorktreeCreateOptions, WorktreeCreateResult, WorktreeDiffReport,
-    WorktreeDiscardResult, WorktreeDispatchOptions, WorktreeDispatchResult,
-    WorktreeFileCompareReport, WorktreeLandOptions, WorktreeLandPreview, WorktreeLandResult,
-    WorktreePruneResult,
+    sync_worktree_from_base as core_sync_worktree_from_base, WorktreeCommitResult,
+    WorktreeCreateOptions, WorktreeCreateResult, WorktreeDiffReport, WorktreeDiscardResult,
+    WorktreeDispatchOptions, WorktreeDispatchResult, WorktreeFileCompareReport,
+    WorktreeLandOptions, WorktreeLandPreview, WorktreeLandResult, WorktreePruneResult,
+    WorktreeSyncResult,
 };
 use cage_core::{collect_workbench_snapshot, TraySummary};
 use std::sync::Arc;
@@ -172,6 +173,20 @@ pub(crate) async fn land_worktree(mut opts: WorktreeLandOptions) -> Result<Workt
     spawn_blocking_res("合入主分支失败", move || {
         opts.worktree_path = expand_trimmed_path(&opts.worktree_path);
         core_land_worktree(&opts)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn sync_worktree_from_base(
+    worktree_path: String,
+    base_branch: Option<String>,
+    mode: Option<String>,
+) -> Result<WorktreeSyncResult, String> {
+    spawn_blocking_res("同步主分支失败", move || {
+        let wt = expand_trimmed_path(&worktree_path);
+        let m = mode.as_deref().unwrap_or("merge");
+        core_sync_worktree_from_base(&wt, base_branch.as_deref(), m)
     })
     .await
 }

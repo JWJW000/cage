@@ -669,7 +669,28 @@ pub fn compare_worktree_file(
     let branch_a = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&current_worktree_branch(&wt_a)));
     let branch_b = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&current_worktree_branch(&wt_b)));
 
-    let single_patch = |wt: &Path| -> String {
+    let default_branch_opt = git_common_dir(&wt_a)
+        .and_then(|common| {
+            let porcelain = list_porcelain_worktrees(&wt_a);
+            let main_p = porcelain.first().map(|w| w.path.as_path()).unwrap_or(wt_a.as_path());
+            detect_default_branch_fast(&common, main_p)
+        });
+
+    let single_patch = |wt: &Path, branch_name: &str| -> String {
+        let diff_base = default_branch_opt
+            .as_deref()
+            .filter(|def| *def != branch_name)
+            .and_then(|def| {
+                git_safe_cmd(wt)
+                    .args(["merge-base", def, "HEAD"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "HEAD".to_string());
+
         let out = git_safe_worktree_cmd(wt)
             .ok()
             .and_then(|mut c| {
@@ -678,7 +699,7 @@ pub fn compare_worktree_file(
                     "--no-color",
                     "--no-ext-diff",
                     "--no-textconv",
-                    "HEAD",
+                    &diff_base,
                     "--",
                     &clean_rel,
                 ])
@@ -693,8 +714,8 @@ pub fn compare_worktree_file(
         crate::guard::redact_secrets_in_text(&sanitize_diff_text(&trunc))
     };
 
-    let patch_a = single_patch(&wt_a);
-    let patch_b = single_patch(&wt_b);
+    let patch_a = single_patch(&wt_a, &branch_a);
+    let patch_b = single_patch(&wt_b, &branch_b);
 
     let file_a = wt_a.join(&clean_rel);
     let file_b = wt_b.join(&clean_rel);

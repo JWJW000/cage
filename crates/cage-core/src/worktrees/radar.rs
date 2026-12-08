@@ -333,8 +333,29 @@ fn inspect_single_repo_worktrees(
     if worktrees.len() >= 2 {
         let mut file_owners: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, wt) in worktrees.iter().enumerate() {
-            for f in &wt.dirty_files {
-                file_owners.entry(f.clone()).or_default().push(idx);
+            let mut touched: HashSet<String> = wt.dirty_files.iter().cloned().collect();
+            if !wt.is_main && wt.ahead_count > 0 && !wt.base_branch.is_empty() {
+                if let Ok(out) = git_safe_cmd(Path::new(&wt.path))
+                    .args([
+                        "diff",
+                        "--name-only",
+                        "--no-ext-diff",
+                        &format!("{}...HEAD", wt.base_branch),
+                    ])
+                    .output()
+                {
+                    if out.status.success() {
+                        for line in String::from_utf8_lossy(&out.stdout).lines().take(200) {
+                            let f = line.trim();
+                            if !f.is_empty() {
+                                touched.insert(f.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            for f in touched {
+                file_owners.entry(f).or_default().push(idx);
             }
         }
         for (file_path, idxs) in &file_owners {

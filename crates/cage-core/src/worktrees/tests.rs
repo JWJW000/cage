@@ -1239,3 +1239,129 @@ fn workbench_dispatch_collision_compare_handoff_and_land_end_to_end() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn workbench_sync_committed_collision_and_land_commit_list() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_wb_sync_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Cage")
+            .env("GIT_AUTHOR_EMAIL", "cage@local")
+            .env("GIT_COMMITTER_NAME", "Cage")
+            .env("GIT_COMMITTER_EMAIL", "cage@local")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Cage"]);
+    git(&repo, &["config", "user.email", "cage@local"]);
+    fs::write(repo.join("src/shared.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    fs::write(repo.join("src/other.rs"), "pub fn o() -> u32 { 1 }\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let d1 = dispatch_agent_worktree(&WorktreeDispatchOptions {
+        repo_path: repo.display().to_string(),
+        task: "Feature alpha".into(),
+        agent: "none".into(),
+        create_checkpoint: false,
+        launch_terminal: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let d2 = dispatch_agent_worktree(&WorktreeDispatchOptions {
+        repo_path: repo.display().to_string(),
+        task: "Feature beta".into(),
+        agent: "none".into(),
+        create_checkpoint: false,
+        launch_terminal: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let d3 = dispatch_agent_worktree(&WorktreeDispatchOptions {
+        repo_path: repo.display().to_string(),
+        task: "Feature gamma".into(),
+        agent: "none".into(),
+        create_checkpoint: false,
+        launch_terminal: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let wt1 = PathBuf::from(&d1.worktree.worktree_path);
+    let wt2 = PathBuf::from(&d2.worktree.worktree_path);
+    let wt3 = PathBuf::from(&d3.worktree.worktree_path);
+
+    // wt1 COMMITS edits to src/shared.rs; wt2 has UNCOMMITTED edits to src/shared.rs.
+    fs::write(wt1.join("src/shared.rs"), "pub fn v() -> u32 { 10 }\n").unwrap();
+    let c1 = commit_worktree(&d1.worktree.worktree_path, "feat: alpha v10", true, false).unwrap();
+    assert!(c1.ok);
+    fs::write(wt2.join("src/shared.rs"), "pub fn v() -> u32 { 20 }\n").unwrap();
+
+    // Radar must STILL detect collision even though wt1 already committed!
+    let radar = scan_worktrees_from_inputs(std::slice::from_ref(&repo), &[], &[], false, Utc::now());
+    assert_eq!(radar.collision_count, 1, "committed branch vs dirty branch collision must be detected");
+    assert_eq!(radar.collisions[0].file_path, "src/shared.rs");
+
+    // compare_worktree_file must return non-empty patch_a even after wt1 committed!
+    let cmp = compare_worktree_file(&d1.worktree.worktree_path, &d2.worktree.worktree_path, "src/shared.rs").unwrap();
+    assert!(cmp.patch_a.contains("10"), "patch_a must diff against merge-base, got: {}", cmp.patch_a);
+    assert!(cmp.patch_b.contains("20"), "patch_b must include dirty edits, got: {}", cmp.patch_b);
+
+    // Land preview must populate actual commits list!
+    let preview1 = preview_land_worktree(&d1.worktree.worktree_path, Some("main"), "squash").unwrap();
+    assert_eq!(preview1.commits.len(), 1);
+    assert_eq!(preview1.commits[0].subject, "feat: alpha v10");
+
+    // Land wt1 into main so wt2 and wt3 become behind main by 1 commit.
+    let landed = land_worktree(&WorktreeLandOptions {
+        worktree_path: d1.worktree.worktree_path.clone(),
+        target_branch: Some("main".into()),
+        strategy: "squash".into(),
+        commit_message: Some("feat: alpha v10".into()),
+        auto_commit_dirty: false,
+        cleanup_worktree: true,
+        delete_branch: true,
+        bypass_gate: false,
+    })
+    .unwrap();
+    assert!(landed.ok);
+
+    // wt3 edits a non-conflicting file, commits, and syncs cleanly from main via merge.
+    fs::write(wt3.join("src/other.rs"), "pub fn o() -> u32 { 30 }\n").unwrap();
+    // Refuses dirty sync before commit!
+    assert!(sync_worktree_from_base(&d3.worktree.worktree_path, Some("main"), "merge").is_err());
+
+    assert!(commit_worktree(&d3.worktree.worktree_path, "feat: gamma other", true, false).unwrap().ok);
+    let sync3 = sync_worktree_from_base(&d3.worktree.worktree_path, Some("main"), "merge").unwrap();
+    assert!(sync3.ok, "non-conflicting sync should succeed: {}", sync3.message);
+    assert_eq!(sync3.synced_commits, 1);
+    assert!(sync3.pre_sync_checkpoint_id.is_some());
+    assert!(fs::read_to_string(wt3.join("src/shared.rs")).unwrap().contains("10"));
+
+    // wt2 commits its conflicting change; sync_worktree_from_base must detect conflict safely without dirtying wt2!
+    assert!(commit_worktree(&d2.worktree.worktree_path, "feat: beta v20", true, false).unwrap().ok);
+    let sync2 = sync_worktree_from_base(&d2.worktree.worktree_path, Some("main"), "rebase").unwrap();
+    assert!(!sync2.ok);
+    assert!(sync2.conflicting_files.contains(&"src/shared.rs".to_string()));
+    assert!(collect_dirty_files(&wt2).is_empty(), "conflicting sync must keep wt2 clean");
+
+    let _ = fs::remove_dir_all(&base);
+}

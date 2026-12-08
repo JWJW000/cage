@@ -360,6 +360,13 @@ export interface WorktreeLandOptions {
   bypass_gate: boolean;
 }
 
+export interface WorktreeCommitSummary {
+  short_sha: string;
+  subject: string;
+  relative_time: string;
+  author: string;
+}
+
 export interface WorktreeLandPreview {
   worktree_path: string;
   main_worktree_path: string;
@@ -373,9 +380,22 @@ export interface WorktreeLandPreview {
   has_conflicts: boolean;
   conflicting_files: string[];
   secret_findings: StagedSecretFinding[];
+  commits: WorktreeCommitSummary[];
   can_land: boolean;
   block_reasons: string[];
   suggested_commit_message: string;
+}
+
+export interface WorktreeSyncResult {
+  ok: boolean;
+  worktree_path: string;
+  branch: string;
+  base_branch: string;
+  mode: string;
+  synced_commits: number;
+  pre_sync_checkpoint_id: string | null;
+  conflicting_files: string[];
+  message: string;
 }
 
 export interface WorktreeLandResult {

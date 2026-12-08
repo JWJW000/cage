@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { X, Zap } from "lucide-react";
+import { ArrowRightLeft, Terminal, X, Zap } from "lucide-react";
 import { api } from "../api";
 import { PatchCodeBlock } from "./DiffViewer";
 import { SegmentedControl } from "./ui/SegmentedControl";
@@ -11,13 +11,24 @@ interface Props {
   worktreeA: string;
   worktreeB: string;
   relPath: string;
+  defaultAgent: string;
   onClose: () => void;
+  onToast: (msg: string, tone?: "ok" | "err") => void;
 }
 
-export function ConflictCompareModal({ open, worktreeA, worktreeB, relPath, onClose }: Props) {
+export function ConflictCompareModal({
+  open,
+  worktreeA,
+  worktreeB,
+  relPath,
+  defaultAgent,
+  onClose,
+  onToast,
+}: Props) {
   const [report, setReport] = useState<WorktreeFileCompareReport | null>(null);
   const [mode, setMode] = useState<"side" | "cross">("side");
   const [loading, setLoading] = useState(false);
+  const [resolving, setResolving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   useEscapeLayer(open, ESCAPE_PRIORITY.MODAL, onClose);
@@ -44,6 +55,30 @@ export function ConflictCompareModal({ open, worktreeA, worktreeB, relPath, onCl
   }, [open, worktreeA, worktreeB, relPath]);
 
   if (!open) return null;
+
+  const handleAgentResolve = async () => {
+    if (!report) return;
+    setResolving(true);
+    try {
+      const snippet = (report.cross_diff || report.patch_a).slice(0, 1200);
+      const note = `并行分支 ${report.branch_a} 与 ${report.branch_b} 同时修改了 ${report.rel_path}。请核对两分支改动并协调保留双方语义、避免合并冲突：\n\n\`\`\`diff\n${snippet}\n\`\`\``;
+      const res = await api.launchHandoffForWorktree({
+        worktree_path: report.worktree_b,
+        session_ref: null,
+        target_agent: defaultAgent || "claude",
+        extra_note: note,
+        sandbox_profile: null,
+        terminal_id: null,
+        launch_terminal: true,
+      });
+      onToast(res.message);
+      onClose();
+    } catch (e) {
+      onToast(String(e), "err");
+    } finally {
+      setResolving(false);
+    }
+  };
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
@@ -107,6 +142,52 @@ export function ConflictCompareModal({ open, worktreeA, worktreeB, relPath, onCl
             )
           ) : null}
         </div>
+
+        {report && (
+          <div className="modal-foot">
+            <div className="row-inline-actions">
+              <button
+                type="button"
+                className="btn sm"
+                onClick={async () => {
+                  try {
+                    const msg = await api.openWorktreeTerminal(report.worktree_a);
+                    onToast(msg);
+                  } catch (e) {
+                    onToast(String(e), "err");
+                  }
+                }}
+              >
+                <Terminal size={12} />
+                {report.branch_a}
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={async () => {
+                  try {
+                    const msg = await api.openWorktreeTerminal(report.worktree_b);
+                    onToast(msg);
+                  } catch (e) {
+                    onToast(String(e), "err");
+                  }
+                }}
+              >
+                <Terminal size={12} />
+                {report.branch_b}
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={resolving}
+              onClick={handleAgentResolve}
+            >
+              <ArrowRightLeft size={13} />
+              {resolving ? "派发中…" : "派 Agent 协调冲突"}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

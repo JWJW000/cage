@@ -12,8 +12,8 @@ use cage_core::sandbox::{
 use cage_core::worktrees::{
     commit_worktree, compare_worktree_file, create_agent_worktree, discard_worktree_changes,
     dispatch_agent_worktree, inspect_worktree_diff, land_worktree, preview_create_agent_worktree,
-    preview_land_worktree, prune_worktree, scan_worktrees, WorktreeCreateOptions,
-    WorktreeDispatchOptions, WorktreeLandOptions,
+    preview_land_worktree, prune_worktree, scan_worktrees, sync_worktree_from_base,
+    WorktreeCreateOptions, WorktreeDispatchOptions, WorktreeLandOptions,
 };
 use cage_core::{collect_workbench_for_cwd, CageError, Result};
 use colored::Colorize;
@@ -239,6 +239,30 @@ pub(super) fn handle_worktrees(
                 delete_branch,
                 bypass_gate,
             })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if res.ok {
+                println!("{} {}", "✓".bright_green().bold(), res.message);
+            } else {
+                println!("{} {}", "✗".bright_red().bold(), res.message);
+                if !res.conflicting_files.is_empty() {
+                    println!("  conflicts: {}", res.conflicting_files.join(", "));
+                }
+            }
+            if !res.ok {
+                std::process::exit(2);
+            }
+            Ok(())
+        }
+        Some(WorktreeCommands::Sync {
+            path,
+            base,
+            mode,
+            json,
+        }) => {
+            let json = json || parent_json;
+            let wt_dir = resolve_target_dir(path)?;
+            let res = sync_worktree_from_base(&wt_dir, base.as_deref(), &mode)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else if res.ok {

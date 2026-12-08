@@ -26,6 +26,7 @@ import type {
   WorktreeLandPreview,
   WorktreeLandResult,
   WorktreePruneResult,
+  WorktreeSyncResult,
 } from "./types";
 
 export function isTauriRuntime(): boolean {
@@ -121,6 +122,19 @@ export const api = {
   async landWorktree(opts: WorktreeLandOptions): Promise<WorktreeLandResult> {
     if (isDemoMode()) return demoBackend.landWorktree(opts);
     return invoke<WorktreeLandResult>("land_worktree", { opts });
+  },
+
+  async syncWorktreeFromBase(
+    worktreePath: string,
+    baseBranch?: string | null,
+    mode: "merge" | "rebase" = "merge"
+  ): Promise<WorktreeSyncResult> {
+    if (isDemoMode()) return demoBackend.syncWorktreeFromBase(worktreePath, mode);
+    return invoke<WorktreeSyncResult>("sync_worktree_from_base", {
+      worktreePath,
+      baseBranch: baseBranch ?? null,
+      mode,
+    });
   },
 
   async discardWorktreeChanges(

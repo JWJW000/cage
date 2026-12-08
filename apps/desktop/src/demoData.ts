@@ -143,7 +143,7 @@ function createInitialBundle(): WorkbenchBundle {
                 head_short: "90bc73a",
                 base_branch: "main",
                 ahead_count: 1,
-                behind_count: 0,
+                behind_count: 1,
                 is_main: false,
                 is_detached: false,
                 is_locked: false,
@@ -613,6 +613,14 @@ export const demoBackend = {
       has_conflicts: false,
       conflicting_files: [],
       secret_findings: [],
+      commits:
+        (wt?.ahead_count ?? 1) > 0
+          ? [
+              { short_sha: "f42e901", subject: "feat: enforce PKCE code_verifier in exchangeCode", relative_time: "4 分钟前", author: "Claude Code" },
+              { short_sha: "8b1c304", subject: "feat: add S256 verifier/challenge generator", relative_time: "11 分钟前", author: "Claude Code" },
+              { short_sha: "39a2f1e", subject: "test: cover OAuth PKCE exchange flow", relative_time: "16 分钟前", author: "Claude Code" },
+            ].slice(0, wt?.ahead_count ?? 1)
+          : [],
       can_land: true,
       block_reasons: [],
       suggested_commit_message: `feat: ${(wt?.branch ?? "task").replace(/^[^/]+\//, "").replace(/-/g, " ")}`,
@@ -651,6 +659,23 @@ export const demoBackend = {
       conflicting_files: [],
       secret_findings: [],
       message: `已合入 main (c91a4f8)`,
+    };
+  },
+
+  syncWorktreeFromBase(worktreePath: string, mode = "merge") {
+    const wt = state.snapshot.worktrees.repos.flatMap((r) => r.worktrees).find((w) => w.path === worktreePath);
+    const synced = wt?.behind_count ?? 0;
+    if (wt) wt.behind_count = 0;
+    return {
+      ok: true,
+      worktree_path: worktreePath,
+      branch: wt?.branch ?? "branch",
+      base_branch: wt?.base_branch || "main",
+      mode,
+      synced_commits: synced,
+      pre_sync_checkpoint_id: synced > 0 ? "ckpt-presync-01" : null,
+      conflicting_files: [],
+      message: synced > 0 ? `已从 main 同步 ${synced} 个新提交` : "已是最新",
     };
   },
 

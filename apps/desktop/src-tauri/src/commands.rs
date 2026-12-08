@@ -311,14 +311,21 @@ pub async fn disconnect_session(
 #[tauri::command]
 pub async fn terminal_write(
     session_id: String,
-    data_b64: String,
+    data: Option<String>,
+    data_b64: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&data_b64)
-        .map_err(|e| err_to_ipc(BastionError::InvalidInput(format!("base64 解码失败: {e}"))))?;
+    let bytes = if let Some(text) = data {
+        text.into_bytes()
+    } else if let Some(b64) = data_b64 {
+        base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .map_err(|e| err_to_ipc(BastionError::InvalidInput(format!("base64 解码失败: {e}"))))?
+    } else {
+        return Ok(());
+    };
 
-    if state.local_pty.has(&session_id).await {
+    if session_id.starts_with("local-") {
         state
             .local_pty
             .write(&session_id, &bytes)
@@ -340,7 +347,7 @@ pub async fn terminal_resize(
     rows: u32,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    if state.local_pty.has(&session_id).await {
+    if session_id.starts_with("local-") {
         let c = u16::try_from(cols.clamp(20, 500)).unwrap_or(120);
         let r = u16::try_from(rows.clamp(8, 200)).unwrap_or(32);
         state

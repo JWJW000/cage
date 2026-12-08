@@ -114,7 +114,11 @@ impl LocalPtyRegistry {
         std::thread::Builder::new()
             .name(format!("bastion-pty-w-{short_id}"))
             .spawn(move || {
-                while let Ok(bytes) = write_rx.recv() {
+                while let Ok(mut bytes) = write_rx.recv() {
+                    // Drain any rapid consecutive keystrokes/backspace repeats into one write syscall
+                    while let Ok(more) = write_rx.try_recv() {
+                        bytes.extend_from_slice(&more);
+                    }
                     if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
                         break;
                     }

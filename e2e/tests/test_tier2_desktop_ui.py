@@ -132,6 +132,33 @@ class TestBastionDesktopUi(unittest.TestCase):
             self.assertRegex(telemetry_text, r"CPU\s+\d+\.\d+%")
             self.assertIn("ms", telemetry_text)
 
+            # 4b. Verify typing, Backspace erasure, and Tab completion keep focus strictly inside xterm
+            page.locator(".xterm").first.click()
+            page.keyboard.type("cat depx")
+            page.keyboard.press("Backspace")
+            page.keyboard.press("Tab")
+            page.wait_for_timeout(120)
+            active_class = page.evaluate("() => document.activeElement?.className || ''")
+            self.assertIn(
+                "xterm-helper-textarea",
+                active_class,
+                f"Tab leaked focus out of terminal to: {active_class}",
+            )
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(120)
+            # Toolbar toggle should not steal keyboard focus away from terminal
+            page.get_by_test_id("toggle-snippets-btn").click()
+            page.get_by_test_id("snippets-drawer").wait_for(state="visible")
+            page.wait_for_timeout(80)
+            active_after_toolbar = page.evaluate("() => document.activeElement?.className || ''")
+            self.assertIn(
+                "xterm-helper-textarea",
+                active_after_toolbar,
+                f"Toolbar click stole terminal focus: {active_after_toolbar}",
+            )
+            page.get_by_test_id("toggle-snippets-btn").click()
+            page.get_by_test_id("snippets-drawer").wait_for(state="detached")
+
             # 5. Open SFTP browser -> edit remote file -> save with inline feedback
             page.get_by_test_id("toggle-sftp-btn").click()
             page.get_by_test_id("sftp-drawer").wait_for(state="visible")

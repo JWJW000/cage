@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, RunEvent};
 use tokio::sync::mpsc;
 
-const COALESCE_WINDOW: Duration = Duration::from_millis(12);
+const BULK_COALESCE_WINDOW: Duration = Duration::from_millis(8);
 const COALESCE_MAX_BYTES: usize = 64 * 1024;
-const BURST_THRESHOLD: Duration = Duration::from_millis(16);
+const FLOOD_WINDOW: Duration = Duration::from_millis(24);
+const FLOOD_BYTE_THRESHOLD: usize = 4 * 1024;
 
 pub struct AppState {
     pub ssh: Arc<SshSessionRegistry>,
@@ -25,17 +26,24 @@ struct PendingSessionBuf {
     raw_bytes: Vec<u8>,
 }
 
-/// Adaptive terminal IPC forwarder:
-/// - Interactive typing (idle session): 0ms added latency, emitted immediately.
-/// - Heavy output bursts (`cat`, `find`, `docker logs`): coalesces chunks per session into
-///   at most one emit per 12ms or 64KB, cutting WebView IPC overhead by 10x-100x.
+struct SessionTraffic {
+    window_start: Instant,
+    bytes_in_window: usize,
+}
+
+/// Byte-volume-aware zero-latency terminal IPC forwarder:
+/// - Interactive typing, held Backspace, and Tab completion (< 4 KB / 24ms):
+///   immediately drains any already-queued chunks via `try_recv()` into one atomic
+///   frame and emits with 0ms timer stall (eliminates split ANSI erase/redraw flicker).
+/// - High-throughput output floods (`cat`, `find`, `docker logs` >= 4 KB / 24ms):
+///   engages 8ms / 64 KB batching so WebView stays silky smooth and Ctrl+C stays instant.
 async fn run_coalesced_output_forwarder(
     handle: tauri::AppHandle,
     mut rx: mpsc::UnboundedReceiver<TerminalOutputChunk>,
 ) {
     let mut pending: HashMap<String, PendingSessionBuf> = HashMap::new();
-    let mut last_emit: HashMap<String, Instant> = HashMap::new();
-    let mut ticker = tokio::time::interval(COALESCE_WINDOW);
+    let mut traffic: HashMap<String, SessionTraffic> = HashMap::new();
+    let mut ticker = tokio::time::interval(BULK_COALESCE_WINDOW);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let flush_session = |sid: &str, bytes: Vec<u8>, handle: &tauri::AppHandle| {
@@ -55,50 +63,83 @@ async fn run_coalesced_output_forwarder(
     loop {
         tokio::select! {
             maybe = rx.recv() => {
-                let Some(chunk) = maybe else {
+                let Some(first) = maybe else {
                     for (sid, buf) in pending.drain() {
                         flush_session(&sid, buf.raw_bytes, &handle);
                     }
                     break;
                 };
-                let now = Instant::now();
-                let is_burst = pending.contains_key(&chunk.session_id)
-                    || last_emit
-                        .get(&chunk.session_id)
-                        .is_some_and(|t| now.duration_since(*t) < BURST_THRESHOLD);
 
-                if !is_burst {
-                    last_emit.insert(chunk.session_id.clone(), now);
-                    let _ = handle.emit("bastion://term-data", &chunk);
-                    continue;
+                // Drain any sibling packets already sitting in the channel so multi-chunk
+                // backspace / zsh syntax highlight / Tab completion sequences merge atomically.
+                let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(4);
+                let append_chunk = |chunk: TerminalOutputChunk, batch: &mut Vec<(String, Vec<u8>)>| {
+                    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&chunk.data_b64) else {
+                        return;
+                    };
+                    if let Some((last_sid, last_bytes)) = batch.last_mut() {
+                        if *last_sid == chunk.session_id {
+                            last_bytes.extend_from_slice(&decoded);
+                            return;
+                        }
+                    }
+                    batch.push((chunk.session_id, decoded));
+                };
+
+                append_chunk(first, &mut batch);
+                let mut drained = 0usize;
+                while drained < 64 {
+                    match rx.try_recv() {
+                        Ok(more) => {
+                            append_chunk(more, &mut batch);
+                            drained += 1;
+                        }
+                        Err(_) => break,
+                    }
                 }
 
-                let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&chunk.data_b64) else {
-                    continue;
-                };
-                let entry = pending
-                    .entry(chunk.session_id.clone())
-                    .or_insert_with(|| PendingSessionBuf {
-                        raw_bytes: Vec::with_capacity(decoded.len().max(4096)),
+                let now = Instant::now();
+                for (sid, decoded) in batch {
+                    let stat = traffic.entry(sid.clone()).or_insert(SessionTraffic {
+                        window_start: now,
+                        bytes_in_window: 0,
                     });
-                entry.raw_bytes.extend_from_slice(&decoded);
+                    if now.duration_since(stat.window_start) >= FLOOD_WINDOW {
+                        stat.window_start = now;
+                        stat.bytes_in_window = 0;
+                    }
+                    stat.bytes_in_window = stat.bytes_in_window.saturating_add(decoded.len());
 
-                if entry.raw_bytes.len() >= COALESCE_MAX_BYTES {
-                    let bytes = std::mem::take(&mut entry.raw_bytes);
-                    pending.remove(&chunk.session_id);
-                    last_emit.insert(chunk.session_id.clone(), now);
-                    flush_session(&chunk.session_id, bytes, &handle);
+                    let is_flood = pending.contains_key(&sid)
+                        || stat.bytes_in_window >= FLOOD_BYTE_THRESHOLD;
+
+                    if !is_flood {
+                        flush_session(&sid, decoded, &handle);
+                        continue;
+                    }
+
+                    let entry = pending
+                        .entry(sid.clone())
+                        .or_insert_with(|| PendingSessionBuf {
+                            raw_bytes: Vec::with_capacity(decoded.len().max(4096)),
+                        });
+                    entry.raw_bytes.extend_from_slice(&decoded);
+
+                    if entry.raw_bytes.len() >= COALESCE_MAX_BYTES {
+                        let bytes = std::mem::take(&mut entry.raw_bytes);
+                        pending.remove(&sid);
+                        flush_session(&sid, bytes, &handle);
+                    }
+                }
+
+                if traffic.len() > 64 {
+                    traffic.retain(|_, s| now.duration_since(s.window_start) < Duration::from_secs(60));
                 }
             }
             _ = ticker.tick(), if !pending.is_empty() => {
-                let now = Instant::now();
                 let drained: Vec<(String, PendingSessionBuf)> = pending.drain().collect();
                 for (sid, buf) in drained {
-                    last_emit.insert(sid.clone(), now);
                     flush_session(&sid, buf.raw_bytes, &handle);
-                }
-                if last_emit.len() > 64 {
-                    last_emit.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
                 }
             }
         }

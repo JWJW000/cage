@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, RwLock};
 
 pub use client::{ConnectedSshSession, SshShellSender};
 pub use sftp::{SftpDirListing, SftpEntry, SftpTransferProgress};
@@ -122,7 +122,7 @@ pub struct TerminalExitEvent {
 pub struct ManagedSshEntry {
     pub summary: SessionSummary,
     pub session: Arc<ConnectedSshSession>,
-    pub shell: Mutex<SshShellSender>,
+    pub shell: SshShellSender,
 }
 
 /// Thread-safe registry of live SSH sessions and their multiplexed SFTP / tunnel handles.
@@ -183,7 +183,7 @@ impl SshSessionRegistry {
         let entry = Arc::new(ManagedSshEntry {
             summary: summary.clone(),
             session: connected,
-            shell: Mutex::new(shell),
+            shell,
         });
         self.sessions.write().await.insert(session_id, entry);
         Ok(summary)
@@ -209,22 +209,18 @@ impl SshSessionRegistry {
 
     pub async fn write(&self, session_id: &str, bytes: &[u8]) -> crate::Result<()> {
         let entry = self.get(session_id).await?;
-        let shell = entry.shell.lock().await;
-        shell.write(bytes).await
+        entry.shell.write(bytes).await
     }
 
     pub async fn resize(&self, session_id: &str, cols: u32, rows: u32) -> crate::Result<()> {
         let entry = self.get(session_id).await?;
-        let shell = entry.shell.lock().await;
-        shell.resize(cols, rows).await
+        entry.shell.resize(cols, rows).await
     }
 
     pub async fn disconnect(&self, session_id: &str) -> crate::Result<()> {
         self.tunnels.stop_for_session(session_id).await;
         if let Some(entry) = self.sessions.write().await.remove(session_id) {
-            if let Ok(shell) = entry.shell.try_lock() {
-                shell.close();
-            }
+            entry.shell.close();
             let _ = entry.session.disconnect().await;
         }
         Ok(())

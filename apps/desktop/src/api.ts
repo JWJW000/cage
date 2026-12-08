@@ -238,7 +238,7 @@ export async function terminalWrite(sessionId: string, text: string): Promise<vo
   }
   return invoke("terminal_write", {
     sessionId,
-    dataB64: encodeUtf8Base64(text),
+    data: text,
   });
 }
 

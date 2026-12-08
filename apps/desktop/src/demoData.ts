@@ -427,6 +427,34 @@ export class DemoBackend {
           buf = buf.slice(0, -1);
           this.emitText(sessionId, "\b \b");
         }
+      } else if (ch === "\x15") {
+        if (buf.length > 0) {
+          this.emitText(sessionId, "\b \b".repeat(buf.length));
+          buf = "";
+        }
+      } else if (ch === "\t") {
+        const lastSpace = buf.lastIndexOf(" ");
+        const token = lastSpace >= 0 ? buf.slice(lastSpace + 1) : buf;
+        const candidates = [
+          "deploy.sh",
+          "docker-compose.yml",
+          "nginx/",
+          "ls",
+          "cat",
+          "docker",
+          "whoami",
+          "clear",
+        ];
+        const matches = candidates.filter((c) => c.startsWith(token) && c !== token);
+        if (matches.length === 1) {
+          const suffix = matches[0].slice(token.length);
+          buf += suffix;
+          this.emitText(sessionId, suffix);
+        } else if (matches.length > 1) {
+          this.emitText(sessionId, `\r\n${matches.join("  ")}\r\n${prompt}${buf}`);
+        }
+      } else if (ch === "\x01" || ch === "\x05" || ch === "\x0b") {
+        // Ignore cursor navigation control chars in simple demo shell
       } else {
         buf += ch;
         this.emitText(sessionId, ch);

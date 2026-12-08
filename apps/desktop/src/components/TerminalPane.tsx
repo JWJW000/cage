@@ -136,6 +136,7 @@ interface TerminalPaneProps {
   visible: boolean;
   focusedSplit?: boolean;
   onFocus?: () => void;
+  onUserInput?: () => void;
   registerController: (sessionId: string, ctrl: TerminalController | null) => void;
   pendingChunks?: string[];
   onFlushedPending: (sessionId: string) => void;
@@ -149,6 +150,7 @@ export const TerminalPane = memo(function TerminalPane({
   visible,
   focusedSplit,
   onFocus,
+  onUserInput,
   registerController,
   pendingChunks = EMPTY_CHUNKS,
   onFlushedPending,
@@ -162,6 +164,10 @@ export const TerminalPane = memo(function TerminalPane({
   const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const resizeTimerRef = useRef<number | null>(null);
   const rafFitRef = useRef<number | null>(null);
+  const writeQueueRef = useRef<string>("");
+  const writeInFlightRef = useRef<boolean>(false);
+  const onUserInputRef = useRef(onUserInput);
+  onUserInputRef.current = onUserInput;
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -189,6 +195,9 @@ export const TerminalPane = memo(function TerminalPane({
           : "bar",
       cursorBlink: true,
       scrollback: 6000,
+      smoothScrollDuration: 0,
+      scrollOnUserInput: true,
+      drawBoldTextInBrightColors: true,
       allowProposedApi: true,
       macOptionIsMeta: true,
       theme: termTheme,
@@ -243,11 +252,38 @@ export const TerminalPane = memo(function TerminalPane({
       });
     }
 
+    let disposed = false;
+    writeQueueRef.current = "";
+    writeInFlightRef.current = false;
+
+    const flushWriteQueue = () => {
+      if (disposed || writeInFlightRef.current || !writeQueueRef.current) return;
+      const batch = writeQueueRef.current;
+      writeQueueRef.current = "";
+      writeInFlightRef.current = true;
+      void terminalWrite(sessionId, batch).finally(() => {
+        writeInFlightRef.current = false;
+        if (!disposed && writeQueueRef.current) {
+          flushWriteQueue();
+        }
+      });
+    };
+
+    const enqueueWrite = (data: string) => {
+      if (!data || disposed) return;
+      onUserInputRef.current?.();
+      writeQueueRef.current += data;
+      flushWriteQueue();
+    };
+
     const dataDisp = term.onData((data) => {
-      void terminalWrite(sessionId, data);
+      enqueueWrite(data);
     });
 
     const keyHandler = (ev: KeyboardEvent): boolean => {
+      if (ev.type !== "keydown") return true;
+      if (ev.isComposing) return true;
+
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "f") {
         ev.preventDefault();
         setSearchOpen(true);
@@ -257,6 +293,45 @@ export const TerminalPane = memo(function TerminalPane({
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
         return false;
       }
+
+      // Keep Tab & Shift+Tab strictly inside xterm for shell completion (never leak to DOM focus)
+      if (ev.key === "Tab" && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        return true;
+      }
+
+      // Native macOS terminal editing shortcuts (matches iTerm2 / Ghostty / Terminal.app)
+      if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        if (ev.key === "Backspace") {
+          ev.preventDefault();
+          enqueueWrite("\x15");
+          return false;
+        }
+        if (ev.key === "Delete") {
+          ev.preventDefault();
+          enqueueWrite("\x0b");
+          return false;
+        }
+        if (ev.key === "ArrowLeft") {
+          ev.preventDefault();
+          enqueueWrite("\x01");
+          return false;
+        }
+        if (ev.key === "ArrowRight") {
+          ev.preventDefault();
+          enqueueWrite("\x05");
+          return false;
+        }
+        if (ev.key.toLowerCase() === "c" && term.hasSelection()) {
+          const selected = term.getSelection();
+          if (selected) {
+            void navigator.clipboard?.writeText(selected).catch(() => {});
+            term.clearSelection();
+          }
+          ev.preventDefault();
+          return false;
+        }
+      }
+
       return true;
     };
     term.attachCustomKeyEventHandler(keyHandler);
@@ -283,7 +358,10 @@ export const TerminalPane = memo(function TerminalPane({
     });
 
     return () => {
+      disposed = true;
       fontsDisposed = true;
+      writeQueueRef.current = "";
+      writeInFlightRef.current = false;
       registerController(sessionId, null);
       if (rafFitRef.current !== null) cancelAnimationFrame(rafFitRef.current);
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
@@ -380,7 +458,13 @@ export const TerminalPane = memo(function TerminalPane({
     <div
       className={`terminal-host${focusedSplit ? " focused-split" : ""}`}
       style={{ background: termTheme.background }}
-      onMouseDown={() => onFocus?.()}
+      onMouseDown={(e) => {
+        onFocus?.();
+        const target = e.target as HTMLElement | null;
+        if (!target?.closest(".term-search-bar")) {
+          requestAnimationFrame(() => termRef.current?.focus());
+        }
+      }}
       data-testid={`terminal-pane-${sessionId}`}
     >
       {searchOpen && (

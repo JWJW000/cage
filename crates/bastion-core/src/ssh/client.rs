@@ -335,6 +335,34 @@ async fn authenticate_handle(
     Err(BastionError::AuthFailed(detail))
 }
 
+const STANDARD_PTY_MODES: &[(russh::Pty, u32)] = &[
+    (russh::Pty::VINTR, 0x03),
+    (russh::Pty::VQUIT, 0x1c),
+    (russh::Pty::VERASE, 0x7f),
+    (russh::Pty::VKILL, 0x15),
+    (russh::Pty::VEOF, 0x04),
+    (russh::Pty::VSTART, 0x11),
+    (russh::Pty::VSTOP, 0x13),
+    (russh::Pty::VSUSP, 0x1a),
+    (russh::Pty::VWERASE, 0x17),
+    (russh::Pty::VLNEXT, 0x16),
+    (russh::Pty::ICRNL, 1),
+    (russh::Pty::IXON, 1),
+    (russh::Pty::IUTF8, 1),
+    (russh::Pty::ISIG, 1),
+    (russh::Pty::ICANON, 1),
+    (russh::Pty::ECHO, 1),
+    (russh::Pty::ECHOE, 1),
+    (russh::Pty::ECHOK, 1),
+    (russh::Pty::ECHOCTL, 1),
+    (russh::Pty::ECHOKE, 1),
+    (russh::Pty::IEXTEN, 1),
+    (russh::Pty::OPOST, 1),
+    (russh::Pty::ONLCR, 1),
+    (russh::Pty::TTY_OP_ISPEED, 38_400),
+    (russh::Pty::TTY_OP_OSPEED, 38_400),
+];
+
 impl ConnectedSshSession {
     pub fn connect(
         req: &ConnectRequest,
@@ -490,7 +518,7 @@ impl ConnectedSshSession {
         .map_err(|_| BastionError::Ssh("打开 SSH 会话通道超时".into()))?
         .map_err(|e| BastionError::Ssh(format!("打开 SSH 会话通道失败: {e}")))?;
         channel
-            .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+            .request_pty(true, "xterm-256color", cols, rows, 0, 0, STANDARD_PTY_MODES)
             .await
             .map_err(|e| BastionError::Ssh(format!("请求 PTY 失败: {e}")))?;
         channel
@@ -513,11 +541,36 @@ impl ConnectedSshSession {
             let mut reason = "连接已关闭".to_string();
             loop {
                 tokio::select! {
+                    biased;
                     maybe_cmd = cmd_rx.recv() => {
                         match maybe_cmd {
-                            Some(ShellCommand::Write(bytes)) => {
+                            Some(ShellCommand::Write(mut bytes)) => {
+                                // Drain any already-queued keystrokes/backspace repeats into one SSH packet
+                                let mut pending_resize: Option<(u32, u32)> = None;
+                                let mut should_close = false;
+                                while let Ok(next_cmd) = cmd_rx.try_recv() {
+                                    match next_cmd {
+                                        ShellCommand::Write(more) => bytes.extend_from_slice(&more),
+                                        ShellCommand::Resize { cols, rows } => {
+                                            pending_resize = Some((cols, rows));
+                                        }
+                                        ShellCommand::Close => {
+                                            should_close = true;
+                                            break;
+                                        }
+                                    }
+                                }
                                 if channel.data(bytes.as_slice()).await.is_err() {
                                     reason = "写入终端失败".into();
+                                    break;
+                                }
+                                if let Some((c, r)) = pending_resize {
+                                    let _ = channel.window_change(c, r, 0, 0).await;
+                                }
+                                if should_close {
+                                    let _ = channel.eof().await;
+                                    let _ = channel.close().await;
+                                    reason = "用户主动断开".into();
                                     break;
                                 }
                             }

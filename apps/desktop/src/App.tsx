@@ -137,8 +137,22 @@ export function App() {
 
   const controllersRef = useRef<Map<string, TerminalController>>(new Map());
   const connectReqsRef = useRef<Map<string, ConnectRequest>>(new Map());
+  const lastUserInputAtRef = useRef<number>(0);
   const [pendingChunks, setPendingChunks] = useState<Record<string, string[]>>({});
   const toastTimerRef = useRef<number | null>(null);
+
+  const markUserInput = useCallback(() => {
+    lastUserInputAtRef.current = Date.now();
+  }, []);
+
+  const focusActiveTerminal = useCallback(
+    (explicitId?: string | null) => {
+      const target = explicitId ?? focusedPaneId ?? (activeTab !== "hosts" ? activeTab : null);
+      if (!target) return;
+      requestAnimationFrame(() => controllersRef.current.get(target)?.focus());
+    },
+    [focusedPaneId, activeTab],
+  );
 
   const notify = useCallback((msg: string, isError = false) => {
     if (!isError) return;
@@ -256,8 +270,10 @@ export function App() {
       return;
     }
     let cancelled = false;
-    const poll = async () => {
+    const poll = async (force = false) => {
       if (document.visibilityState === "hidden") return;
+      // Avoid running background SSH exec telemetry probes right while the user is typing or Tab-completing
+      if (!force && Date.now() - lastUserInputAtRef.current < 1500) return;
       try {
         const t = await pollServerTelemetry(activeSession.session_id);
         if (!cancelled) {
@@ -269,8 +285,8 @@ export function App() {
         // Ignore transient probe errors
       }
     };
-    void poll();
-    const timer = window.setInterval(() => void poll(), 6000);
+    void poll(true);
+    const timer = window.setInterval(() => void poll(false), 6000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -525,10 +541,12 @@ export function App() {
                 tabIndex={0}
                 className={`tab-btn${isActive ? " active" : ""}`}
                 data-testid={`tab-session-${s.session_id}`}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
                   setActiveTab(s.session_id);
                   setFocusedPaneId(s.session_id);
                   if (splitSecondId === s.session_id) setSplitSecondId(null);
+                  focusActiveTerminal(s.session_id);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") setActiveTab(s.session_id);
@@ -641,6 +659,7 @@ export function App() {
                     variant="ghost"
                     size="sm"
                     title="查找 (⌘F)"
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => controllersRef.current.get(activeSession.session_id)?.openSearch()}
                   >
                     <Search size={13} />
@@ -651,7 +670,11 @@ export function App() {
                     size="sm"
                     active={Boolean(splitSecondId)}
                     data-testid="toggle-split-btn"
-                    onClick={() => void handleToggleSplit()}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      void handleToggleSplit();
+                      focusActiveTerminal(activeSession.session_id);
+                    }}
                   >
                     <Columns2 size={13} />
                     分屏
@@ -663,7 +686,11 @@ export function App() {
                         size="sm"
                         active={rightTool === "sftp"}
                         data-testid="toggle-sftp-btn"
-                        onClick={() => setRightTool((t) => (t === "sftp" ? "none" : "sftp"))}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setRightTool((t) => (t === "sftp" ? "none" : "sftp"));
+                          focusActiveTerminal(activeSession.session_id);
+                        }}
                       >
                         <FolderOpen size={13} />
                         SFTP
@@ -673,7 +700,11 @@ export function App() {
                         size="sm"
                         active={rightTool === "tunnels"}
                         data-testid="toggle-tunnels-btn"
-                        onClick={() => setRightTool((t) => (t === "tunnels" ? "none" : "tunnels"))}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setRightTool((t) => (t === "tunnels" ? "none" : "tunnels"));
+                          focusActiveTerminal(activeSession.session_id);
+                        }}
                       >
                         <ArrowLeftRight size={13} />
                         端口转发{sessionTunnelCount > 0 ? ` · ${sessionTunnelCount}` : ""}
@@ -685,7 +716,11 @@ export function App() {
                     size="sm"
                     active={rightTool === "snippets"}
                     data-testid="toggle-snippets-btn"
-                    onClick={() => setRightTool((t) => (t === "snippets" ? "none" : "snippets"))}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setRightTool((t) => (t === "snippets" ? "none" : "snippets"));
+                      focusActiveTerminal(activeSession.session_id);
+                    }}
                   >
                     <Code2 size={13} />
                     命令片段
@@ -696,6 +731,7 @@ export function App() {
                       size="sm"
                       data-testid="reconnect-session-btn"
                       disabled={connectingId === activeSession.session_id}
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => void handleReconnectSession(activeSession.session_id)}
                     >
                       <RotateCw size={13} />
@@ -705,6 +741,7 @@ export function App() {
                   <Button
                     variant="ghost"
                     size="sm"
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => void handleCloseSession(activeSession.session_id)}
                   >
                     <Unplug size={13} />
@@ -750,6 +787,7 @@ export function App() {
                         visible={isVis}
                         focusedSplit={Boolean(splitSecondId) && focusedPaneId === s.session_id}
                         onFocus={() => setFocusedPaneId(s.session_id)}
+                        onUserInput={markUserInput}
                         registerController={registerController}
                         pendingChunks={pendingChunks[s.session_id]}
                         onFlushedPending={flushPending}
@@ -765,7 +803,10 @@ export function App() {
                   sessionId={activeSession.session_id}
                   progress={sftpProgress}
                   onNotify={notify}
-                  onClose={() => setRightTool("none")}
+                  onClose={() => {
+                    setRightTool("none");
+                    focusActiveTerminal(activeSession.session_id);
+                  }}
                 />
               )}
 
@@ -777,7 +818,10 @@ export function App() {
                   activeTunnels={activeTunnels}
                   onRefresh={refreshBootstrap}
                   onNotify={notify}
-                  onClose={() => setRightTool("none")}
+                  onClose={() => {
+                    setRightTool("none");
+                    focusActiveTerminal(activeSession.session_id);
+                  }}
                 />
               )}
 
@@ -787,7 +831,10 @@ export function App() {
                   onRunSnippet={handleRunSnippet}
                   onRefresh={refreshBootstrap}
                   onNotify={notify}
-                  onClose={() => setRightTool("none")}
+                  onClose={() => {
+                    setRightTool("none");
+                    focusActiveTerminal(activeSession.session_id);
+                  }}
                 />
               )}
             </div>

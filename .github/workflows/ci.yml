@@ -16,12 +16,12 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run workspace unit tests
+      - name: Run workspace unit & SSH integration tests
         run: cargo test --workspace
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build release binary
-        run: cargo build --release -p cage-cli
+        run: cargo build --release -p bastion-cli
 
   desktop-frontend:
     name: Desktop UI Typecheck & Build
@@ -67,7 +67,7 @@ jobs:
         run: |
           cargo test --workspace
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo build -p cage-cli
+          cargo build -p bastion-cli
       - name: Build desktop frontend dist
         working-directory: apps/desktop
         run: |
@@ -75,12 +75,12 @@ jobs:
           pnpm run build
       - name: Run Desktop Tauri Clippy & Tests
         env:
-          CAGE_CLI_BIN: ${{ github.workspace }}/target/debug/cage
+          BASTION_CLI_BIN: ${{ github.workspace }}/target/debug/bastion
         run: |
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol --all-targets -- -D warnings
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
       - name: Validate Homebrew & install script syntax
         run: |
-          ruby -c packaging/homebrew/cage.rb
-          ruby -c packaging/homebrew/Casks/cage.rb
+          ruby -c packaging/homebrew/bastion.rb
+          ruby -c packaging/homebrew/Casks/bastion.rb
           sh -n packaging/install.sh

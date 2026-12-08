@@ -1,26 +1,27 @@
 [package]
-name = "cage-desktop"
-version = "0.8.0"
+name = "bastion-desktop"
+version = "0.1.0"
 edition = "2021"
-description = "Cage — Multi-Agent Parallel Workbench"
-authors = ["cage contributors"]
+description = "Bastion — Native SSH, SFTP & Port Forwarding Workbench"
+authors = ["bastion contributors"]
 
 [lib]
-name = "cage_desktop_lib"
+name = "bastion_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [features]
-# Required for production builds so Tauri embeds ../dist instead of connecting to devUrl
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
-cage-core = { path = "../../../crates/cage-core" }
+bastion-core = { path = "../../../crates/bastion-core" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 

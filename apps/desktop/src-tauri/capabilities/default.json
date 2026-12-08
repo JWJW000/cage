@@ -1,14 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for Cage desktop windows",
-  "windows": ["main", "popover"],
+  "description": "Default capability for Bastion desktop window",
+  "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:event:default",
     "core:window:allow-start-dragging",
     "core:window:allow-show",
     "core:window:allow-hide",
-    "core:window:allow-set-focus",
-    "core:window:allow-set-position"
+    "core:window:allow-set-focus"
   ]
 }

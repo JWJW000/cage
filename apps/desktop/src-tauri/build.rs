@@ -4,16 +4,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    stage_cage_cli_sidecar();
+    stage_bastion_cli_sidecar();
     tauri_build::build();
 }
 
-fn stage_cage_cli_sidecar() {
-    println!("cargo:rerun-if-env-changed=CAGE_CLI_BIN");
-    println!("cargo:rerun-if-changed=../../../crates/cage-cli/Cargo.toml");
-    println!("cargo:rerun-if-changed=../../../crates/cage-cli/src");
-    println!("cargo:rerun-if-changed=../../../crates/cage-core/Cargo.toml");
-    println!("cargo:rerun-if-changed=../../../crates/cage-core/src");
+fn stage_bastion_cli_sidecar() {
+    println!("cargo:rerun-if-env-changed=BASTION_CLI_BIN");
+    println!("cargo:rerun-if-changed=../../../crates/bastion-cli/Cargo.toml");
+    println!("cargo:rerun-if-changed=../../../crates/bastion-cli/src");
+    println!("cargo:rerun-if-changed=../../../crates/bastion-core/Cargo.toml");
+    println!("cargo:rerun-if-changed=../../../crates/bastion-core/src");
 
     let manifest_dir = PathBuf::from(
         env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"),
@@ -21,17 +21,13 @@ fn stage_cage_cli_sidecar() {
     let target = env::var("TARGET").expect("TARGET should be set");
     let host = env::var("HOST").unwrap_or_else(|_| target.clone());
     let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-    let exe_suffix = if target.contains("windows") {
-        ".exe"
-    } else {
-        ""
-    };
+    let exe_suffix = if target.contains("windows") { ".exe" } else { "" };
 
     let bin_dir = manifest_dir.join("binaries");
     fs::create_dir_all(&bin_dir).expect("failed to create binaries directory");
-    let dest = bin_dir.join(format!("cage-{target}{exe_suffix}"));
+    let dest = bin_dir.join(format!("bastion-{target}{exe_suffix}"));
 
-    if let Some(cli_bin) = env::var_os("CAGE_CLI_BIN")
+    if let Some(cli_bin) = env::var_os("BASTION_CLI_BIN")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
     {
@@ -53,7 +49,7 @@ fn stage_cage_cli_sidecar() {
         .arg("--target-dir")
         .arg(&root_target_dir)
         .arg("-p")
-        .arg("cage-cli");
+        .arg("bastion-cli");
 
     if profile == "release" {
         cmd.arg("--release");
@@ -76,31 +72,27 @@ fn stage_cage_cli_sidecar() {
 
     let status = cmd
         .status()
-        .expect("failed to invoke cargo to build cage-cli sidecar");
+        .expect("failed to invoke cargo to build bastion-cli sidecar");
     assert!(
         status.success(),
-        "failed to build cage-cli sidecar (exit code: {:?})",
+        "failed to build bastion-cli sidecar (exit code: {:?})",
         status.code()
     );
 
-    let profile_dir = if profile == "release" {
-        "release"
-    } else {
-        "debug"
-    };
+    let profile_dir = if profile == "release" { "release" } else { "debug" };
     let built_bin = if target != host {
         root_target_dir
             .join(&target)
             .join(profile_dir)
-            .join(format!("cage{exe_suffix}"))
+            .join(format!("bastion{exe_suffix}"))
     } else {
         root_target_dir
             .join(profile_dir)
-            .join(format!("cage{exe_suffix}"))
+            .join(format!("bastion{exe_suffix}"))
     };
     assert!(
         built_bin.is_file(),
-        "expected built cage-cli binary at {}",
+        "expected built bastion-cli binary at {}",
         built_bin.display()
     );
 
@@ -113,7 +105,7 @@ fn copy_executable(src: &Path, dest: &Path) {
     }
     fs::copy(src, dest).unwrap_or_else(|e| {
         panic!(
-            "failed to copy cage-cli sidecar from {} to {}: {e}",
+            "failed to copy bastion-cli sidecar from {} to {}: {e}",
             src.display(),
             dest.display()
         )

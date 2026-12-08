@@ -1,0 +1,371 @@
+import "@xterm/xterm/css/xterm.css";
+import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import { WebglAddon } from "@xterm/addon-webgl";
+import { Terminal, type ITheme } from "@xterm/xterm";
+import { ChevronDown, ChevronUp, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { decodeBase64Bytes, terminalResize, terminalWrite } from "../api";
+import type { BastionSettings } from "../types";
+
+export const TERMINAL_THEMES: Record<string, ITheme> = {
+  graphite: {
+    background: "#0e1014",
+    foreground: "#e8ecf4",
+    cursor: "#4c8bf5",
+    cursorAccent: "#0e1014",
+    selectionBackground: "rgba(76, 139, 245, 0.30)",
+    black: "#1b1f27",
+    red: "#ef6b73",
+    green: "#45d08a",
+    yellow: "#f0b756",
+    blue: "#5c9cf5",
+    magenta: "#c297ff",
+    cyan: "#56d4dd",
+    white: "#d5dce6",
+    brightBlack: "#5b6475",
+    brightRed: "#f78c93",
+    brightGreen: "#6be0a4",
+    brightYellow: "#f5cb7d",
+    brightBlue: "#82b4fa",
+    brightMagenta: "#d5b8ff",
+    brightCyan: "#7fe3eb",
+    brightWhite: "#ffffff",
+  },
+  porcelain: {
+    background: "#fbfcfe",
+    foreground: "#171c26",
+    cursor: "#2563eb",
+    cursorAccent: "#ffffff",
+    selectionBackground: "rgba(37, 99, 235, 0.22)",
+    black: "#1f2937",
+    red: "#dc2626",
+    green: "#15803d",
+    yellow: "#b45309",
+    blue: "#2563eb",
+    magenta: "#7c3aed",
+    cyan: "#0e7490",
+    white: "#e5e7eb",
+    brightBlack: "#6b7280",
+    brightRed: "#ef4444",
+    brightGreen: "#16a34a",
+    brightYellow: "#d97706",
+    brightBlue: "#3b82f6",
+    brightMagenta: "#8b5cf6",
+    brightCyan: "#0891b2",
+    brightWhite: "#ffffff",
+  },
+  "tokyo-night": {
+    background: "#131622",
+    foreground: "#c0caf5",
+    cursor: "#7aa2f7",
+    cursorAccent: "#131622",
+    selectionBackground: "rgba(122, 162, 247, 0.28)",
+    black: "#15161e",
+    red: "#f7768e",
+    green: "#9ece6a",
+    yellow: "#e0af68",
+    blue: "#7aa2f7",
+    magenta: "#bb9af7",
+    cyan: "#7dcfff",
+    white: "#a9b1d6",
+    brightBlack: "#414868",
+    brightRed: "#f7768e",
+    brightGreen: "#9ece6a",
+    brightYellow: "#e0af68",
+    brightBlue: "#7aa2f7",
+    brightMagenta: "#bb9af7",
+    brightCyan: "#7dcfff",
+    brightWhite: "#c0caf5",
+  },
+  nord: {
+    background: "#242933",
+    foreground: "#e5e9f0",
+    cursor: "#88c0d0",
+    cursorAccent: "#242933",
+    selectionBackground: "rgba(136, 192, 208, 0.28)",
+    black: "#3b4252",
+    red: "#bf616a",
+    green: "#a3be8c",
+    yellow: "#ebcb8b",
+    blue: "#81a1c1",
+    magenta: "#b48ead",
+    cyan: "#88c0d0",
+    white: "#e5e9f0",
+    brightBlack: "#4c566a",
+    brightRed: "#d0727a",
+    brightGreen: "#b5d19d",
+    brightYellow: "#f2d69f",
+    brightBlue: "#93b4d4",
+    brightMagenta: "#c59fc0",
+    brightCyan: "#8fbcbb",
+    brightWhite: "#eceff4",
+  },
+};
+
+export interface TerminalController {
+  writeBase64: (b64: string) => void;
+  focus: () => void;
+  openSearch: () => void;
+  clear: () => void;
+}
+
+interface TerminalPaneProps {
+  sessionId: string;
+  settings: BastionSettings;
+  visible: boolean;
+  focusedSplit?: boolean;
+  onFocus?: () => void;
+  registerController: (sessionId: string, ctrl: TerminalController | null) => void;
+  pendingChunks: string[];
+  onFlushedPending: (sessionId: string) => void;
+}
+
+export function TerminalPane({
+  sessionId,
+  settings,
+  visible,
+  focusedSplit,
+  onFocus,
+  registerController,
+  pendingChunks,
+  onFlushedPending,
+}: TerminalPaneProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const searchRef = useRef<SearchAddon | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const termTheme =
+    TERMINAL_THEMES[settings.terminal_theme] ??
+    (settings.theme === "light" ? TERMINAL_THEMES.porcelain : TERMINAL_THEMES.graphite);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const term = new Terminal({
+      fontSize: settings.terminal_font_size || 13,
+      fontFamily: settings.terminal_font_family || "JetBrains Mono, SF Mono, Menlo, monospace",
+      cursorStyle:
+        settings.cursor_style === "block" || settings.cursor_style === "underline"
+          ? settings.cursor_style
+          : "bar",
+      cursorBlink: true,
+      scrollback: 8000,
+      allowProposedApi: true,
+      macOptionIsMeta: true,
+      theme: termTheme,
+    });
+
+    const fit = new FitAddon();
+    const search = new SearchAddon();
+    const links = new WebLinksAddon();
+    term.loadAddon(fit);
+    term.loadAddon(search);
+    term.loadAddon(links);
+    term.open(el);
+
+    try {
+      const webgl = new WebglAddon();
+      webgl.onContextLoss(() => {
+        webgl.dispose();
+      });
+      term.loadAddon(webgl);
+    } catch {
+      // Automatic fallback to standard canvas/DOM renderer
+    }
+
+    termRef.current = term;
+    fitRef.current = fit;
+    searchRef.current = search;
+
+    const doFit = () => {
+      if (!el.offsetWidth || !el.offsetHeight) return;
+      try {
+        fit.fit();
+        void terminalResize(sessionId, term.cols, term.rows);
+      } catch {
+        // Ignore transient layout measurements
+      }
+    };
+
+    requestAnimationFrame(doFit);
+
+    const dataDisp = term.onData((data) => {
+      void terminalWrite(sessionId, data);
+    });
+
+    const keyHandler = (ev: KeyboardEvent): boolean => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "f") {
+        ev.preventDefault();
+        setSearchOpen(true);
+        setTimeout(() => searchInputRef.current?.focus(), 20);
+        return false;
+      }
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+        return false;
+      }
+      return true;
+    };
+    term.attachCustomKeyEventHandler(keyHandler);
+
+    const ro = new ResizeObserver(() => {
+      doFit();
+    });
+    ro.observe(el);
+
+    registerController(sessionId, {
+      writeBase64: (b64: string) => {
+        try {
+          term.write(decodeBase64Bytes(b64));
+        } catch {
+          // Ignore malformed chunk
+        }
+      },
+      focus: () => term.focus(),
+      openSearch: () => {
+        setSearchOpen(true);
+        setTimeout(() => searchInputRef.current?.focus(), 20);
+      },
+      clear: () => term.clear(),
+    });
+
+    return () => {
+      registerController(sessionId, null);
+      ro.disconnect();
+      dataDisp.dispose();
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+      searchRef.current = null;
+    };
+    // Mount once per sessionId; appearance updates are applied reactively below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term || pendingChunks.length === 0) return;
+    for (const chunk of pendingChunks) {
+      try {
+        term.write(decodeBase64Bytes(chunk));
+      } catch {
+        // Ignore
+      }
+    }
+    onFlushedPending(sessionId);
+  }, [pendingChunks, sessionId, onFlushedPending]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.theme = termTheme;
+    term.options.fontSize = settings.terminal_font_size || 13;
+    term.options.fontFamily =
+      settings.terminal_font_family || "JetBrains Mono, SF Mono, Menlo, monospace";
+    term.options.cursorStyle =
+      settings.cursor_style === "block" || settings.cursor_style === "underline"
+        ? settings.cursor_style
+        : "bar";
+    requestAnimationFrame(() => {
+      try {
+        fitRef.current?.fit();
+        if (termRef.current) {
+          void terminalResize(sessionId, termRef.current.cols, termRef.current.rows);
+        }
+      } catch {
+        // Ignore
+      }
+    });
+  }, [
+    sessionId,
+    settings.terminal_font_size,
+    settings.terminal_font_family,
+    settings.cursor_style,
+    termTheme,
+  ]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const id = requestAnimationFrame(() => {
+      try {
+        fitRef.current?.fit();
+        if (termRef.current) {
+          void terminalResize(sessionId, termRef.current.cols, termRef.current.rows);
+          termRef.current.focus();
+        }
+      } catch {
+        // Ignore
+      }
+    });
+    return () => cancelAnimationFrame(id);
+  }, [visible, sessionId]);
+
+  const runSearch = (dir: "next" | "prev") => {
+    if (!searchQuery.trim()) return;
+    if (dir === "next") searchRef.current?.findNext(searchQuery);
+    else searchRef.current?.findPrevious(searchQuery);
+  };
+
+  return (
+    <div
+      className={`terminal-host${focusedSplit ? " focused-split" : ""}`}
+      style={{ background: termTheme.background }}
+      onMouseDown={() => onFocus?.()}
+      data-testid={`terminal-pane-${sessionId}`}
+    >
+      {searchOpen && (
+        <div className="term-search-bar" data-testid="terminal-search-bar">
+          <input
+            ref={searchInputRef}
+            value={searchQuery}
+            placeholder="查找终端输出"
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              if (e.target.value) searchRef.current?.findNext(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                runSearch(e.shiftKey ? "prev" : "next");
+              } else if (e.key === "Escape") {
+                setSearchOpen(false);
+                termRef.current?.focus();
+              }
+            }}
+          />
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            title="上一项"
+            onClick={() => runSearch("prev")}
+          >
+            <ChevronUp size={14} />
+          </button>
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            title="下一项"
+            onClick={() => runSearch("next")}
+          >
+            <ChevronDown size={14} />
+          </button>
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            title="关闭"
+            onClick={() => {
+              setSearchOpen(false);
+              termRef.current?.focus();
+            }}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+      <div ref={containerRef} className="xterm-mount" />
+    </div>
+  );
+}

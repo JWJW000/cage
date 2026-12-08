@@ -1,0 +1,904 @@
+use base64::Engine as _;
+use bastion_core::keychain;
+use bastion_core::ssh::sftp;
+use bastion_core::ssh::tunnel::TunnelManager;
+use bastion_core::ssh::{ConnectRequest, ConnectedSshSession, HostKeyPolicy, SshSessionRegistry};
+use bastion_core::ssh_config::{parse_default_ssh_config, scan_local_ssh_keys};
+use bastion_core::test_server::{start_test_server, TestServerConfig};
+use bastion_core::vault::{self, HostProfile, TunnelSpec};
+use bastion_core::{BastionError, Result};
+use clap::{Parser, Subcommand};
+use colored::Colorize;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::terminal;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+#[derive(Parser)]
+#[command(
+    name = "bastion",
+    version,
+    about = "Bastion — Native SSH, SFTP & Port Forwarding Workbench CLI"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// List saved hosts and ~/.ssh/config entries
+    Hosts {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save a host profile to the local vault
+    Add {
+        /// Display name (e.g. prod-api)
+        name: String,
+        /// Target in [user@]host[:port] format
+        target: String,
+        #[arg(long, default_value = "默认")]
+        group: String,
+        #[arg(short = 'i', long)]
+        key: Option<String>,
+        #[arg(short = 'J', long)]
+        jump: Option<String>,
+    },
+    /// Remove a saved host from the vault
+    Remove {
+        /// Host ID or exact name
+        id_or_name: String,
+    },
+    /// Open an interactive SSH terminal session
+    Ssh {
+        /// Host name, ~/.ssh/config alias, or [user@]host[:port]
+        target: String,
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+        #[arg(short = 'i', long)]
+        key: Option<String>,
+        #[arg(short = 'J', long)]
+        jump: Option<String>,
+        /// Automatically trust and save unknown host keys (TOFU)
+        #[arg(long)]
+        trust: bool,
+    },
+    /// Execute a command on a remote host over SSH
+    Exec {
+        /// Host name, ~/.ssh/config alias, or [user@]host[:port]
+        target: String,
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+        #[arg(short = 'i', long)]
+        key: Option<String>,
+        #[arg(short = 'J', long)]
+        jump: Option<String>,
+        #[arg(long)]
+        trust: bool,
+        #[arg(long)]
+        json: bool,
+        /// Command and arguments to execute remotely
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// Transfer and inspect files over SFTP
+    Sftp {
+        #[command(subcommand)]
+        action: SftpAction,
+    },
+    /// Start multiplexed SSH port forwarding tunnels (-L / -R / -D)
+    Tunnel {
+        /// Host name, ~/.ssh/config alias, or [user@]host[:port]
+        target: String,
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+        #[arg(short = 'i', long)]
+        key: Option<String>,
+        #[arg(short = 'J', long)]
+        jump: Option<String>,
+        /// Local forward: [bind_host:]bind_port:target_host:target_port
+        #[arg(short = 'L', long = "local")]
+        local: Vec<String>,
+        /// Remote forward: [bind_host:]bind_port:target_host:target_port
+        #[arg(short = 'R', long = "remote")]
+        remote: Vec<String>,
+        /// Dynamic SOCKS5 proxy: [bind_host:]bind_port
+        #[arg(short = 'D', long = "dynamic")]
+        dynamic: Vec<String>,
+        #[arg(long)]
+        trust: bool,
+        /// Optional JSON file to write bound tunnel info once active
+        #[arg(long, hide = true)]
+        ready_file: Option<PathBuf>,
+    },
+    /// Inspect local ~/.ssh keys and ssh-agent availability
+    Keys {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List saved command snippets
+    Snippets {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start an in-process SSH/SFTP/TCP-Forward server for automated E2E tests
+    #[command(hide = true)]
+    TestServer {
+        #[arg(long, default_value = "127.0.0.1:0")]
+        bind: String,
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long, default_value = "testuser")]
+        user: String,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        ready_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SftpAction {
+    /// List remote directory contents
+    Ls {
+        target: String,
+        #[arg(default_value = ".")]
+        path: String,
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+        #[arg(short = 'i', long)]
+        key: Option<String>,
+        #[arg(long)]
+        trust: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a remote text file
+    Cat {
+        target: String,
+        remote_path: String,
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+        #[arg(short = 'i', long)]
+        key: Option<String>,
+        #[arg(long)]
+        trust: bool,
+    },
+    /// Download a remote file to a local path
+    Get {
+        target: String,
+        remote_path: String,
+        local_path: PathBuf,
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+        #[arg(short = 'i', long)]
+        key: Option<String>,
+        #[arg(long)]
+        trust: bool,
+    },
+    /// Upload a local file to a remote path
+    Put {
+        target: String,
+        local_path: PathBuf,
+        remote_path: String,
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+        #[arg(short = 'i', long)]
+        key: Option<String>,
+        #[arg(long)]
+        trust: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let exit_code = match run(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("{} {}", "error:".red().bold(), err);
+            1
+        }
+    };
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+async fn run(cli: Cli) -> Result<i32> {
+    match cli.command {
+        Commands::Hosts { json } => cmd_hosts(json),
+        Commands::Add {
+            name,
+            target,
+            group,
+            key,
+            jump,
+        } => cmd_add(name, &target, group, key, jump),
+        Commands::Remove { id_or_name } => cmd_remove(&id_or_name),
+        Commands::Ssh {
+            target,
+            port,
+            key,
+            jump,
+            trust,
+        } => cmd_ssh(&target, port, key, jump, trust).await,
+        Commands::Exec {
+            target,
+            port,
+            key,
+            jump,
+            trust,
+            json,
+            cmd,
+        } => cmd_exec(&target, port, key, jump, trust, json, &cmd).await,
+        Commands::Sftp { action } => cmd_sftp(action).await,
+        Commands::Tunnel {
+            target,
+            port,
+            key,
+            jump,
+            local,
+            remote,
+            dynamic,
+            trust,
+            ready_file,
+        } => cmd_tunnel(&target, port, key, jump, local, remote, dynamic, trust, ready_file).await,
+        Commands::Keys { json } => cmd_keys(json),
+        Commands::Snippets { json } => cmd_snippets(json),
+        Commands::TestServer {
+            bind,
+            root,
+            user,
+            password,
+            ready_file,
+        } => cmd_test_server(&bind, root, user, password, ready_file).await,
+    }
+}
+
+fn cmd_hosts(json: bool) -> Result<i32> {
+    let mut vault_data = vault::load_vault();
+    for h in &mut vault_data.hosts {
+        h.has_saved_password = keychain::has_host_password(&h.id);
+    }
+    let ssh_cfg = parse_default_ssh_config();
+
+    if json {
+        let out = serde_json::json!({
+            "vault_hosts": vault_data.hosts,
+            "ssh_config_hosts": ssh_cfg,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(0);
+    }
+
+    if vault_data.hosts.is_empty() && ssh_cfg.is_empty() {
+        println!("{}", "暂无主机配置，使用 `bastion add <name> <user@host>` 添加。".dimmed());
+        return Ok(0);
+    }
+
+    if !vault_data.hosts.is_empty() {
+        println!("{}", "已保存主机".bold());
+        for h in &vault_data.hosts {
+            println!(
+                "  {}  {}@{}:{}  {}",
+                h.name.cyan().bold(),
+                h.username,
+                h.hostname,
+                h.port,
+                h.group.dimmed()
+            );
+        }
+    }
+    if !ssh_cfg.is_empty() {
+        if !vault_data.hosts.is_empty() {
+            println!();
+        }
+        println!("{}", "SSH Config".bold());
+        for h in &ssh_cfg {
+            println!(
+                "  {}  {}@{}:{}",
+                h.name.green().bold(),
+                h.username,
+                h.hostname,
+                h.port
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_add(
+    name: String,
+    target: &str,
+    group: String,
+    key: Option<String>,
+    jump: Option<String>,
+) -> Result<i32> {
+    let (user, host, port) = parse_target_spec(target)?;
+    let profile = HostProfile {
+        id: format!("host-{}", uuid::Uuid::new_v4().simple()),
+        name: name.clone(),
+        group,
+        hostname: host,
+        port,
+        username: user,
+        auth_kind: if key.is_some() { "key".into() } else { "auto".into() },
+        identity_file: key,
+        proxy_jump: jump,
+        ..HostProfile::default()
+    };
+    let saved = vault::upsert_host(profile)?;
+    println!(
+        "{} {} ({}@{}:{})",
+        "已保存".green().bold(),
+        saved.name,
+        saved.username,
+        saved.hostname,
+        saved.port
+    );
+    Ok(0)
+}
+
+fn cmd_remove(id_or_name: &str) -> Result<i32> {
+    let v = vault::load_vault();
+    let target_id = v
+        .hosts
+        .iter()
+        .find(|h| h.id == id_or_name || h.name == id_or_name)
+        .map(|h| h.id.clone())
+        .ok_or_else(|| BastionError::NotFound(format!("未找到主机: {id_or_name}")))?;
+    vault::delete_host(&target_id)?;
+    let _ = keychain::delete_host_password(&target_id);
+    println!("{} {}", "已移除".yellow().bold(), id_or_name);
+    Ok(0)
+}
+
+fn resolve_connect_request(
+    target: &str,
+    port_override: Option<u16>,
+    key_override: Option<String>,
+    jump_override: Option<String>,
+    trust: bool,
+) -> Result<ConnectRequest> {
+    let v = vault::load_vault();
+    let ssh_cfg = parse_default_ssh_config();
+
+    let mut req = if let Some(h) = v
+        .hosts
+        .iter()
+        .find(|h| h.name == target || h.id == target)
+        .or_else(|| ssh_cfg.iter().find(|h| h.name == target))
+    {
+        ConnectRequest::from_host_profile(h, 120, 32)
+    } else {
+        let (user, host, port) = parse_target_spec(target)?;
+        ConnectRequest {
+            hostname: host,
+            port,
+            username: user,
+            ..Default::default()
+        }
+    };
+
+    if let Some(p) = port_override {
+        req.port = p;
+    }
+    if let Some(k) = key_override {
+        req.identity_file = Some(k);
+        req.auth_kind = "key".into();
+    }
+    if let Some(j) = jump_override {
+        req.proxy_jump = Some(j);
+    }
+    if let Ok(pw) = std::env::var("BASTION_PASSWORD") {
+        if !pw.is_empty() {
+            req.password = Some(pw);
+        }
+    }
+    if trust {
+        req.host_key_policy = HostKeyPolicy::TrustAndSave;
+    }
+    Ok(req)
+}
+
+async fn cmd_ssh(
+    target: &str,
+    port: Option<u16>,
+    key: Option<String>,
+    jump: Option<String>,
+    trust: bool,
+) -> Result<i32> {
+    let (cols, rows) = terminal::size().unwrap_or((120, 32));
+    let mut req = resolve_connect_request(target, port, key, jump, trust)?;
+    req.cols = u32::from(cols);
+    req.rows = u32::from(rows);
+
+    let registry = Arc::new(SshSessionRegistry::new());
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+
+    let summary = registry.connect_with_shell(req, out_tx, exit_tx).await?;
+    let sid = summary.session_id.clone();
+
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = terminal::disable_raw_mode();
+        }
+    }
+    let _ = terminal::enable_raw_mode();
+    let _guard = RawModeGuard;
+
+    let stdout_task = tokio::spawn(async move {
+        let mut out = std::io::stdout();
+        while let Some(chunk) = out_rx.recv().await {
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&chunk.data_b64) {
+                let _ = out.write_all(&bytes);
+                let _ = out.flush();
+            }
+        }
+    });
+
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputMsg>();
+    std::thread::spawn(move || {
+        loop {
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => {
+                    if let Ok(ev) = event::read() {
+                        match ev {
+                            Event::Key(ke) => {
+                                if let Some(bytes) = key_event_to_bytes(ke) {
+                                    if input_tx.send(InputMsg::Bytes(bytes)).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Event::Resize(c, r)
+                                if input_tx.send(InputMsg::Resize(c, r)).is_err() =>
+                            {
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(false) => {
+                    if input_tx.is_closed() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            Some(msg) = input_rx.recv() => {
+                match msg {
+                    InputMsg::Bytes(b) => {
+                        if registry.write(&sid, &b).await.is_err() {
+                            break;
+                        }
+                    }
+                    InputMsg::Resize(c, r) => {
+                        let _ = registry.resize(&sid, u32::from(c), u32::from(r)).await;
+                    }
+                }
+            }
+            _ = exit_rx.recv() => {
+                break;
+            }
+        }
+    }
+
+    let _ = registry.disconnect(&sid).await;
+    drop(input_rx);
+    let _ = tokio::time::timeout(Duration::from_millis(200), stdout_task).await;
+    Ok(0)
+}
+
+enum InputMsg {
+    Bytes(Vec<u8>),
+    Resize(u16, u16),
+}
+
+fn key_event_to_bytes(ke: KeyEvent) -> Option<Vec<u8>> {
+    if ke.modifiers.contains(KeyModifiers::CONTROL) {
+        if let KeyCode::Char(c) = ke.code {
+            let low = c.to_ascii_lowercase() as u8;
+            if low.is_ascii_lowercase() {
+                return Some(vec![low - b'a' + 1]);
+            }
+        }
+    }
+    match ke.code {
+        KeyCode::Char(c) => Some(c.to_string().into_bytes()),
+        KeyCode::Enter => Some(vec![b'\r']),
+        KeyCode::Backspace => Some(vec![0x7f]),
+        KeyCode::Tab => Some(vec![b'\t']),
+        KeyCode::Esc => Some(vec![0x1b]),
+        KeyCode::Up => Some(b"\x1b[A".to_vec()),
+        KeyCode::Down => Some(b"\x1b[B".to_vec()),
+        KeyCode::Right => Some(b"\x1b[C".to_vec()),
+        KeyCode::Left => Some(b"\x1b[D".to_vec()),
+        KeyCode::Home => Some(b"\x1b[H".to_vec()),
+        KeyCode::End => Some(b"\x1b[F".to_vec()),
+        KeyCode::Delete => Some(b"\x1b[3~".to_vec()),
+        _ => None,
+    }
+}
+
+async fn cmd_exec(
+    target: &str,
+    port: Option<u16>,
+    key: Option<String>,
+    jump: Option<String>,
+    trust: bool,
+    json: bool,
+    cmd: &[String],
+) -> Result<i32> {
+    let req = resolve_connect_request(target, port, key, jump, trust)?;
+    let session = ConnectedSshSession::connect(&req).await?;
+    let command_str = cmd.join(" ");
+    let (code, stdout, stderr) = session.exec_command(&command_str, 60).await?;
+    let _ = session.disconnect().await;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "exit_code": code,
+                "stdout": stdout,
+                "stderr": stderr,
+            }))?
+        );
+    } else {
+        if !stdout.is_empty() {
+            print!("{stdout}");
+        }
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+    }
+    Ok(code as i32)
+}
+
+async fn cmd_sftp(action: SftpAction) -> Result<i32> {
+    match action {
+        SftpAction::Ls {
+            target,
+            path,
+            port,
+            key,
+            trust,
+            json,
+        } => {
+            let req = resolve_connect_request(&target, port, key, None, trust)?;
+            let session = ConnectedSshSession::connect(&req).await?;
+            let listing = sftp::list_dir(&session, &path).await?;
+            let _ = session.disconnect().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&listing)?);
+            } else {
+                println!("{}", listing.cwd.bold());
+                for e in &listing.entries {
+                    let kind = if e.is_dir { "d" } else { "-" };
+                    println!(
+                        "  {} {:>9}  {:>10}  {}",
+                        kind,
+                        e.permissions,
+                        e.size,
+                        if e.is_dir {
+                            e.name.cyan().bold().to_string()
+                        } else {
+                            e.name.clone()
+                        }
+                    );
+                }
+            }
+            Ok(0)
+        }
+        SftpAction::Cat {
+            target,
+            remote_path,
+            port,
+            key,
+            trust,
+        } => {
+            let req = resolve_connect_request(&target, port, key, None, trust)?;
+            let session = ConnectedSshSession::connect(&req).await?;
+            let content = sftp::read_text_file(&session, &remote_path, 4 * 1024 * 1024).await?;
+            let _ = session.disconnect().await;
+            print!("{content}");
+            Ok(0)
+        }
+        SftpAction::Get {
+            target,
+            remote_path,
+            local_path,
+            port,
+            key,
+            trust,
+        } => {
+            let req = resolve_connect_request(&target, port, key, None, trust)?;
+            let session = ConnectedSshSession::connect(&req).await?;
+            sftp::download_file(&session, &remote_path, &local_path, "cli-get".into(), |_| {})
+                .await?;
+            let _ = session.disconnect().await;
+            println!(
+                "{} {} -> {}",
+                "已下载".green().bold(),
+                remote_path,
+                local_path.display()
+            );
+            Ok(0)
+        }
+        SftpAction::Put {
+            target,
+            local_path,
+            remote_path,
+            port,
+            key,
+            trust,
+        } => {
+            let req = resolve_connect_request(&target, port, key, None, trust)?;
+            let session = ConnectedSshSession::connect(&req).await?;
+            sftp::upload_file(&session, &local_path, &remote_path, "cli-put".into(), |_| {})
+                .await?;
+            let _ = session.disconnect().await;
+            println!(
+                "{} {} -> {}",
+                "已上传".green().bold(),
+                local_path.display(),
+                remote_path
+            );
+            Ok(0)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_tunnel(
+    target: &str,
+    port: Option<u16>,
+    key: Option<String>,
+    jump: Option<String>,
+    local: Vec<String>,
+    remote: Vec<String>,
+    dynamic: Vec<String>,
+    trust: bool,
+    ready_file: Option<PathBuf>,
+) -> Result<i32> {
+    if local.is_empty() && remote.is_empty() && dynamic.is_empty() {
+        return Err(BastionError::InvalidInput(
+            "请至少指定一个 -L / -R / -D 转发规则".into(),
+        ));
+    }
+    let req = resolve_connect_request(target, port, key, jump, trust)?;
+    let session = Arc::new(ConnectedSshSession::connect(&req).await?);
+    let manager = TunnelManager::new();
+    let mut active = Vec::new();
+
+    for spec_str in local {
+        let spec = parse_forward_spec(&spec_str, "local")?;
+        active.push(
+            manager
+                .start_tunnel("cli".into(), Arc::clone(&session), spec)
+                .await?,
+        );
+    }
+    for spec_str in remote {
+        let spec = parse_forward_spec(&spec_str, "remote")?;
+        active.push(
+            manager
+                .start_tunnel("cli".into(), Arc::clone(&session), spec)
+                .await?,
+        );
+    }
+    for spec_str in dynamic {
+        let spec = parse_dynamic_spec(&spec_str)?;
+        active.push(
+            manager
+                .start_tunnel("cli".into(), Arc::clone(&session), spec)
+                .await?,
+        );
+    }
+
+    if let Some(rf) = ready_file {
+        let json = serde_json::to_string_pretty(&active)?;
+        std::fs::write(rf, json)?;
+    }
+
+    for t in &active {
+        println!(
+            "{} {} {}:{} -> {}:{}",
+            "转发就绪".green().bold(),
+            t.kind,
+            t.bind_host,
+            t.bind_port,
+            t.target_host,
+            t.target_port
+        );
+    }
+
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|e| BastionError::Ssh(format!("信号等待失败: {e}")))?;
+    manager.stop_for_session("cli").await;
+    let _ = session.disconnect().await;
+    Ok(0)
+}
+
+fn cmd_keys(json: bool) -> Result<i32> {
+    let keys = scan_local_ssh_keys();
+    let agent = std::env::var_os("SSH_AUTH_SOCK")
+        .map(PathBuf::from)
+        .is_some_and(|p| p.exists());
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ssh_agent_available": agent,
+                "keys": keys,
+            }))?
+        );
+    } else {
+        println!(
+            "ssh-agent: {}",
+            if agent { "已连接".green() } else { "未运行".dimmed() }
+        );
+        for k in &keys {
+            println!(
+                "  {}  {}  {}",
+                k.name.cyan().bold(),
+                k.key_type,
+                k.path.dimmed()
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_snippets(json: bool) -> Result<i32> {
+    let v = vault::load_vault();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&v.snippets)?);
+    } else {
+        for s in &v.snippets {
+            println!("  {}  {}  {}", s.name.cyan().bold(), s.group.dimmed(), s.command);
+        }
+    }
+    Ok(0)
+}
+
+async fn cmd_test_server(
+    bind: &str,
+    root: PathBuf,
+    user: String,
+    password: Option<String>,
+    ready_file: Option<PathBuf>,
+) -> Result<i32> {
+    let srv = start_test_server(
+        bind,
+        TestServerConfig {
+            username: user,
+            password,
+            authorized_keys: vec![],
+            sftp_root: root,
+            host_key: None,
+        },
+    )
+    .await?;
+
+    let info = serde_json::json!({
+        "addr": srv.addr.to_string(),
+        "port": srv.addr.port(),
+        "fingerprint": srv.host_fingerprint,
+    });
+    if let Some(rf) = ready_file {
+        std::fs::write(rf, serde_json::to_string_pretty(&info)?)?;
+    }
+    println!("{}", serde_json::to_string(&info)?);
+    let _ = std::io::stdout().flush();
+
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|e| BastionError::Ssh(format!("信号等待失败: {e}")))?;
+    srv.shutdown().await;
+    Ok(0)
+}
+
+fn parse_target_spec(spec: &str) -> Result<(String, String, u16)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(BastionError::InvalidInput("目标地址不能为空".into()));
+    }
+    let default_user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+    let (user, host_port) = match trimmed.split_once('@') {
+        Some((u, rest)) if !u.trim().is_empty() => (u.trim().to_string(), rest.trim()),
+        _ => (default_user, trimmed),
+    };
+    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+        if let Ok(port_num) = p.parse::<u16>() {
+            (h.trim().to_string(), port_num)
+        } else {
+            (host_port.to_string(), 22)
+        }
+    } else {
+        (host_port.to_string(), 22)
+    };
+    if host.is_empty() {
+        return Err(BastionError::InvalidInput(format!("无效主机地址: {spec}")));
+    }
+    Ok((user, host, port))
+}
+
+fn parse_forward_spec(raw: &str, kind: &str) -> Result<TunnelSpec> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    let (bind_host, bind_port, target_host, target_port) = match parts.as_slice() {
+        [bp, th, tp] => (
+            "127.0.0.1".to_string(),
+            bp.parse::<u16>()
+                .map_err(|_| BastionError::InvalidInput(format!("无效端口: {bp}")))?,
+            (*th).to_string(),
+            tp.parse::<u16>()
+                .map_err(|_| BastionError::InvalidInput(format!("无效目标端口: {tp}")))?,
+        ),
+        [bh, bp, th, tp] => (
+            (*bh).to_string(),
+            bp.parse::<u16>()
+                .map_err(|_| BastionError::InvalidInput(format!("无效端口: {bp}")))?,
+            (*th).to_string(),
+            tp.parse::<u16>()
+                .map_err(|_| BastionError::InvalidInput(format!("无效目标端口: {tp}")))?,
+        ),
+        _ => {
+            return Err(BastionError::InvalidInput(format!(
+                "转发规则格式应为 [bind_host:]bind_port:target_host:target_port，收到: {raw}"
+            )));
+        }
+    };
+    Ok(TunnelSpec {
+        id: format!("cli-tun-{}", uuid::Uuid::new_v4().simple()),
+        name: raw.to_string(),
+        host_id: String::new(),
+        kind: kind.to_string(),
+        bind_host,
+        bind_port,
+        target_host,
+        target_port,
+        auto_start: false,
+    })
+}
+
+fn parse_dynamic_spec(raw: &str) -> Result<TunnelSpec> {
+    let (bind_host, bind_port) = match raw.rsplit_once(':') {
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse::<u16>()
+                .map_err(|_| BastionError::InvalidInput(format!("无效端口: {p}")))?,
+        ),
+        None => (
+            "127.0.0.1".to_string(),
+            raw.parse::<u16>()
+                .map_err(|_| BastionError::InvalidInput(format!("无效端口: {raw}")))?,
+        ),
+    };
+    Ok(TunnelSpec {
+        id: format!("cli-socks-{}", uuid::Uuid::new_v4().simple()),
+        name: format!("SOCKS5 :{bind_port}"),
+        host_id: String::new(),
+        kind: "dynamic".into(),
+        bind_host,
+        bind_port,
+        target_host: String::new(),
+        target_port: 0,
+        auto_start: false,
+    })
+}

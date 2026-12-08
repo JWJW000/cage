@@ -1,45 +1,40 @@
 [workspace]
+members = ["crates/bastion-core", "crates/bastion-cli"]
+exclude = ["apps/desktop/src-tauri"]
 resolver = "2"
-members = [
-    "crates/cage-core",
-    "crates/cage-cli",
-]
-exclude = [
-    "apps/desktop/src-tauri",
-]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["cage contributors"]
-description = "Runtime guardian and dev process control plane for the vibe-coding era"
+authors = ["bastion contributors"]
 repository = "https://github.com/JWJW000/cage"
 
 [workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
-walkdir = "2"
-sysinfo = "0.33"
-regex = "1"
-thiserror = "2"
-toml = "0.8"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+rand = "0.10"
+russh = { version = "0.66.1", default-features = false, features = [
+  "ring",
+  "flate2",
+  "cipher-aes-cbc",
+  "cipher-aes-ctr",
+  "cipher-aes-gcm",
+  "kex-dh",
+  "kex-ecdh",
+  "key-ecdsa",
+  "key-rsa",
+  "key-encryption",
+  "hash-sha1",
+] }
+russh-sftp = "4.0.0"
+portable-pty = "0.9.0"
 clap = { version = "4", features = ["derive"] }
-clap_complete = "4"
-colored = "3"
-ratatui = "0.29"
+colored = "2"
 crossterm = "0.28"
-
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
-debug = 0
-
-[profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
-strip = true

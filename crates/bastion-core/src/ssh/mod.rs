@@ -1,0 +1,229 @@
+pub mod client;
+pub mod sftp;
+pub mod telemetry;
+pub mod tunnel;
+
+use crate::vault::HostProfile;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex, RwLock};
+
+pub use client::{ConnectedSshSession, SshShellSender};
+pub use sftp::{SftpDirListing, SftpEntry, SftpTransferProgress};
+pub use telemetry::ServerTelemetry;
+pub use tunnel::{ActiveTunnelInfo, TunnelManager};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostKeyPolicy {
+    #[default]
+    Strict,
+    TrustAndSave,
+    AcceptOnce,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectRequest {
+    pub host_id: Option<String>,
+    pub name: Option<String>,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    /// "auto" | "agent" | "key" | "password"
+    pub auth_kind: String,
+    pub password: Option<String>,
+    pub identity_file: Option<String>,
+    pub passphrase: Option<String>,
+    pub proxy_jump: Option<String>,
+    pub keepalive_secs: u64,
+    pub cols: u32,
+    pub rows: u32,
+    pub startup_command: Option<String>,
+    pub host_key_policy: HostKeyPolicy,
+    /// Optional override for known_hosts path (used by tests & isolated environments)
+    pub known_hosts_path: Option<PathBuf>,
+}
+
+impl Default for ConnectRequest {
+    fn default() -> Self {
+        Self {
+            host_id: None,
+            name: None,
+            hostname: String::new(),
+            port: 22,
+            username: std::env::var("USER").unwrap_or_else(|_| "root".into()),
+            auth_kind: "auto".into(),
+            password: None,
+            identity_file: None,
+            passphrase: None,
+            proxy_jump: None,
+            keepalive_secs: 20,
+            cols: 120,
+            rows: 32,
+            startup_command: None,
+            host_key_policy: HostKeyPolicy::Strict,
+            known_hosts_path: None,
+        }
+    }
+}
+
+impl ConnectRequest {
+    pub fn from_host_profile(h: &HostProfile, cols: u32, rows: u32) -> Self {
+        Self {
+            host_id: Some(h.id.clone()),
+            name: Some(h.name.clone()),
+            hostname: h.hostname.clone(),
+            port: h.port,
+            username: h.username.clone(),
+            auth_kind: h.auth_kind.clone(),
+            password: crate::keychain::get_host_password(&h.id),
+            identity_file: h.identity_file.clone(),
+            passphrase: None,
+            proxy_jump: h.proxy_jump.clone(),
+            keepalive_secs: h.keepalive_secs,
+            cols,
+            rows,
+            startup_command: h.startup_command.clone(),
+            host_key_policy: HostKeyPolicy::Strict,
+            known_hosts_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub host_id: Option<String>,
+    pub label: String,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub connected_at: DateTime<Utc>,
+    pub kind: String, // "ssh" | "local"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalOutputChunk {
+    pub session_id: String,
+    /// Base64-encoded raw terminal bytes (lossless UTF-8 / ANSI / binary)
+    pub data_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalExitEvent {
+    pub session_id: String,
+    pub reason: String,
+}
+
+pub struct ManagedSshEntry {
+    pub summary: SessionSummary,
+    pub session: Arc<ConnectedSshSession>,
+    pub shell: Mutex<SshShellSender>,
+}
+
+/// Thread-safe registry of live SSH sessions and their multiplexed SFTP / tunnel handles.
+#[derive(Default)]
+pub struct SshSessionRegistry {
+    sessions: RwLock<HashMap<String, Arc<ManagedSshEntry>>>,
+    pub tunnels: Arc<TunnelManager>,
+}
+
+impl SshSessionRegistry {
+    pub fn new() -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+            tunnels: Arc::new(TunnelManager::new()),
+        }
+    }
+
+    pub async fn connect_with_shell(
+        &self,
+        req: ConnectRequest,
+        output_tx: mpsc::UnboundedSender<TerminalOutputChunk>,
+        exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
+    ) -> crate::Result<SessionSummary> {
+        let session_id = format!("ssh-{}", uuid::Uuid::new_v4().simple());
+        let connected = Arc::new(ConnectedSshSession::connect(&req).await?);
+        let shell = connected
+            .open_pty_shell(
+                session_id.clone(),
+                req.cols.max(20),
+                req.rows.max(8),
+                req.startup_command.clone(),
+                output_tx,
+                exit_tx,
+            )
+            .await?;
+
+        let label = req
+            .name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{}@{}", req.username, req.hostname));
+
+        let summary = SessionSummary {
+            session_id: session_id.clone(),
+            host_id: req.host_id.clone(),
+            label,
+            hostname: req.hostname.clone(),
+            port: req.port,
+            username: req.username.clone(),
+            connected_at: Utc::now(),
+            kind: "ssh".into(),
+        };
+
+        if let Some(ref hid) = req.host_id {
+            crate::vault::touch_host_connected(hid);
+        }
+
+        let entry = Arc::new(ManagedSshEntry {
+            summary: summary.clone(),
+            session: connected,
+            shell: Mutex::new(shell),
+        });
+        self.sessions.write().await.insert(session_id, entry);
+        Ok(summary)
+    }
+
+    pub async fn get(&self, session_id: &str) -> crate::Result<Arc<ManagedSshEntry>> {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| crate::BastionError::NotFound(format!("SSH 会话不存在: {session_id}")))
+    }
+
+    pub async fn list(&self) -> Vec<SessionSummary> {
+        self.sessions
+            .read()
+            .await
+            .values()
+            .map(|e| e.summary.clone())
+            .collect()
+    }
+
+    pub async fn write(&self, session_id: &str, bytes: &[u8]) -> crate::Result<()> {
+        let entry = self.get(session_id).await?;
+        let shell = entry.shell.lock().await;
+        shell.write(bytes).await
+    }
+
+    pub async fn resize(&self, session_id: &str, cols: u32, rows: u32) -> crate::Result<()> {
+        let entry = self.get(session_id).await?;
+        let shell = entry.shell.lock().await;
+        shell.resize(cols, rows).await
+    }
+
+    pub async fn disconnect(&self, session_id: &str) -> crate::Result<()> {
+        self.tunnels.stop_for_session(session_id).await;
+        if let Some(entry) = self.sessions.write().await.remove(session_id) {
+            let _ = entry.session.disconnect().await;
+        }
+        Ok(())
+    }
+}

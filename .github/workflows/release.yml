@@ -30,7 +30,7 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            asset: cage-x86_64-unknown-linux-gnu.tar.gz
+            asset: bastion-x86_64-unknown-linux-gnu.tar.gz
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -38,12 +38,12 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release -p cage-cli --target ${{ matrix.target }}
+        run: cargo build --release -p bastion-cli --target ${{ matrix.target }}
       - name: Package tarball & SHA256
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/cage dist/cage
-          tar -czf ${{ matrix.asset }} -C dist cage
+          cp target/${{ matrix.target }}/release/bastion dist/bastion
+          tar -czf ${{ matrix.asset }} -C dist bastion
           shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
       - name: Upload CLI assets to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -77,131 +77,58 @@ jobs:
       - name: Install frontend dependencies
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile
-      - name: Build macOS arm64 & x86_64 cage-cli binaries
+      - name: Build macOS arm64 & x86_64 bastion-cli binaries
         run: |
-          cargo build --release -p cage-cli --target aarch64-apple-darwin
-          cargo build --release -p cage-cli --target x86_64-apple-darwin
-          test -x target/aarch64-apple-darwin/release/cage
-          test -x target/x86_64-apple-darwin/release/cage
+          cargo build --release -p bastion-cli --target aarch64-apple-darwin
+          cargo build --release -p bastion-cli --target x86_64-apple-darwin
+          test -x target/aarch64-apple-darwin/release/bastion
+          test -x target/x86_64-apple-darwin/release/bastion
           mkdir -p dist-arm64 dist-x64
-          cp target/aarch64-apple-darwin/release/cage dist-arm64/cage
-          cp target/x86_64-apple-darwin/release/cage dist-x64/cage
-          tar -czf cage-aarch64-apple-darwin.tar.gz -C dist-arm64 cage
-          tar -czf cage-x86_64-apple-darwin.tar.gz -C dist-x64 cage
-          shasum -a 256 cage-aarch64-apple-darwin.tar.gz > cage-aarch64-apple-darwin.tar.gz.sha256
-          shasum -a 256 cage-x86_64-apple-darwin.tar.gz > cage-x86_64-apple-darwin.tar.gz.sha256
+          cp target/aarch64-apple-darwin/release/bastion dist-arm64/bastion
+          cp target/x86_64-apple-darwin/release/bastion dist-x64/bastion
+          tar -czf bastion-aarch64-apple-darwin.tar.gz -C dist-arm64 bastion
+          tar -czf bastion-x86_64-apple-darwin.tar.gz -C dist-x64 bastion
+          shasum -a 256 bastion-aarch64-apple-darwin.tar.gz > bastion-aarch64-apple-darwin.tar.gz.sha256
+          shasum -a 256 bastion-x86_64-apple-darwin.tar.gz > bastion-x86_64-apple-darwin.tar.gz.sha256
       - name: Build Tauri macOS .app bundle
         working-directory: apps/desktop
         env:
-          CAGE_CLI_BIN: ${{ github.workspace }}/target/aarch64-apple-darwin/release/cage
+          BASTION_CLI_BIN: ${{ github.workspace }}/target/aarch64-apple-darwin/release/bastion
         run: pnpm tauri build --bundles app
       - name: Package macOS .dmg & .app.tar.gz
         run: |
           TAG="${GITHUB_REF_NAME}"
-          APP="apps/desktop/src-tauri/target/release/bundle/macos/Cage.app"
+          APP="apps/desktop/src-tauri/target/release/bundle/macos/Bastion.app"
           test -d "$APP"
-          test -x "$APP/Contents/MacOS/cage"
-          "$APP/Contents/MacOS/cage" --version
-          DMG="Cage-${TAG}-macos-arm64.dmg"
-          TAR="Cage-${TAG}-macos-arm64.app.tar.gz"
+          test -x "$APP/Contents/MacOS/bastion"
+          "$APP/Contents/MacOS/bastion" --version
+          DMG="Bastion-${TAG}-macos-arm64.dmg"
+          TAR="Bastion-${TAG}-macos-arm64.app.tar.gz"
           mkdir -p dmg-stage
-          cp -R "$APP" dmg-stage/Cage.app
+          cp -R "$APP" dmg-stage/Bastion.app
           ln -s /Applications dmg-stage/Applications
-          hdiutil create -volname "Cage ${TAG}" -srcfolder dmg-stage -ov -format UDZO "$DMG"
-          tar -czf "$TAR" -C "apps/desktop/src-tauri/target/release/bundle/macos" Cage.app
+          hdiutil create -volname "Bastion ${TAG}" -srcfolder dmg-stage -ov -format UDZO "$DMG"
+          tar -czf "$TAR" -C "apps/desktop/src-tauri/target/release/bundle/macos" Bastion.app
           shasum -a 256 "$DMG" > "${DMG}.sha256"
           shasum -a 256 "$TAR" > "${TAR}.sha256"
       - name: Upload macOS CLI & Desktop assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            cage-aarch64-apple-darwin.tar.gz
-            cage-aarch64-apple-darwin.tar.gz.sha256
-            cage-x86_64-apple-darwin.tar.gz
-            cage-x86_64-apple-darwin.tar.gz.sha256
-            Cage-*-macos-arm64.dmg
-            Cage-*-macos-arm64.dmg.sha256
-            Cage-*-macos-arm64.app.tar.gz
-            Cage-*-macos-arm64.app.tar.gz.sha256
+            bastion-aarch64-apple-darwin.tar.gz
+            bastion-aarch64-apple-darwin.tar.gz.sha256
+            bastion-x86_64-apple-darwin.tar.gz
+            bastion-x86_64-apple-darwin.tar.gz.sha256
+            Bastion-${{ github.ref_name }}-macos-arm64.dmg
+            Bastion-${{ github.ref_name }}-macos-arm64.dmg.sha256
+            Bastion-${{ github.ref_name }}-macos-arm64.app.tar.gz
+            Bastion-${{ github.ref_name }}-macos-arm64.app.tar.gz.sha256
 
-  update-homebrew-sha256:
-    name: Publish Release & Sync Homebrew SHA256
+  publish-release:
+    name: Publish GitHub Release
     needs: [build-cli, build-desktop-macos]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: softprops/action-gh-release@v2
         with:
-          ref: main
-      - name: Download release SHA256 checksums, verify, and update Homebrew files
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          VER="${TAG#v}"
-          SHA_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SHA_DIR"' EXIT
-          gh release download "$TAG" -p '*.sha256' -D "$SHA_DIR"
-          python3 - "$VER" "$SHA_DIR" <<'PY'
-          import pathlib, re, sys
-          ver, d = sys.argv[1], pathlib.Path(sys.argv[2])
-          sha_re = re.compile(r'^[0-9a-f]{64}$')
-          def require_sha(name):
-              p = d / name
-              if not p.is_file():
-                  raise SystemExit(f"Missing required checksum file: {name}")
-              sha = p.read_text().strip().split()[0].lower()
-              if not sha_re.fullmatch(sha):
-                  raise SystemExit(f"Invalid SHA256 in {name}: {sha!r}")
-              return sha
-          def sub_once(pattern, repl, text, label):
-              out, n = re.subn(pattern, repl, text)
-              if n != 1:
-                  raise SystemExit(f"Expected 1 replacement for {label}, got {n}")
-              return out
-          arm_cli = require_sha("cage-aarch64-apple-darwin.tar.gz.sha256")
-          x64_cli = require_sha("cage-x86_64-apple-darwin.tar.gz.sha256")
-          lin_cli = require_sha("cage-x86_64-unknown-linux-gnu.tar.gz.sha256")
-          dmg_sha = require_sha(f"Cage-v{ver}-macos-arm64.dmg.sha256")
-          formula = pathlib.Path("packaging/homebrew/cage.rb")
-          ftxt = formula.read_text()
-          ftxt = sub_once(r'version\s+"[^"]+"', f'version "{ver}"', ftxt, "formula version")
-          ftxt = sub_once(
-              r'assert_match\s+"[^"]+",\s*shell_output\("#\{bin\}/cage --version"\)',
-              f'assert_match "{ver}", shell_output("#{{bin}}/cage --version")',
-              ftxt,
-              "formula version test",
-          )
-          for target_url, sha in [
-              ("cage-aarch64-apple-darwin.tar.gz", arm_cli),
-              ("cage-x86_64-apple-darwin.tar.gz", x64_cli),
-              ("cage-x86_64-unknown-linux-gnu.tar.gz", lin_cli),
-          ]:
-              ftxt = sub_once(
-                  rf'(url\s+"[^"]*{re.escape(target_url)}"\n\s*sha256\s+)"[^"]+"',
-                  rf'\1"{sha}"',
-                  ftxt,
-                  f"formula sha256 {target_url}",
-              )
-          formula.write_text(ftxt)
-          cask = pathlib.Path("packaging/homebrew/Casks/cage.rb")
-          ctxt = cask.read_text()
-          ctxt = sub_once(r'version\s+"[^"]+"', f'version "{ver}"', ctxt, "cask version")
-          ctxt = sub_once(r'sha256\s+"[^"]+"', f'sha256 "{dmg_sha}"', ctxt, "cask sha256")
-          cask.write_text(ctxt)
-          PY
-          ruby -c packaging/homebrew/cage.rb
-          ruby -c packaging/homebrew/Casks/cage.rb
-      - name: Publish GitHub Release after all assets and checksums succeed
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: gh release edit "$TAG" --draft=false
-      - name: Commit updated Homebrew SHA256 to main
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet packaging/homebrew/; then
-            git add packaging/homebrew/cage.rb packaging/homebrew/Casks/cage.rb
-            git commit -m "chore(homebrew): sync ${GITHUB_REF_NAME} SHA256 checksums [skip ci]"
-            git push origin HEAD:main
-          fi
+          draft: false

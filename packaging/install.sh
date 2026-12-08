@@ -3,14 +3,14 @@ set -eu
 
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY CURL_HOME
 
-REPO="${CAGE_REPO:-JWJW000/cage}"
-VERSION="${CAGE_VERSION:-latest}"
-if [ -n "${CAGE_INSTALL_DIR:-}" ]; then
-  INSTALL_DIR="$CAGE_INSTALL_DIR"
+REPO="${BASTION_REPO:-JWJW000/cage}"
+VERSION="${BASTION_VERSION:-latest}"
+if [ -n "${BASTION_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR="$BASTION_INSTALL_DIR"
 elif [ -n "${HOME:-}" ]; then
   INSTALL_DIR="${HOME}/.local/bin"
 else
-  echo "Neither CAGE_INSTALL_DIR nor HOME is set" >&2
+  echo "Neither BASTION_INSTALL_DIR nor HOME is set" >&2
   exit 1
 fi
 case "$INSTALL_DIR" in
@@ -18,12 +18,12 @@ case "$INSTALL_DIR" in
 esac
 
 if [ "$(printf '%s\n' "$REPO" | wc -l)" -ne 1 ] || ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || printf '%s\n' "$REPO" | grep -Fq '..'; then
-  echo "Invalid CAGE_REPO: $REPO" >&2
+  echo "Invalid BASTION_REPO: $REPO" >&2
   exit 1
 fi
 
 if [ "$(printf '%s\n' "$VERSION" | wc -l)" -ne 1 ] || ! printf '%s\n' "$VERSION" | grep -Eq '^(latest|v?[0-9A-Za-z._-]+)$' || printf '%s\n' "$VERSION" | grep -Fq '..'; then
-  echo "Invalid CAGE_VERSION: $VERSION" >&2
+  echo "Invalid BASTION_VERSION: $VERSION" >&2
   exit 1
 fi
 
@@ -57,7 +57,7 @@ case "$OS" in
     ;;
 esac
 
-ASSET="cage-${TARGET}.tar.gz"
+ASSET="bastion-${TARGET}.tar.gz"
 if [ "$VERSION" = "latest" ]; then
   LATEST_URL="https://github.com/${REPO}/releases/latest"
   RESOLVED_URL="$(curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --max-redirs 5 --noproxy '*' -fsSL -o /dev/null -w '%{url_effective}' "$LATEST_URL")"
@@ -116,7 +116,7 @@ elif command -v sha256sum >/dev/null 2>&1; then
 elif command -v openssl >/dev/null 2>&1; then
   ACTUAL_SHA="$(openssl dgst -sha256 "${TMP_DIR}/${ASSET}" | awk '{print $NF}' | tr 'A-F' 'a-f')"
 else
-  echo "No SHA256 verification tool found (need shasum, sha256sum, or openssl)" >&2
+  echo "No SHA256 verification tool found" >&2
   exit 1
 fi
 
@@ -125,22 +125,22 @@ if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
   exit 1
 fi
 
-tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR" cage
-if [ ! -f "${TMP_DIR}/cage" ] || [ -L "${TMP_DIR}/cage" ]; then
-  echo "Archive did not contain a regular cage binary" >&2
+tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR" bastion
+if [ ! -f "${TMP_DIR}/bastion" ] || [ -L "${TMP_DIR}/bastion" ]; then
+  echo "Archive did not contain a regular bastion binary" >&2
   exit 1
 fi
 
 mkdir -p -- "$INSTALL_DIR"
-if [ -d "${INSTALL_DIR}/cage" ]; then
-  echo "Cannot install: ${INSTALL_DIR}/cage is an existing directory" >&2
+if [ -d "${INSTALL_DIR}/bastion" ]; then
+  echo "Cannot install: ${INSTALL_DIR}/bastion is an existing directory" >&2
   exit 1
 fi
-STAGE_BIN="$(mktemp "${INSTALL_DIR}/.cage.XXXXXX")"
-cp -- "${TMP_DIR}/cage" "$STAGE_BIN"
+STAGE_BIN="$(mktemp "${INSTALL_DIR}/.bastion.XXXXXX")"
+cp -- "${TMP_DIR}/bastion" "$STAGE_BIN"
 chmod 755 -- "$STAGE_BIN"
-mv -f -- "$STAGE_BIN" "${INSTALL_DIR}/cage"
+mv -f -- "$STAGE_BIN" "${INSTALL_DIR}/bastion"
 STAGE_BIN=""
 
-echo "Installed cage to ${INSTALL_DIR}/cage"
-echo "Run 'cage status' or 'cage tui' to get started."
+echo "Installed bastion to ${INSTALL_DIR}/bastion"
+echo "Run 'bastion hosts' or 'bastion ssh <target>' to get started."

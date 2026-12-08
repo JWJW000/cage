@@ -8,4 +8,20 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          xterm: [
+            "@xterm/xterm",
+            "@xterm/addon-fit",
+            "@xterm/addon-search",
+            "@xterm/addon-web-links",
+            "@xterm/addon-webgl",
+          ],
+          react: ["react", "react-dom"],
+        },
+      },
+    },
+  },
 });

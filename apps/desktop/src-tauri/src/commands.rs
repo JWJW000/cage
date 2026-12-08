@@ -1,0 +1,525 @@
+use crate::AppState;
+use base64::Engine as _;
+use bastion_core::keychain;
+use bastion_core::ssh::sftp::{self, SftpDirListing};
+use bastion_core::ssh::telemetry::{self, ServerTelemetry};
+use bastion_core::ssh::{ActiveTunnelInfo, ConnectRequest, SessionSummary};
+use bastion_core::vault::{self, BastionSettings, CommandSnippet, HostProfile, TunnelSpec};
+use bastion_core::{load_workspace_bootstrap, BastionError, WorkspaceBootstrap};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State};
+
+fn err_to_ipc(err: BastionError) -> String {
+    err.to_structured_json().to_string()
+}
+
+#[tauri::command]
+pub fn get_bootstrap() -> WorkspaceBootstrap {
+    load_workspace_bootstrap()
+}
+
+#[tauri::command]
+pub fn upsert_host(
+    mut host: HostProfile,
+    password: Option<String>,
+    clear_password: Option<bool>,
+) -> Result<HostProfile, String> {
+    let saved = vault::upsert_host(host.clone()).map_err(err_to_ipc)?;
+    host.id = saved.id.clone();
+
+    if clear_password.unwrap_or(false) {
+        let _ = keychain::delete_host_password(&saved.id);
+    } else if let Some(pw) = password {
+        if !pw.is_empty() {
+            keychain::save_host_password(&saved.id, &pw).map_err(err_to_ipc)?;
+        }
+    }
+
+    let mut out = saved;
+    out.has_saved_password = keychain::has_host_password(&out.id);
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn delete_host(host_id: String) -> Result<(), String> {
+    vault::delete_host(&host_id).map_err(err_to_ipc)?;
+    let _ = keychain::delete_host_password(&host_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn save_host_password(host_id: String, password: String) -> Result<(), String> {
+    keychain::save_host_password(&host_id, &password).map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub fn delete_host_password(host_id: String) -> Result<(), String> {
+    keychain::delete_host_password(&host_id).map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub fn upsert_tunnel(spec: TunnelSpec) -> Result<TunnelSpec, String> {
+    vault::upsert_tunnel(spec).map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub fn delete_tunnel(tunnel_id: String) -> Result<(), String> {
+    vault::delete_tunnel(&tunnel_id)
+        .map(|_| ())
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub fn upsert_snippet(snippet: CommandSnippet) -> Result<CommandSnippet, String> {
+    vault::upsert_snippet(snippet).map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub fn delete_snippet(snippet_id: String) -> Result<(), String> {
+    vault::delete_snippet(&snippet_id)
+        .map(|_| ())
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub fn save_settings(settings: BastionSettings) -> Result<BastionSettings, String> {
+    vault::save_settings(settings).map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn connect_ssh(
+    mut req: ConnectRequest,
+    save_password_to_keychain: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<SessionSummary, String> {
+    if req.password.as_deref().unwrap_or("").is_empty() {
+        if let Some(ref hid) = req.host_id {
+            req.password = keychain::get_host_password(hid);
+        }
+    } else if save_password_to_keychain.unwrap_or(false) {
+        if let (Some(ref hid), Some(ref pw)) = (&req.host_id, &req.password) {
+            let _ = keychain::save_host_password(hid, pw);
+        }
+    }
+
+    let summary = state
+        .ssh
+        .connect_with_shell(req, state.output_tx.clone(), state.exit_tx.clone())
+        .await
+        .map_err(err_to_ipc)?;
+
+    // Auto-start any saved tunnels bound to this host_id with auto_start == true
+    if let Some(ref hid) = summary.host_id {
+        let v = vault::load_vault();
+        if let Ok(entry) = state.ssh.get(&summary.session_id).await {
+            for t in v.tunnels.into_iter().filter(|t| t.host_id == *hid && t.auto_start) {
+                let _ = state
+                    .ssh
+                    .tunnels
+                    .start_tunnel(summary.session_id.clone(), Arc::clone(&entry.session), t)
+                    .await;
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn open_local_shell(
+    cols: u16,
+    rows: u16,
+    cwd: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SessionSummary, String> {
+    state
+        .local_pty
+        .spawn_shell(
+            cols,
+            rows,
+            cwd,
+            state.output_tx.clone(),
+            state.exit_tx.clone(),
+        )
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn disconnect_session(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if state.local_pty.has(&session_id).await {
+        state
+            .local_pty
+            .close(&session_id)
+            .await
+            .map_err(err_to_ipc)
+    } else {
+        state.ssh.disconnect(&session_id).await.map_err(err_to_ipc)
+    }
+}
+
+#[tauri::command]
+pub async fn terminal_write(
+    session_id: String,
+    data_b64: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&data_b64)
+        .map_err(|e| err_to_ipc(BastionError::InvalidInput(format!("base64 解码失败: {e}"))))?;
+
+    if state.local_pty.has(&session_id).await {
+        state
+            .local_pty
+            .write(&session_id, &bytes)
+            .await
+            .map_err(err_to_ipc)
+    } else {
+        state
+            .ssh
+            .write(&session_id, &bytes)
+            .await
+            .map_err(err_to_ipc)
+    }
+}
+
+#[tauri::command]
+pub async fn terminal_resize(
+    session_id: String,
+    cols: u32,
+    rows: u32,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if state.local_pty.has(&session_id).await {
+        let c = u16::try_from(cols.clamp(20, 500)).unwrap_or(120);
+        let r = u16::try_from(rows.clamp(8, 200)).unwrap_or(32);
+        state
+            .local_pty
+            .resize(&session_id, c, r)
+            .await
+            .map_err(err_to_ipc)
+    } else {
+        state
+            .ssh
+            .resize(&session_id, cols.clamp(20, 500), rows.clamp(8, 200))
+            .await
+            .map_err(err_to_ipc)
+    }
+}
+
+#[tauri::command]
+pub async fn list_active_sessions(state: State<'_, AppState>) -> Result<Vec<SessionSummary>, String> {
+    let mut list = state.ssh.list().await;
+    list.extend(state.local_pty.list().await);
+    list.sort_by_key(|s| s.connected_at);
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn poll_server_telemetry(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<ServerTelemetry, String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    telemetry::poll_server_telemetry(&entry.session)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_list_dir(
+    session_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<SftpDirListing, String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    sftp::list_dir(&entry.session, &path)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_read_text(
+    session_id: String,
+    remote_path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    sftp::read_text_file(&entry.session, &remote_path, 2 * 1024 * 1024)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_write_text(
+    session_id: String,
+    remote_path: String,
+    content: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    sftp::write_text_file(&entry.session, &remote_path, &content)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_upload(
+    app: AppHandle,
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    let transfer_id = format!("up-{}", chrono::Utc::now().timestamp_millis());
+    sftp::upload_file(
+        &entry.session,
+        &PathBuf::from(local_path),
+        &remote_path,
+        transfer_id,
+        |progress| {
+            let _ = app.emit("bastion://sftp-progress", &progress);
+        },
+    )
+    .await
+    .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_download(
+    app: AppHandle,
+    session_id: String,
+    remote_path: String,
+    local_path: String,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    let transfer_id = format!("down-{}", chrono::Utc::now().timestamp_millis());
+    sftp::download_file(
+        &entry.session,
+        &remote_path,
+        &PathBuf::from(local_path),
+        transfer_id,
+        |progress| {
+            let _ = app.emit("bastion://sftp-progress", &progress);
+        },
+    )
+    .await
+    .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_mkdir(
+    session_id: String,
+    remote_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    sftp::mkdir(&entry.session, &remote_path)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_rename(
+    session_id: String,
+    old_path: String,
+    new_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    sftp::rename(&entry.session, &old_path, &new_path)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_delete(
+    session_id: String,
+    remote_path: String,
+    is_dir: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    sftp::remove_entry(&entry.session, &remote_path, is_dir)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_chmod(
+    session_id: String,
+    remote_path: String,
+    mode: u32,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    sftp::chmod(&entry.session, &remote_path, mode)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn start_tunnel(
+    session_id: String,
+    spec: TunnelSpec,
+    state: State<'_, AppState>,
+) -> Result<ActiveTunnelInfo, String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    state
+        .ssh
+        .tunnels
+        .start_tunnel(session_id, Arc::clone(&entry.session), spec)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn stop_tunnel(tunnel_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.ssh.tunnels.stop_tunnel(&tunnel_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_active_tunnels(
+    state: State<'_, AppState>,
+) -> Result<Vec<ActiveTunnelInfo>, String> {
+    Ok(state.ssh.tunnels.list_active().await)
+}
+
+#[tauri::command]
+pub async fn pick_local_file() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = tokio::task::spawn_blocking(|| {
+            Command::new("/usr/bin/osascript")
+                .args(["-e", "POSIX path of (choose file)"])
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if p.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(p))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn pick_local_save_path(default_name: String) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let sanitized: String = default_name
+            .chars()
+            .filter(|c| !matches!(c, '/' | '\\' | '\0' | '\n' | '\r'))
+            .take(128)
+            .collect();
+        let safe_name = if sanitized.is_empty() {
+            "download.bin".to_string()
+        } else {
+            sanitized
+        };
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "POSIX path of (choose file name default name (item 1 of argv))",
+                    "-e",
+                    "end run",
+                    "--",
+                    &safe_name,
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if p.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(p))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = default_name;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub fn open_local_url(port: u16) -> Result<(), String> {
+    if port == 0 {
+        return Err(err_to_ipc(BastionError::InvalidInput("无效端口号".into())));
+    }
+    let url = format!("http://127.0.0.1:{port}");
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| err_to_ipc(BastionError::Io(e)))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reveal_in_finder(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err(err_to_ipc(BastionError::NotFound(format!(
+            "路径不存在: {path}"
+        ))));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg("--")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| err_to_ipc(BastionError::Io(e)))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_local_url_rejects_zero_port() {
+        assert!(open_local_url(0).is_err());
+    }
+
+    #[test]
+    fn reveal_in_finder_rejects_missing_path() {
+        assert!(reveal_in_finder("/nonexistent/bastion-test-path-xyz".into()).is_err());
+    }
+}

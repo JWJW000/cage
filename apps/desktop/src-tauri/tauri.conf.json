@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Cage",
-  "version": "0.8.0",
-  "identifier": "dev.cageapp.desktop",
+  "productName": "Bastion",
+  "version": "0.1.0",
+  "identifier": "dev.bastionapp.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -13,10 +13,10 @@
     "windows": [
       {
         "label": "main",
-        "title": "Cage",
-        "width": 1180,
-        "height": 760,
-        "minWidth": 900,
+        "title": "Bastion",
+        "width": 1260,
+        "height": 800,
+        "minWidth": 920,
         "minHeight": 600,
         "resizable": true,
         "center": true,
@@ -26,22 +26,9 @@
         "acceptFirstMouse": true,
         "trafficLightPosition": {
           "x": 16,
-          "y": 20
+          "y": 18
         },
-        "backgroundColor": "#121214"
-      },
-      {
-        "label": "popover",
-        "title": "Cage",
-        "url": "index.html?view=popover",
-        "width": 360,
-        "height": 480,
-        "resizable": false,
-        "decorations": false,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "visible": false,
-        "backgroundColor": "#121214"
+        "backgroundColor": "#111215"
       }
     ],
     "security": {
@@ -52,7 +39,7 @@
   "bundle": {
     "active": true,
     "targets": ["app"],
-    "externalBin": ["binaries/cage"],
+    "externalBin": ["binaries/bastion"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

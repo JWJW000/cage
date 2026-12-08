@@ -1,0 +1,477 @@
+use base64::Engine as _;
+use bastion_core::local_pty::LocalPtyRegistry;
+use bastion_core::ssh::sftp;
+use bastion_core::ssh::telemetry::poll_server_telemetry;
+use bastion_core::ssh::tunnel::TunnelManager;
+use bastion_core::ssh::{ConnectRequest, ConnectedSshSession, HostKeyPolicy, SshSessionRegistry};
+use bastion_core::test_server::{start_test_server, TestServerConfig};
+use bastion_core::vault::TunnelSpec;
+use bastion_core::BastionError;
+use russh::keys::ssh_key::LineEnding;
+use russh::keys::{Algorithm, PrivateKey};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "bastion-itest-{label}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn real_ssh_tofu_pubkey_shell_exec_telemetry_sftp_and_tunnels() {
+    let tmp = make_temp_dir("full");
+    let sftp_root = tmp.join("remote_root");
+    let known_hosts = tmp.join("known_hosts");
+
+    // Generate real Ed25519 client keypair
+    let client_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let client_key_path = tmp.join("id_ed25519_test");
+    client_key
+        .write_openssh_file(&client_key_path, LineEnding::LF)
+        .unwrap();
+
+    // Start real in-process SSH + SFTP + Direct-TCP server
+    let srv = start_test_server(
+        "127.0.0.1:0",
+        TestServerConfig {
+            username: "alice".into(),
+            password: Some("s3cret!".into()),
+            authorized_keys: vec![client_key.public_key().clone()],
+            sftp_root: sftp_root.clone(),
+            host_key: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let port = srv.addr.port();
+
+    // 1. Strict policy MUST reject unknown host key with structured HostKeyUnknown
+    let mut req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port,
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: Some("s3cret!".into()),
+        host_key_policy: HostKeyPolicy::Strict,
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let err = match ConnectedSshSession::connect(&req).await {
+        Ok(_) => panic!("strict policy should reject unknown host key"),
+        Err(e) => e,
+    };
+    match err {
+        BastionError::HostKeyUnknown { fingerprint, .. } => {
+            assert_eq!(fingerprint, srv.host_fingerprint);
+        }
+        other => panic!("expected HostKeyUnknown, got {other:?}"),
+    }
+
+    // 2. TrustAndSave learns host key and connects via password
+    req.host_key_policy = HostKeyPolicy::TrustAndSave;
+    let session = Arc::new(ConnectedSshSession::connect(&req).await.unwrap());
+
+    // 3. Exec command + Zero-agent telemetry probe
+    let (code, stdout, _) = session.exec_command("echo bastion_alive", 5).await.unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "bastion_alive");
+
+    let telemetry = poll_server_telemetry(&session).await.unwrap();
+    assert!(telemetry.available);
+    assert_eq!(telemetry.os_name, "Linux");
+    assert_eq!(telemetry.hostname, "bastion-test-node");
+    assert_eq!(telemetry.mem_total_mb, Some(8192));
+    assert_eq!(telemetry.disk_used_pct, Some(37));
+
+    // 4. Full SFTP lifecycle (mkdir, write_text, read_text, list, upload, download, rename, chmod, delete)
+    sftp::mkdir(&session, "/configs").await.unwrap();
+    sftp::write_text_file(&session, "/configs/nginx.conf", "worker_processes auto;\n")
+        .await
+        .unwrap();
+    let content = sftp::read_text_file(&session, "/configs/nginx.conf", 512 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(content, "worker_processes auto;\n");
+
+    let listing = sftp::list_dir(&session, "/configs").await.unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].name, "nginx.conf");
+
+    let local_up = tmp.join("upload.bin");
+    let payload: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&local_up, &payload).unwrap();
+    let mut progress_hits = 0usize;
+    sftp::upload_file(
+        &session,
+        &local_up,
+        "/configs/payload.bin",
+        "up-1".into(),
+        |_p| {
+            progress_hits += 1;
+        },
+    )
+    .await
+    .unwrap();
+    assert!(progress_hits >= 1);
+
+    let local_down = tmp.join("download.bin");
+    sftp::download_file(
+        &session,
+        "/configs/payload.bin",
+        &local_down,
+        "down-1".into(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&local_down).unwrap(), payload);
+
+    sftp::rename(&session, "/configs/payload.bin", "/configs/renamed.bin")
+        .await
+        .unwrap();
+    sftp::chmod(&session, "/configs/renamed.bin", 0o640)
+        .await
+        .unwrap();
+    sftp::remove_entry(&session, "/configs/renamed.bin", false)
+        .await
+        .unwrap();
+    let after_del = sftp::list_dir(&session, "/configs").await.unwrap();
+    assert_eq!(after_del.entries.len(), 1);
+
+    // 5. Real Local (-L) and Dynamic SOCKS5 (-D) port forwarding against a real TCP echo server
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = echo_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let tunnels = TunnelManager::new();
+    let local_fwd_spec = TunnelSpec {
+        id: "t-local".into(),
+        name: "Echo Local".into(),
+        host_id: "h1".into(),
+        kind: "local".into(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        target_host: "127.0.0.1".into(),
+        target_port: echo_port,
+        auto_start: false,
+    };
+    let active_local = tunnels
+        .start_tunnel("sess-1".into(), Arc::clone(&session), local_fwd_spec)
+        .await
+        .unwrap();
+    assert!(active_local.bind_port > 0);
+
+    let mut c = TcpStream::connect(("127.0.0.1", active_local.bind_port))
+        .await
+        .unwrap();
+    c.write_all(b"hello-local-tunnel").await.unwrap();
+    let mut reply = [0u8; 18];
+    c.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"hello-local-tunnel");
+    drop(c);
+
+    // Dynamic SOCKS5 (-D) test
+    let socks_spec = TunnelSpec {
+        id: "t-socks".into(),
+        name: "SOCKS5".into(),
+        host_id: "h1".into(),
+        kind: "dynamic".into(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        target_host: String::new(),
+        target_port: 0,
+        auto_start: false,
+    };
+    let active_socks = tunnels
+        .start_tunnel("sess-1".into(), Arc::clone(&session), socks_spec)
+        .await
+        .unwrap();
+
+    let mut sc = TcpStream::connect(("127.0.0.1", active_socks.bind_port))
+        .await
+        .unwrap();
+    // SOCKS5 greeting: ver=5, nmethods=1, no-auth=0
+    sc.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut greet_resp = [0u8; 2];
+    sc.read_exact(&mut greet_resp).await.unwrap();
+    assert_eq!(greet_resp, [0x05, 0x00]);
+    // SOCKS5 CONNECT to 127.0.0.1:echo_port
+    let mut connect_req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+    connect_req.extend_from_slice(&echo_port.to_be_bytes());
+    sc.write_all(&connect_req).await.unwrap();
+    let mut connect_resp = [0u8; 10];
+    sc.read_exact(&mut connect_resp).await.unwrap();
+    assert_eq!(connect_resp[0], 0x05);
+    assert_eq!(connect_resp[1], 0x00);
+
+    sc.write_all(b"hello-socks5").await.unwrap();
+    let mut socks_reply = [0u8; 12];
+    sc.read_exact(&mut socks_reply).await.unwrap();
+    assert_eq!(&socks_reply, b"hello-socks5");
+    drop(sc);
+
+    tunnels.stop_for_session("sess-1").await;
+    echo_task.abort();
+    session.disconnect().await.unwrap();
+
+    // 6. Subsequent Strict connect using Ed25519 private key succeeds (key already learned)
+    let registry = SshSessionRegistry::new();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+
+    let key_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port,
+        username: "alice".into(),
+        auth_kind: "key".into(),
+        identity_file: Some(client_key_path.to_string_lossy().into_owned()),
+        host_key_policy: HostKeyPolicy::Strict,
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let summary = registry
+        .connect_with_shell(key_req, out_tx, exit_tx)
+        .await
+        .unwrap();
+
+    registry.resize(&summary.session_id, 132, 40).await.unwrap();
+    registry
+        .write(&summary.session_id, b"echo bastion_pty_shell\r")
+        .await
+        .unwrap();
+
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !collected.contains("bastion_pty_shell") {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await
+        {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(chunk.data_b64)
+                .unwrap();
+            collected.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(
+        collected.contains("bastion_pty_shell"),
+        "expected shell output, got: {collected:?}"
+    );
+
+    registry
+        .write(&summary.session_id, b"exit\r")
+        .await
+        .unwrap();
+    let exit_evt = tokio::time::timeout(Duration::from_secs(3), exit_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit_evt.session_id, summary.session_id);
+    registry.disconnect(&summary.session_id).await.unwrap();
+
+    // 7. Wrong password returns AuthFailed
+    let bad_pw_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port,
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: Some("wrong-pw".into()),
+        host_key_policy: HostKeyPolicy::Strict,
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let auth_err = match ConnectedSshSession::connect(&bad_pw_req).await {
+        Ok(_) => panic!("wrong password should fail"),
+        Err(e) => e,
+    };
+    assert!(matches!(auth_err, BastionError::AuthFailed(_)));
+
+    srv.shutdown().await;
+
+    // 8. Key rotation on the same host:port triggers hard HostKeyMismatch (even with TrustAndSave!)
+    let rotated_srv = start_test_server(
+        &format!("127.0.0.1:{port}"),
+        TestServerConfig {
+            username: "alice".into(),
+            password: Some("s3cret!".into()),
+            authorized_keys: vec![],
+            sftp_root: sftp_root.clone(),
+            host_key: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mitm_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port,
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: Some("s3cret!".into()),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let mitm_err = match ConnectedSshSession::connect(&mitm_req).await {
+        Ok(_) => panic!("rotated host key MUST trigger HostKeyMismatch"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(mitm_err, BastionError::HostKeyMismatch { .. }),
+        "expected HostKeyMismatch, got {mitm_err:?}"
+    );
+    rotated_srv.shutdown().await;
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn parses_ssh_config_with_include_proxyjump_and_wildcards() {
+    let tmp = make_temp_dir("sshcfg");
+    let inc_dir = tmp.join("conf.d");
+    std::fs::create_dir_all(&inc_dir).unwrap();
+    std::fs::write(
+        inc_dir.join("prod.conf"),
+        r#"
+Host prod-db
+    HostName 10.20.0.15
+    User postgres
+    Port 2222
+    ProxyJump bastion-gw
+    IdentityFile ~/.ssh/id_prod
+"#,
+    )
+    .unwrap();
+
+    let main_cfg = tmp.join("config");
+    std::fs::write(
+        &main_cfg,
+        format!(
+            r#"
+Include {}/*.conf
+
+Host bastion-gw
+    HostName 203.0.113.10
+    User ops
+
+Host *
+    ServerAliveInterval 30
+"#,
+            inc_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let hosts = bastion_core::ssh_config::parse_ssh_config_file(&main_cfg);
+    assert_eq!(hosts.len(), 2);
+    let prod = hosts.iter().find(|h| h.name == "prod-db").unwrap();
+    assert_eq!(prod.hostname, "10.20.0.15");
+    assert_eq!(prod.username, "postgres");
+    assert_eq!(prod.port, 2222);
+    assert_eq!(prod.proxy_jump.as_deref(), Some("bastion-gw"));
+    assert_eq!(prod.keepalive_secs, 30);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn vault_enforces_private_permissions_and_rejects_symlinks() {
+    use bastion_core::vault::{load_vault_at, save_vault_at, HostProfile, VaultData};
+
+    let tmp = make_temp_dir("vault");
+    let vault_path = tmp.join("vault.json");
+    let mut data = VaultData::default();
+    data.hosts.push(HostProfile {
+        id: "h-1".into(),
+        name: "staging".into(),
+        hostname: "10.0.0.8".into(),
+        username: "deploy".into(),
+        ..Default::default()
+    });
+    save_vault_at(&vault_path, &data).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let loaded = load_vault_at(&vault_path);
+    assert_eq!(loaded.hosts.len(), 1);
+    assert_eq!(loaded.hosts[0].name, "staging");
+
+    #[cfg(unix)]
+    {
+        let decoy = tmp.join("decoy.json");
+        std::fs::write(&decoy, "{}").unwrap();
+        let sym = tmp.join("sym_vault.json");
+        std::os::unix::fs::symlink(&decoy, &sym).unwrap();
+        let err = save_vault_at(&sym, &data).unwrap_err();
+        assert!(matches!(err, BastionError::SafetyBlocked(_)));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn real_local_pty_spawns_echoes_resizes_and_closes() {
+    let pty_reg = LocalPtyRegistry::new();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+
+    let summary = pty_reg
+        .spawn_shell(100, 30, None, out_tx, exit_tx)
+        .await
+        .unwrap();
+    assert_eq!(summary.kind, "local");
+    assert!(pty_reg.has(&summary.session_id).await);
+
+    pty_reg.resize(&summary.session_id, 120, 36).await.unwrap();
+    pty_reg
+        .write(&summary.session_id, b"echo BASTION_LOCAL_PTY_OK\n")
+        .await
+        .unwrap();
+
+    let mut out = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && !out.contains("BASTION_LOCAL_PTY_OK") {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(250), out_rx.recv()).await
+        {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(chunk.data_b64)
+                .unwrap();
+            out.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(
+        out.contains("BASTION_LOCAL_PTY_OK"),
+        "expected local PTY echo, got: {out:?}"
+    );
+
+    pty_reg.close(&summary.session_id).await.unwrap();
+    assert!(!pty_reg.has(&summary.session_id).await);
+}

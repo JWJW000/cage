@@ -1,0 +1,22 @@
+[package]
+name = "bastion-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bastion CLI — Fast SSH, SFTP, and Port Forwarding companion"
+
+[[bin]]
+name = "bastion"
+path = "src/main.rs"
+
+[dependencies]
+bastion-core = { path = "../bastion-core" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+colored.workspace = true
+crossterm.workspace = true
+dirs.workspace = true
+base64.workspace = true
+uuid.workspace = true

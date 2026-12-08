@@ -1,414 +1,358 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { demoBackend } from "./demoData";
 import type {
-  AppUpdateInfo,
-  AppUpdateInstallResult,
-  CageConfig,
-  CheckpointCreateResult,
-  CheckpointDiffResult,
-  CheckpointItem,
-  CheckpointRestoreResult,
-  HandoffLaunchOptions,
-  HandoffLaunchResult,
-  HookInstallResult,
-  KillResult,
-  SessionReplayReport,
-  TerminalLaunchResult,
-  TrayPopoverState,
-  WorkbenchBundle,
-  WorktreeCommitResult,
-  WorktreeDiffReport,
-  WorktreeDiscardResult,
-  WorktreeDispatchOptions,
-  WorktreeDispatchResult,
-  WorktreeFileCompareReport,
-  WorktreeLandOptions,
-  WorktreeLandPreview,
-  WorktreeLandResult,
-  WorktreePruneResult,
-  WorktreeSyncResult,
+  ActiveTunnelInfo,
+  BastionSettings,
+  CommandSnippet,
+  ConnectRequest,
+  HostProfile,
+  ServerTelemetry,
+  SessionSummary,
+  SftpDirListing,
+  SftpTransferProgress,
+  TerminalExitEvent,
+  TerminalOutputChunk,
+  TunnelSpec,
+  WorkspaceBootstrap,
 } from "./types";
 
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
 export function isTauriRuntime(): boolean {
-  return (
+  const forceDemo =
     typeof window !== "undefined" &&
-    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
-  );
+    new URLSearchParams(window.location.search).get("demo") === "1";
+  if (forceDemo) return false;
+  return typeof window !== "undefined" && typeof window.__TAURI_INTERNALS__ !== "undefined";
 }
 
-export function isDemoMode(): boolean {
-  if (typeof window === "undefined") return false;
-  if (new URLSearchParams(window.location.search).get("demo") === "1") return true;
-  return !isTauriRuntime();
+export function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
 }
 
-export const api = {
-  async getWorkbenchBundle(forceRefresh = false): Promise<WorkbenchBundle> {
-    if (isDemoMode()) return demoBackend.getWorkbenchBundle();
-    return invoke<WorkbenchBundle>("get_workbench_bundle", { forceRefresh });
-  },
+export function decodeBase64Bytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
 
-  async getTrayPopoverState(): Promise<TrayPopoverState> {
-    if (isDemoMode()) return demoBackend.getTrayPopoverState();
-    return invoke<TrayPopoverState>("get_tray_popover_state");
-  },
+const demoTermListeners = new Set<(chunk: TerminalOutputChunk) => void>();
+const demoExitListeners = new Set<(evt: TerminalExitEvent) => void>();
 
-  async dispatchAgentWorktree(opts: WorktreeDispatchOptions): Promise<WorktreeDispatchResult> {
-    if (isDemoMode()) return demoBackend.dispatchAgentWorktree(opts);
-    return invoke<WorktreeDispatchResult>("dispatch_agent_worktree", { opts });
-  },
-
-  async inspectWorktreeDiff(
-    worktreePath: string,
-    baseRef?: string | null
-  ): Promise<WorktreeDiffReport> {
-    if (isDemoMode()) return demoBackend.inspectWorktreeDiff(worktreePath);
-    return invoke<WorktreeDiffReport>("inspect_worktree_diff", {
-      worktreePath,
-      baseRef: baseRef ?? null,
-      includeUntracked: true,
-    });
-  },
-
-  async compareWorktreeFile(
-    worktreeA: string,
-    worktreeB: string,
-    relPath: string
-  ): Promise<WorktreeFileCompareReport> {
-    if (isDemoMode()) return demoBackend.compareWorktreeFile(worktreeA, worktreeB, relPath);
-    return invoke<WorktreeFileCompareReport>("compare_worktree_file", {
-      worktreeA,
-      worktreeB,
-      relPath,
-    });
-  },
-
-  async commitWorktree(
-    worktreePath: string,
-    message: string,
-    stageAll = true,
-    bypassGate = false
-  ): Promise<WorktreeCommitResult> {
-    if (isDemoMode()) {
-      return {
-        ok: true,
-        worktree_path: worktreePath,
-        branch: "agent/task",
-        commit_sha: "d14a9b2",
-        message: `已提交 ${message}`,
-      };
-    }
-    return invoke<WorktreeCommitResult>("commit_worktree", {
-      worktreePath,
-      message,
-      stageAll,
-      bypassGate,
-    });
-  },
-
-  async previewLandWorktree(
-    worktreePath: string,
-    strategy = "squash",
-    targetBranch?: string | null
-  ): Promise<WorktreeLandPreview> {
-    if (isDemoMode()) return demoBackend.previewLandWorktree(worktreePath, strategy);
-    return invoke<WorktreeLandPreview>("preview_land_worktree", {
-      worktreePath,
-      targetBranch: targetBranch ?? null,
-      strategy,
-    });
-  },
-
-  async landWorktree(opts: WorktreeLandOptions): Promise<WorktreeLandResult> {
-    if (isDemoMode()) return demoBackend.landWorktree(opts);
-    return invoke<WorktreeLandResult>("land_worktree", { opts });
-  },
-
-  async syncWorktreeFromBase(
-    worktreePath: string,
-    baseBranch?: string | null,
-    mode: "merge" | "rebase" = "merge"
-  ): Promise<WorktreeSyncResult> {
-    if (isDemoMode()) return demoBackend.syncWorktreeFromBase(worktreePath, mode);
-    return invoke<WorktreeSyncResult>("sync_worktree_from_base", {
-      worktreePath,
-      baseBranch: baseBranch ?? null,
-      mode,
-    });
-  },
-
-  async discardWorktreeChanges(
-    worktreePath: string,
-    files: string[],
-    dryRun = false
-  ): Promise<WorktreeDiscardResult> {
-    if (isDemoMode()) {
-      return {
-        ok: true,
-        worktree_path: worktreePath,
-        dry_run: dryRun,
-        discarded_files: files,
-        safety_checkpoint_id: "ckpt-safe-01",
-        message: `已还原 ${files.length || "全部"} 项改动`,
-      };
-    }
-    return invoke<WorktreeDiscardResult>("discard_worktree_changes", {
-      worktreePath,
-      files,
-      dryRun,
-    });
-  },
-
-  async pruneWorktree(worktreePath: string, force = false): Promise<WorktreePruneResult> {
-    if (isDemoMode()) {
-      return { ok: true, path: worktreePath, dry_run: false, message: "已移除工作区" };
-    }
-    return invoke<WorktreePruneResult>("prune_worktree", {
-      worktreePath,
-      force,
-      dryRun: false,
-    });
-  },
-
-  async listCheckpoints(repoPath: string): Promise<CheckpointItem[]> {
-    if (isDemoMode()) return demoBackend.listCheckpoints(repoPath);
-    return invoke<CheckpointItem[]>("list_checkpoints", { repoPath });
-  },
-
-  async createCheckpoint(
-    repoPath: string,
-    label?: string | null
-  ): Promise<CheckpointCreateResult> {
-    if (isDemoMode()) {
-      const ckpt = demoBackend.createCheckpoint(repoPath, label);
-      return { created: true, deduplicated: false, repo_path: repoPath, checkpoint: ckpt, message: "已保存快照" };
-    }
-    return invoke<CheckpointCreateResult>("create_checkpoint", {
-      repoPath,
-      label: label ?? null,
-      agent: "manual",
-    });
-  },
-
-  async diffCheckpoint(repoPath: string, checkpointId: string): Promise<CheckpointDiffResult> {
-    if (isDemoMode()) return demoBackend.diffCheckpoint(repoPath, checkpointId);
-    return invoke<CheckpointDiffResult>("diff_checkpoint", { repoPath, checkpointId });
-  },
-
-  async restoreCheckpoint(
-    repoPath: string,
-    checkpointId: string,
-    files: string[] = []
-  ): Promise<CheckpointRestoreResult> {
-    if (isDemoMode()) {
-      return {
-        ok: true,
-        dry_run: false,
-        repo_path: repoPath,
-        checkpoint_id: checkpointId,
-        safety_checkpoint_id: "ckpt-before-restore",
-        restored_files: files,
-        removed_files: [],
-        message: `已恢复到快照 ${checkpointId}`,
-      };
-    }
-    return invoke<CheckpointRestoreResult>("restore_checkpoint", {
-      repoPath,
-      checkpointId,
-      files,
-      dryRun: false,
-    });
-  },
-
-  async launchHandoffForWorktree(opts: HandoffLaunchOptions): Promise<HandoffLaunchResult> {
-    if (isDemoMode()) return demoBackend.launchHandoffForWorktree(opts);
-    return invoke<HandoffLaunchResult>("launch_handoff_for_worktree", { opts });
-  },
-
-  async replaySessionTranscript(sessionRef: string): Promise<SessionReplayReport> {
-    if (isDemoMode()) return demoBackend.replaySession(sessionRef);
-    return invoke<SessionReplayReport>("replay_session_transcript", {
-      sessionRef,
-      redact: true,
-      anonymizePaths: false,
-      limit: 120,
-    });
-  },
-
-  async resumeSessionInTerminal(
-    sessionRef: string,
-    terminal?: string | null
-  ): Promise<TerminalLaunchResult> {
-    if (isDemoMode()) return { terminal_name: "Ghostty", message: "已在终端恢复会话" };
-    return invoke<TerminalLaunchResult>("resume_session_in_terminal", {
-      sessionRef,
-      terminal: terminal ?? null,
-    });
-  },
-
-  async focusLiveSession(agentName: string, projectPath: string): Promise<string> {
-    if (isDemoMode()) return `已切换到 ${agentName}`;
-    return invoke<string>("focus_live_session", { agentName, projectPath });
-  },
-
-  async terminateLiveSession(
-    pid: number,
-    expectedStartTime?: number | null,
-    force = false
-  ): Promise<string> {
-    if (isDemoMode()) return `已停止进程 ${pid}`;
-    return invoke<string>("terminate_live_session", {
-      pid,
-      force,
-      expectedStartTime: expectedStartTime ?? null,
-    });
-  },
-
-  async resolveApprovalRequest(
-    requestId: string,
-    allow: boolean,
-    reason?: string | null
-  ): Promise<boolean> {
-    if (isDemoMode()) return demoBackend.resolveApproval(requestId);
-    return invoke<boolean>("resolve_approval_request", {
-      requestId,
-      allow,
-      reason: reason ?? null,
-    });
-  },
-
-  async acknowledgeAttentionEvent(id: string): Promise<boolean> {
-    if (isDemoMode()) return true;
-    return invoke<boolean>("acknowledge_attention_event", { id });
-  },
-
-  async focusAttentionTarget(
-    cwd?: string | null,
-    agent?: string | null,
-    eventId?: string | null
-  ): Promise<string> {
-    if (isDemoMode()) return "已聚焦目标终端";
-    return invoke<string>("focus_attention_target", {
-      cwd: cwd ?? null,
-      agent: agent ?? null,
-      eventId: eventId ?? null,
-    });
-  },
-
-  async openWorktreeTerminal(worktreePath: string, terminalId?: string | null): Promise<string> {
-    if (isDemoMode()) return `已在终端打开 ${worktreePath}`;
-    return invoke<string>("open_worktree_terminal", {
-      worktreePath,
-      terminalId: terminalId ?? null,
-    });
-  },
-
-  async openFolder(path: string): Promise<string> {
-    if (isDemoMode()) return `已打开 ${path}`;
-    return invoke<string>("open_folder", { path });
-  },
-
-  async openLocalUrl(port: number): Promise<string> {
-    if (isDemoMode()) return `已打开 localhost:${port}`;
-    return invoke<string>("open_local_url", { port });
-  },
-
-  async releasePort(port: number, force = false): Promise<KillResult> {
-    if (isDemoMode()) {
-      return { port, pid: 0, process_name: "node", killed: true, message: `已释放端口 :${port}` };
-    }
-    return invoke<KillResult>("release_port", { port, dryRun: false, force });
-  },
-
-  async pinRepo(path: string): Promise<CageConfig> {
-    if (isDemoMode()) {
-      const cfg = demoBackend.getWorkbenchBundle().snapshot.config;
-      if (!cfg.pinned_repos.includes(path)) cfg.pinned_repos.push(path);
-      return demoBackend.saveConfig(cfg);
-    }
-    return invoke<CageConfig>("pin_repo", { path });
-  },
-
-  async unpinRepo(path: string): Promise<CageConfig> {
-    if (isDemoMode()) {
-      const cfg = demoBackend.getWorkbenchBundle().snapshot.config;
-      cfg.pinned_repos = cfg.pinned_repos.filter((p) => p !== path);
-      return demoBackend.saveConfig(cfg);
-    }
-    return invoke<CageConfig>("unpin_repo", { path });
-  },
-
-  async pickDirectoryDialog(): Promise<string | null> {
-    if (isDemoMode()) return null;
-    return invoke<string | null>("pick_directory_dialog");
-  },
-
-  async updateConfig(config: CageConfig): Promise<CageConfig> {
-    if (isDemoMode()) return demoBackend.saveConfig(config);
-    return invoke<CageConfig>("update_config", { config });
-  },
-
-  async toggleAgentHook(agentId: string, install: boolean): Promise<HookInstallResult> {
-    if (isDemoMode()) return demoBackend.toggleHook(agentId, install);
-    return invoke<HookInstallResult>("toggle_agent_hook", { agentId, install });
-  },
-
-  async updateAutostart(enabled: boolean): Promise<string> {
-    if (isDemoMode()) return enabled ? "已开启开机自启" : "已关闭开机自启";
-    return invoke<string>("update_autostart", { enabled });
-  },
-
-  async installCageCli(): Promise<string> {
-    if (isDemoMode()) return "已安装 cage 命令";
-    return invoke<string>("install_cage_cli_to_path");
-  },
-
-  async checkUpdate(): Promise<AppUpdateInfo> {
-    if (isDemoMode()) {
-      return {
-        current_version: "0.8.0",
-        latest_version: "0.8.0",
-        has_update: false,
-        release_url: "https://github.com/JWJW000/cage/releases",
-        notes: "",
-      };
-    }
-    return invoke<AppUpdateInfo>("check_app_update");
-  },
-
-  async installUpdate(): Promise<AppUpdateInstallResult> {
-    if (isDemoMode()) {
-      return { ok: true, should_relaunch: false, target_path: "", message: "已是最新版本" };
-    }
-    return invoke<AppUpdateInstallResult>("install_app_update", { dryRun: false });
-  },
-
-  async openMainWindow(action?: string | null): Promise<void> {
-    if (isDemoMode()) return;
-    await invoke("open_main_window", { action: action ?? null });
-  },
+demoBackend.onTermData = (sessionId, text) => {
+  const chunk: TerminalOutputChunk = {
+    session_id: sessionId,
+    data_b64: encodeUtf8Base64(text),
+  };
+  for (const cb of demoTermListeners) cb(chunk);
 };
 
-export function fmtRelativeTime(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const ms = Date.now() - Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const secs = Math.max(0, Math.floor(ms / 1000));
-  if (secs < 60) return "刚刚";
-  const mins = Math.floor(secs / 60);
-  if (mins < 60) return `${mins} 分钟前`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs} 小时前`;
-  return `${Math.floor(hrs / 24)} 天前`;
+demoBackend.onTermExit = (sessionId, reason) => {
+  const evt: TerminalExitEvent = { session_id: sessionId, reason };
+  for (const cb of demoExitListeners) cb(evt);
+};
+
+export async function getBootstrap(): Promise<WorkspaceBootstrap> {
+  if (!isTauriRuntime()) return demoBackend.bootstrap();
+  return invoke<WorkspaceBootstrap>("get_bootstrap");
 }
 
-export function fmtDuration(secs: number): string {
-  if (secs < 60) return `${secs}s`;
-  const m = Math.floor(secs / 60);
-  if (m < 60) return `${m}m`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
+export async function upsertHost(
+  host: HostProfile,
+  password?: string | null,
+  clearPassword?: boolean,
+): Promise<HostProfile> {
+  if (!isTauriRuntime()) {
+    const idx = demoBackend.vaultHosts.findIndex((h) => h.id === host.id);
+    const saved: HostProfile = {
+      ...host,
+      id: host.id || `host-${Date.now()}`,
+      source: "vault",
+      has_saved_password: clearPassword
+        ? false
+        : password
+          ? true
+          : host.has_saved_password,
+    };
+    if (idx >= 0) demoBackend.vaultHosts[idx] = saved;
+    else demoBackend.vaultHosts.unshift(saved);
+    return saved;
+  }
+  return invoke<HostProfile>("upsert_host", {
+    host,
+    password: password ?? null,
+    clearPassword: clearPassword ?? false,
+  });
 }
 
-export function fmtShortPath(path: string): string {
-  return path.replace(/^\/Users\/[^/]+/, "~");
+export async function deleteHost(hostId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.vaultHosts = demoBackend.vaultHosts.filter((h) => h.id !== hostId);
+    return;
+  }
+  return invoke("delete_host", { hostId });
+}
+
+export async function upsertTunnel(spec: TunnelSpec): Promise<TunnelSpec> {
+  if (!isTauriRuntime()) {
+    const saved = { ...spec, id: spec.id || `tun-${Date.now()}` };
+    const idx = demoBackend.tunnels.findIndex((t) => t.id === saved.id);
+    if (idx >= 0) demoBackend.tunnels[idx] = saved;
+    else demoBackend.tunnels.push(saved);
+    return saved;
+  }
+  return invoke<TunnelSpec>("upsert_tunnel", { spec });
+}
+
+export async function deleteTunnel(tunnelId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.tunnels = demoBackend.tunnels.filter((t) => t.id !== tunnelId);
+    return;
+  }
+  return invoke("delete_tunnel", { tunnelId });
+}
+
+export async function upsertSnippet(snippet: CommandSnippet): Promise<CommandSnippet> {
+  if (!isTauriRuntime()) {
+    const saved = { ...snippet, id: snippet.id || `snip-${Date.now()}` };
+    const idx = demoBackend.snippets.findIndex((s) => s.id === saved.id);
+    if (idx >= 0) demoBackend.snippets[idx] = saved;
+    else demoBackend.snippets.push(saved);
+    return saved;
+  }
+  return invoke<CommandSnippet>("upsert_snippet", { snippet });
+}
+
+export async function deleteSnippet(snippetId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.snippets = demoBackend.snippets.filter((s) => s.id !== snippetId);
+    return;
+  }
+  return invoke("delete_snippet", { snippetId });
+}
+
+export async function saveSettings(settings: BastionSettings): Promise<BastionSettings> {
+  if (!isTauriRuntime()) {
+    demoBackend.settings = { ...settings };
+    return demoBackend.settings;
+  }
+  return invoke<BastionSettings>("save_settings", { settings });
+}
+
+export async function connectSsh(
+  req: ConnectRequest,
+  savePasswordToKeychain = false,
+): Promise<SessionSummary> {
+  if (!isTauriRuntime()) {
+    return demoBackend.connectSsh(req);
+  }
+  return invoke<SessionSummary>("connect_ssh", { req, savePasswordToKeychain });
+}
+
+export async function openLocalShell(
+  cols: number,
+  rows: number,
+  cwd?: string,
+): Promise<SessionSummary> {
+  if (!isTauriRuntime()) {
+    return demoBackend.openLocalShell();
+  }
+  return invoke<SessionSummary>("open_local_shell", { cols, rows, cwd: cwd ?? null });
+}
+
+export async function disconnectSession(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.disconnect(sessionId);
+    return;
+  }
+  return invoke("disconnect_session", { sessionId });
+}
+
+export async function terminalWrite(sessionId: string, text: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.writeTerminal(sessionId, text);
+    return;
+  }
+  return invoke("terminal_write", {
+    sessionId,
+    dataB64: encodeUtf8Base64(text),
+  });
+}
+
+export async function terminalResize(
+  sessionId: string,
+  cols: number,
+  rows: number,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke("terminal_resize", { sessionId, cols, rows });
+}
+
+export async function pollServerTelemetry(sessionId: string): Promise<ServerTelemetry> {
+  if (!isTauriRuntime()) return demoBackend.pollTelemetry(sessionId);
+  return invoke<ServerTelemetry>("poll_server_telemetry", { sessionId });
+}
+
+export async function sftpListDir(sessionId: string, path: string): Promise<SftpDirListing> {
+  if (!isTauriRuntime()) return demoBackend.sftpListDir(path);
+  return invoke<SftpDirListing>("sftp_list_dir", { sessionId, path });
+}
+
+export async function sftpReadText(sessionId: string, remotePath: string): Promise<string> {
+  if (!isTauriRuntime()) return demoBackend.sftpReadText(remotePath);
+  return invoke<string>("sftp_read_text", { sessionId, remotePath });
+}
+
+export async function sftpWriteText(
+  sessionId: string,
+  remotePath: string,
+  content: string,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.sftpWriteText(remotePath, content);
+    return;
+  }
+  return invoke("sftp_write_text", { sessionId, remotePath, content });
+}
+
+export async function sftpUpload(
+  sessionId: string,
+  localPath: string,
+  remotePath: string,
+): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("sftp_upload", { sessionId, localPath, remotePath });
+}
+
+export async function sftpDownload(
+  sessionId: string,
+  remotePath: string,
+  localPath: string,
+): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("sftp_download", { sessionId, remotePath, localPath });
+}
+
+export async function sftpMkdir(sessionId: string, remotePath: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.sftpMkdir(remotePath);
+    return;
+  }
+  return invoke("sftp_mkdir", { sessionId, remotePath });
+}
+
+export async function sftpRename(
+  sessionId: string,
+  oldPath: string,
+  newPath: string,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.sftpRename(oldPath, newPath);
+    return;
+  }
+  return invoke("sftp_rename", { sessionId, oldPath, newPath });
+}
+
+export async function sftpDelete(
+  sessionId: string,
+  remotePath: string,
+  isDir: boolean,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.sftpDelete(remotePath);
+    return;
+  }
+  return invoke("sftp_delete", { sessionId, remotePath, isDir });
+}
+
+export async function sftpChmod(
+  sessionId: string,
+  remotePath: string,
+  mode: number,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.sftpChmod(remotePath, mode);
+    return;
+  }
+  return invoke("sftp_chmod", { sessionId, remotePath, mode });
+}
+
+export async function startTunnel(
+  sessionId: string,
+  spec: TunnelSpec,
+): Promise<ActiveTunnelInfo> {
+  if (!isTauriRuntime()) return demoBackend.startTunnel(sessionId, spec);
+  return invoke<ActiveTunnelInfo>("start_tunnel", { sessionId, spec });
+}
+
+export async function stopTunnel(tunnelId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.stopTunnel(tunnelId);
+    return;
+  }
+  return invoke("stop_tunnel", { tunnelId });
+}
+
+export async function listActiveTunnels(): Promise<ActiveTunnelInfo[]> {
+  if (!isTauriRuntime()) return Array.from(demoBackend.activeTunnels.values());
+  return invoke<ActiveTunnelInfo[]>("list_active_tunnels");
+}
+
+export async function pickLocalFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_local_file");
+}
+
+export async function pickLocalSavePath(defaultName: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_local_save_path", { defaultName });
+}
+
+export async function openLocalUrl(port: number): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(`http://127.0.0.1:${port}`, "_blank", "noopener,noreferrer");
+    return;
+  }
+  return invoke("open_local_url", { port });
+}
+
+export async function subscribeTerminalEvents(
+  onData: (chunk: TerminalOutputChunk) => void,
+  onExit: (evt: TerminalExitEvent) => void,
+  onProgress: (p: SftpTransferProgress) => void,
+  onOpenLocal: () => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    demoTermListeners.add(onData);
+    demoExitListeners.add(onExit);
+    return () => {
+      demoTermListeners.delete(onData);
+      demoExitListeners.delete(onExit);
+    };
+  }
+  const un1 = await listen<TerminalOutputChunk>("bastion://term-data", (e) => onData(e.payload));
+  const un2 = await listen<TerminalExitEvent>("bastion://term-exit", (e) => onExit(e.payload));
+  const un3 = await listen<SftpTransferProgress>("bastion://sftp-progress", (e) =>
+    onProgress(e.payload),
+  );
+  const un4 = await listen("bastion://open-local-shell", () => onOpenLocal());
+  return () => {
+    un1();
+    un2();
+    un3();
+    un4();
+  };
 }

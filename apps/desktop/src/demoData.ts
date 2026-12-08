@@ -1,777 +1,521 @@
 import type {
-  CheckpointDiffResult,
-  CheckpointItem,
-  HandoffLaunchOptions,
-  HandoffLaunchResult,
-  SessionReplayReport,
-  TrayPopoverState,
-  WorkbenchBundle,
-  WorktreeDiffReport,
-  WorktreeDispatchOptions,
-  WorktreeDispatchResult,
-  WorktreeFileCompareReport,
-  WorktreeLandOptions,
-  WorktreeLandPreview,
-  WorktreeLandResult,
+  ActiveTunnelInfo,
+  BastionSettings,
+  CommandSnippet,
+  ConnectRequest,
+  HostProfile,
+  ServerTelemetry,
+  SessionSummary,
+  SftpDirListing,
+  SftpEntry,
+  TunnelSpec,
+  WorkspaceBootstrap,
 } from "./types";
 
-const nowIso = () => new Date().toISOString();
-const plusSecsIso = (secs: number) => new Date(Date.now() + secs * 1000).toISOString();
-const minusMinsIso = (mins: number) => new Date(Date.now() - mins * 60_000).toISOString();
-
-const DEMO_REPOS_ROOT = "/Users/dev/code";
-
-function createInitialBundle(): WorkbenchBundle {
-  return {
-    snapshot: {
-      generated_at: nowIso(),
-      worktrees: {
-        generated_at: nowIso(),
-        total_repos: 2,
-        multi_worktree_repos: 1,
-        total_worktrees: 4,
-        collision_count: 1,
-        critical_collisions: 1,
-        missing_env_count: 0,
-        prunable_count: 0,
-        total_bloat_bytes: 0,
-        collisions: [
-          {
-            repo_name: "acme-api",
-            repo_common_dir: `${DEMO_REPOS_ROOT}/acme-api/.git`,
-            severity: "critical",
-            kind: "same_file",
-            file_path: "src/auth/oauth.ts",
-            related_file_path: null,
-            worktrees: ["agent/oauth-pkce", "fix/token-refresh"],
-            worktree_paths: [
-              `${DEMO_REPOS_ROOT}/acme-api/.worktrees/agent-oauth-pkce`,
-              `${DEMO_REPOS_ROOT}/acme-api/.worktrees/fix-token-refresh`,
-            ],
-            agents: ["Claude Code", "Codex"],
-            detail: "2 个并行分支同时修改 src/auth/oauth.ts",
-          },
-        ],
-        repos: [
-          {
-            repo_name: "acme-api",
-            common_dir: `${DEMO_REPOS_ROOT}/acme-api/.git`,
-            main_worktree_path: `${DEMO_REPOS_ROOT}/acme-api`,
-            total_bloat_bytes: 0,
-            collisions: [
-              {
-                repo_name: "acme-api",
-                repo_common_dir: `${DEMO_REPOS_ROOT}/acme-api/.git`,
-                severity: "critical",
-                kind: "same_file",
-                file_path: "src/auth/oauth.ts",
-                related_file_path: null,
-                worktrees: ["agent/oauth-pkce", "fix/token-refresh"],
-                worktree_paths: [
-                  `${DEMO_REPOS_ROOT}/acme-api/.worktrees/agent-oauth-pkce`,
-                  `${DEMO_REPOS_ROOT}/acme-api/.worktrees/fix-token-refresh`,
-                ],
-                agents: ["Claude Code", "Codex"],
-                detail: "2 个并行分支同时修改 src/auth/oauth.ts",
-              },
-            ],
-            worktrees: [
-              {
-                path: `${DEMO_REPOS_ROOT}/acme-api`,
-                name: "acme-api",
-                branch: "main",
-                head_short: "a18c4d2",
-                base_branch: "main",
-                ahead_count: 0,
-                behind_count: 0,
-                is_main: true,
-                is_detached: false,
-                is_locked: false,
-                is_prunable: false,
-                is_merged: false,
-                is_stale_clean: false,
-                dirty_files: [],
-                dirty_count: 0,
-                colliding_files: [],
-                missing_env_files: [],
-                bloat_bytes: 0,
-                last_commit_at: minusMinsIso(52),
-                active_sessions: [],
-                active_ports: [{ port: 3000, framework: "Node", pid: 41203, memory_bytes: 148_000_000 }],
-                safe_to_prune: false,
-                prune_block_reason: null,
-              },
-              {
-                path: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/agent-oauth-pkce`,
-                name: "agent-oauth-pkce",
-                branch: "agent/oauth-pkce",
-                head_short: "f42e901",
-                base_branch: "main",
-                ahead_count: 3,
-                behind_count: 0,
-                is_main: false,
-                is_detached: false,
-                is_locked: false,
-                is_prunable: false,
-                is_merged: false,
-                is_stale_clean: false,
-                dirty_files: ["src/auth/oauth.ts", "src/auth/pkce.ts", "tests/oauth.test.ts"],
-                dirty_count: 3,
-                colliding_files: ["src/auth/oauth.ts"],
-                missing_env_files: [],
-                bloat_bytes: 0,
-                last_commit_at: minusMinsIso(4),
-                active_sessions: [
-                  {
-                    id: "claude-91a4b2",
-                    agent_id: "claude",
-                    agent_name: "Claude Code",
-                    state: "working",
-                    pid: 52108,
-                    last_tool: "Edit",
-                    session_cost_usd: 0.42,
-                  },
-                ],
-                active_ports: [{ port: 3001, framework: "Vite", pid: 52340, memory_bytes: 112_000_000 }],
-                safe_to_prune: false,
-                prune_block_reason: "存在未提交改动",
-              },
-              {
-                path: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/fix-token-refresh`,
-                name: "fix-token-refresh",
-                branch: "fix/token-refresh",
-                head_short: "90bc73a",
-                base_branch: "main",
-                ahead_count: 1,
-                behind_count: 1,
-                is_main: false,
-                is_detached: false,
-                is_locked: false,
-                is_prunable: false,
-                is_merged: false,
-                is_stale_clean: false,
-                dirty_files: ["src/auth/oauth.ts", "src/http/retry.ts"],
-                dirty_count: 2,
-                colliding_files: ["src/auth/oauth.ts"],
-                missing_env_files: [],
-                bloat_bytes: 0,
-                last_commit_at: minusMinsIso(9),
-                active_sessions: [
-                  {
-                    id: "codex-38f210",
-                    agent_id: "codex",
-                    agent_name: "Codex",
-                    state: "waiting_approval",
-                    pid: 54911,
-                    last_tool: "Bash",
-                    session_cost_usd: 0.19,
-                  },
-                ],
-                active_ports: [{ port: 3002, framework: "Node", pid: 54980, memory_bytes: 94_000_000 }],
-                safe_to_prune: false,
-                prune_block_reason: "存在未提交改动",
-              },
-            ],
-          },
-          {
-            repo_name: "web-console",
-            common_dir: `${DEMO_REPOS_ROOT}/web-console/.git`,
-            main_worktree_path: `${DEMO_REPOS_ROOT}/web-console`,
-            total_bloat_bytes: 0,
-            collisions: [],
-            worktrees: [
-              {
-                path: `${DEMO_REPOS_ROOT}/web-console`,
-                name: "web-console",
-                branch: "main",
-                head_short: "6c31f0a",
-                base_branch: "main",
-                ahead_count: 0,
-                behind_count: 0,
-                is_main: true,
-                is_detached: false,
-                is_locked: false,
-                is_prunable: false,
-                is_merged: false,
-                is_stale_clean: false,
-                dirty_files: [],
-                dirty_count: 0,
-                colliding_files: [],
-                missing_env_files: [],
-                bloat_bytes: 0,
-                last_commit_at: minusMinsIso(180),
-                active_sessions: [],
-                active_ports: [],
-                safe_to_prune: false,
-                prune_block_reason: null,
-              },
-            ],
-          },
-        ],
-      },
-      live_sessions: {
-        generated_at: nowIso(),
-        working_count: 1,
-        waiting_count: 1,
-        stalled_count: 0,
-        total_count: 2,
-        sessions: [
-          {
-            id: "claude-91a4b2",
-            agent_id: "claude",
-            agent_name: "Claude Code",
-            project_name: "agent-oauth-pkce",
-            project_path: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/agent-oauth-pkce`,
-            state: "working",
-            model: "claude-sonnet-4-6",
-            last_tool: "Edit",
-            git_branch: "agent/oauth-pkce",
-            attention_message: null,
-            last_activity_at: nowIso(),
-            active_duration_secs: 420,
-            idle_secs: 4,
-            turns: 14,
-            context_tokens: 68_400,
-            context_limit_tokens: 200_000,
-            context_pct: 34,
-            pid: 52108,
-            start_time: null,
-            memory_bytes: 214_000_000,
-            session_cost_usd: 0.42,
-            cache_hit_pct: 86,
-            transcript_path: null,
-          },
-          {
-            id: "codex-38f210",
-            agent_id: "codex",
-            agent_name: "Codex",
-            project_name: "fix-token-refresh",
-            project_path: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/fix-token-refresh`,
-            state: "waiting_approval",
-            model: "gpt-5.4",
-            last_tool: "Bash",
-            git_branch: "fix/token-refresh",
-            attention_message: "等待确认 pnpm test --filter auth",
-            last_activity_at: nowIso(),
-            active_duration_secs: 280,
-            idle_secs: 18,
-            turns: 8,
-            context_tokens: 41_200,
-            context_limit_tokens: 200_000,
-            context_pct: 21,
-            pid: 54911,
-            start_time: null,
-            memory_bytes: 162_000_000,
-            session_cost_usd: 0.19,
-            cache_hit_pct: 79,
-            transcript_path: null,
-          },
-        ],
-      },
-      ports: [
-        { port: 3000, pid: 41203, process_name: "node", framework: "Node", memory_bytes: 148_000_000, cwd: `${DEMO_REPOS_ROOT}/acme-api`, command: "node dist/server.js", is_dev: true },
-        { port: 3001, pid: 52340, process_name: "vite", framework: "Vite", memory_bytes: 112_000_000, cwd: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/agent-oauth-pkce`, command: "vite --port 3001", is_dev: true },
-        { port: 3002, pid: 54980, process_name: "node", framework: "Node", memory_bytes: 94_000_000, cwd: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/fix-token-refresh`, command: "node dist/server.js --port 3002", is_dev: true },
-      ],
-      coding_agents: [
-        { id: "claude", name: "Claude Code", cli_bin: "claude", resolved_path: "/opt/homebrew/bin/claude", installed: true, supports_prompt_launch: true, supports_resume: true },
-        { id: "codex", name: "Codex", cli_bin: "codex", resolved_path: "/opt/homebrew/bin/codex", installed: true, supports_prompt_launch: true, supports_resume: true },
-        { id: "gemini", name: "Gemini CLI", cli_bin: "gemini", resolved_path: "/opt/homebrew/bin/gemini", installed: true, supports_prompt_launch: true, supports_resume: false },
-        { id: "opencode", name: "OpenCode", cli_bin: "opencode", resolved_path: null, installed: false, supports_prompt_launch: true, supports_resume: true },
-      ],
-      terminals: [
-        { id: "ghostty", name: "Ghostty", kind: "terminal", bundle_id: "com.mitchellh.ghostty", app_path: "/Applications/Ghostty.app" },
-        { id: "iterm2", name: "iTerm2", kind: "terminal", bundle_id: "com.googlecode.iterm2", app_path: "/Applications/iTerm.app" },
-        { id: "terminal", name: "Terminal", kind: "terminal", bundle_id: "com.apple.Terminal", app_path: "/System/Applications/Utilities/Terminal.app" },
-      ],
-      agent_hooks: [
-        { agent_id: "claude", agent_name: "Claude Code", config_path: "~/.claude/settings.json", installed: true, detail: "已接入" },
-        { agent_id: "codex", agent_name: "Codex", config_path: "~/.codex/hooks.json", installed: true, detail: "已接入" },
-        { agent_id: "gemini", agent_name: "Gemini CLI", config_path: "~/.gemini/settings.json", installed: false, detail: "未启用" },
-        { agent_id: "cursor", agent_name: "Cursor", config_path: "~/.cursor/hooks.json", installed: false, detail: "未启用" },
-      ],
-      attention_events: [],
-      config: {
-        pinned_repos: [`${DEMO_REPOS_ROOT}/acme-api`, `${DEMO_REPOS_ROOT}/web-console`],
-        default_agent: "claude",
-        default_sandbox_profile: "off",
-        default_land_strategy: "squash",
-        preferred_terminal: "ghostty",
-        notify_on_guard_block: true,
-        rule_overrides: {},
-        custom_rules: [],
-        trusted_dirs: [],
-        interactive_approval: true,
-        approval_timeout_secs: 55,
-        notify_filter: "all",
-        notify_sound: true,
-        auto_checkpoint_mode: "risky",
-        auto_checkpoint_keep: 30,
-      },
-      autostart_enabled: true,
-    },
-    pending_approvals: [
-      {
-        request_id: "demo-appr-001",
-        agent: "Codex",
-        project: "fix-token-refresh",
-        cwd: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/fix-token-refresh`,
-        tool_name: "Bash",
-        summary: "pnpm test --filter auth --runInBand",
-        rule_verdict: "warn",
-        created_at: nowIso(),
-        expires_at: plusSecsIso(52),
-      },
-    ],
-    approval_bridge: {
-      online: true,
-      socket_path: "~/.config/cage/approval.sock",
-      last_error: null,
-    },
-  };
+export interface DemoFileNode {
+  is_dir: boolean;
+  permissions: string;
+  mode_octal: string;
+  content?: string;
+  modified_at: string;
 }
 
-let state: WorkbenchBundle = createInitialBundle();
+const DEMO_HOSTS: HostProfile[] = [
+  {
+    id: "demo-prod-api",
+    name: "prod-api-01",
+    hostname: "10.24.0.18",
+    port: 22,
+    username: "deploy",
+    auth_kind: "key",
+    identity_file: "~/.ssh/id_ed25519",
+    proxy_jump: "bastion-edge",
+    group: "生产环境",
+    tags: ["api", "tokyo"],
+    color: "green",
+    startup_command: null,
+    keepalive_secs: 20,
+    source: "vault",
+    last_connected_at: new Date(Date.now() - 18 * 60_000).toISOString(),
+    has_saved_password: false,
+  },
+  {
+    id: "demo-prod-db",
+    name: "prod-postgres",
+    hostname: "10.24.1.40",
+    port: 2222,
+    username: "postgres",
+    auth_kind: "key",
+    identity_file: "~/.ssh/id_ed25519",
+    proxy_jump: "bastion-edge",
+    group: "生产环境",
+    tags: ["db"],
+    color: "amber",
+    startup_command: null,
+    keepalive_secs: 20,
+    source: "vault",
+    last_connected_at: new Date(Date.now() - 2 * 3600_000).toISOString(),
+    has_saved_password: false,
+  },
+  {
+    id: "demo-gpu",
+    name: "gpu-train-a100",
+    hostname: "192.168.50.12",
+    port: 22,
+    username: "mlops",
+    auth_kind: "agent",
+    identity_file: null,
+    proxy_jump: null,
+    group: "算力集群",
+    tags: ["cuda"],
+    color: "purple",
+    startup_command: null,
+    keepalive_secs: 20,
+    source: "vault",
+    last_connected_at: new Date(Date.now() - 86400_000).toISOString(),
+    has_saved_password: true,
+  },
+];
 
-const demoDiffs: Record<string, WorktreeDiffReport> = {
-  [`${DEMO_REPOS_ROOT}/acme-api/.worktrees/agent-oauth-pkce`]: {
-    worktree_path: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/agent-oauth-pkce`,
-    branch: "agent/oauth-pkce",
-    base_ref: "main",
-    total_files: 3,
-    total_additions: 58,
-    total_deletions: 7,
-    truncated_total: false,
-    secret_scan: { repo_path: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/agent-oauth-pkce`, scanned_files: 3, findings: [], passed: true },
-    files: [
+const DEMO_SSH_CONFIG: HostProfile[] = [
+  {
+    id: "sshcfg-bastion-edge",
+    name: "bastion-edge",
+    hostname: "203.0.113.14",
+    port: 22,
+    username: "ops",
+    auth_kind: "key",
+    identity_file: "~/.ssh/id_ed25519",
+    proxy_jump: null,
+    group: "SSH Config",
+    tags: [],
+    color: "blue",
+    startup_command: null,
+    keepalive_secs: 30,
+    source: "ssh_config",
+    last_connected_at: null,
+    has_saved_password: false,
+  },
+  {
+    id: "sshcfg-staging-web",
+    name: "staging-web",
+    hostname: "198.51.100.22",
+    port: 22,
+    username: "ubuntu",
+    auth_kind: "auto",
+    identity_file: "~/.ssh/id_ed25519",
+    proxy_jump: null,
+    group: "SSH Config",
+    tags: [],
+    color: "blue",
+    startup_command: null,
+    keepalive_secs: 30,
+    source: "ssh_config",
+    last_connected_at: null,
+    has_saved_password: false,
+  },
+];
+
+const DEMO_TUNNELS: TunnelSpec[] = [
+  {
+    id: "demo-tun-pg",
+    name: "PostgreSQL 主库",
+    host_id: "demo-prod-api",
+    kind: "local",
+    bind_host: "127.0.0.1",
+    bind_port: 15432,
+    target_host: "10.24.1.40",
+    target_port: 5432,
+    auto_start: true,
+  },
+  {
+    id: "demo-tun-grafana",
+    name: "Grafana 监控面板",
+    host_id: "demo-prod-api",
+    kind: "local",
+    bind_host: "127.0.0.1",
+    bind_port: 13000,
+    target_host: "127.0.0.1",
+    target_port: 3000,
+    auto_start: false,
+  },
+  {
+    id: "demo-tun-socks",
+    name: "内网 SOCKS5 代理",
+    host_id: "demo-prod-api",
+    kind: "dynamic",
+    bind_host: "127.0.0.1",
+    bind_port: 10808,
+    target_host: "",
+    target_port: 0,
+    auto_start: false,
+  },
+];
+
+const DEMO_SNIPPETS: CommandSnippet[] = [
+  {
+    id: "snip-docker",
+    name: "查看容器状态",
+    group: "Docker",
+    command: 'docker ps --format "table {{.Names}}\\t{{.Status}}\\t{{.Ports}}"',
+    auto_enter: true,
+  },
+  {
+    id: "snip-ports",
+    name: "监听端口列表",
+    group: "网络",
+    command: "ss -tulpn || lsof -iTCP -sTCP:LISTEN -nP",
+    auto_enter: true,
+  },
+  {
+    id: "snip-disk",
+    name: "磁盘占用 Top 15",
+    group: "运维",
+    command: "du -h --max-depth=1 . 2>/dev/null | sort -hr | head -n 15",
+    auto_enter: true,
+  },
+  {
+    id: "snip-nginx",
+    name: "重载 Nginx 配置",
+    group: "运维",
+    command: "sudo nginx -t && sudo systemctl reload nginx",
+    auto_enter: false,
+  },
+];
+
+function createDemoFs(): Map<string, DemoFileNode> {
+  const now = new Date().toISOString();
+  return new Map<string, DemoFileNode>([
+    ["/", { is_dir: true, permissions: "rwxr-xr-x", mode_octal: "0755", modified_at: now }],
+    ["/etc", { is_dir: true, permissions: "rwxr-xr-x", mode_octal: "0755", modified_at: now }],
+    ["/etc/nginx", { is_dir: true, permissions: "rwxr-xr-x", mode_octal: "0755", modified_at: now }],
+    [
+      "/etc/nginx/nginx.conf",
       {
-        path: "src/auth/oauth.ts",
-        status: "M",
-        additions: 19,
-        deletions: 5,
-        is_binary: false,
-        truncated: false,
-        patch: `@@ -14,10 +14,24 @@ export async function exchangeCode(params: ExchangeInput) {
--  const body = new URLSearchParams({
--    grant_type: "authorization_code",
--    code: params.code,
--    client_id: params.clientId,
--  });
-+  if (!params.codeVerifier) {
-+    throw new AuthError("PKCE code_verifier is required");
-+  }
-+  const body = new URLSearchParams({
-+    grant_type: "authorization_code",
-+    code: params.code,
-+    client_id: params.clientId,
-+    code_verifier: params.codeVerifier,
-+  });
-   const res = await fetch(params.tokenEndpoint, { method: "POST", body });
-   return parseTokenPayload(res);
- }`,
-      },
-      {
-        path: "src/auth/pkce.ts",
-        status: "A",
-        additions: 27,
-        deletions: 0,
-        is_binary: false,
-        truncated: false,
-        patch: `@@ -0,0 +1,27 @@
-+import { createHash, randomBytes } from "node:crypto";
-+
-+export function createPkcePair() {
-+  const verifier = randomBytes(32).toString("base64url");
-+  const challenge = createHash("sha256").update(verifier).digest("base64url");
-+  return { verifier, challenge, method: "S256" as const };
-+}`,
-      },
-      {
-        path: "tests/oauth.test.ts",
-        status: "M",
-        additions: 12,
-        deletions: 2,
-        is_binary: false,
-        truncated: false,
-        patch: `@@ -8,5 +8,15 @@ describe("oauth exchange", () => {
-+  it("attaches PKCE code_verifier on token exchange", async () => {
-+    const pair = createPkcePair();
-+    expect(pair.challenge).not.toEqual(pair.verifier);
-+  });`,
+        is_dir: false,
+        permissions: "rw-r--r--",
+        mode_octal: "0644",
+        modified_at: now,
+        content: `worker_processes auto;\nevents {\n  worker_connections 4096;\n}\n\nhttp {\n  upstream api_backend {\n    server 127.0.0.1:8080;\n    keepalive 64;\n  }\n\n  server {\n    listen 443 ssl http2;\n    server_name api.bastion.internal;\n    location / {\n      proxy_pass http://api_backend;\n    }\n  }\n}\n`,
       },
     ],
-  },
-  [`${DEMO_REPOS_ROOT}/acme-api/.worktrees/fix-token-refresh`]: {
-    worktree_path: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/fix-token-refresh`,
-    branch: "fix/token-refresh",
-    base_ref: "main",
-    total_files: 2,
-    total_additions: 28,
-    total_deletions: 4,
-    truncated_total: false,
-    secret_scan: { repo_path: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/fix-token-refresh`, scanned_files: 2, findings: [], passed: true },
-    files: [
+    ["/srv", { is_dir: true, permissions: "rwxr-xr-x", mode_octal: "0755", modified_at: now }],
+    ["/srv/app", { is_dir: true, permissions: "rwxr-xr-x", mode_octal: "0755", modified_at: now }],
+    [
+      "/srv/app/docker-compose.yml",
       {
-        path: "src/auth/oauth.ts",
-        status: "M",
-        additions: 11,
-        deletions: 3,
-        is_binary: false,
-        truncated: false,
-        patch: `@@ -19,7 +19,15 @@ export async function exchangeCode(params: ExchangeInput) {
--  const res = await fetch(params.tokenEndpoint, { method: "POST", body });
--  return parseTokenPayload(res);
-+  return withBackoff(3, async () => {
-+    const res = await fetch(params.tokenEndpoint, { method: "POST", body });
-+    if (res.status === 429 || res.status >= 500) {
-+      throw new RetryableError(res.status);
-+    }
-+    return parseTokenPayload(res);
-+  });
- }`,
-      },
-      {
-        path: "src/http/retry.ts",
-        status: "A",
-        additions: 17,
-        deletions: 1,
-        is_binary: false,
-        truncated: false,
-        patch: `@@ -0,0 +1,17 @@
-+export async function withBackoff<T>(attempts: number, fn: () => Promise<T>): Promise<T> {
-+  let lastErr: unknown;
-+  for (let i = 0; i < attempts; i++) {
-+    try { return await fn(); } catch (err) { lastErr = err; }
-+  }
-+  throw lastErr;
-+}`,
+        is_dir: false,
+        permissions: "rw-r--r--",
+        mode_octal: "0644",
+        modified_at: now,
+        content: `services:\n  api:\n    image: ghcr.io/acme/api:v2.14.0\n    restart: unless-stopped\n    ports:\n      - "127.0.0.1:8080:8080"\n  redis:\n    image: redis:7-alpine\n    restart: unless-stopped\n`,
       },
     ],
-  },
-};
-
-const demoCheckpoints: Record<string, CheckpointItem[]> = {
-  [`${DEMO_REPOS_ROOT}/acme-api/.worktrees/agent-oauth-pkce`]: [
-    {
-      id: "ckpt-114208-01",
-      ref_name: "refs/cage/checkpoints/ckpt-114208-01",
-      commit_sha: "77a19e2c",
-      tree_sha: "39bc1102",
-      label: "dispatch:agent/oauth-pkce",
-      agent: "auto",
-      branch: "agent/oauth-pkce",
-      head_sha: "f42e901",
-      changed_files: 0,
-      created_at: minusMinsIso(22),
-    },
-    {
-      id: "ckpt-115510-02",
-      ref_name: "refs/cage/checkpoints/ckpt-115510-02",
-      commit_sha: "e8c4011d",
-      tree_sha: "a91103fe",
-      label: "PKCE 核心完成前",
-      agent: "manual",
-      branch: "agent/oauth-pkce",
-      head_sha: "f42e901",
-      changed_files: 2,
-      created_at: minusMinsIso(8),
-    },
-  ],
-};
-
-export const demoBackend = {
-  getWorkbenchBundle(): WorkbenchBundle {
-    return structuredClone(state);
-  },
-
-  getTrayPopoverState(): TrayPopoverState {
-    const snap = state.snapshot;
-    return {
-      summary: {
-        active_sessions: snap.live_sessions.working_count,
-        attention_sessions: snap.live_sessions.waiting_count + snap.live_sessions.stalled_count,
-        total_worktrees: snap.worktrees.total_worktrees,
-        collision_count: snap.worktrees.collision_count,
-        dev_port_count: snap.ports.length,
-        unacked_attention_count: snap.attention_events.filter((e) => !e.acknowledged).length,
-        latest_attention_event: snap.attention_events[0] ?? null,
-        config: snap.config,
+    [
+      "/srv/app/.env.example",
+      {
+        is_dir: false,
+        permissions: "rw-------",
+        mode_octal: "0600",
+        modified_at: now,
+        content: `RUST_LOG=info\nDATABASE_URL=postgres://10.24.1.40:5432/prod\nPORT=8080\n`,
       },
-      worktrees: structuredClone(snap.worktrees),
-      live_sessions: structuredClone(snap.live_sessions),
-      attention_events: structuredClone(snap.attention_events),
-      pending_approvals: structuredClone(state.pending_approvals),
-      dev_ports: structuredClone(snap.ports),
-    };
-  },
-
-  inspectWorktreeDiff(worktreePath: string): WorktreeDiffReport {
-    return (
-      demoDiffs[worktreePath] ?? {
-        worktree_path: worktreePath,
-        branch: "main",
-        base_ref: "HEAD",
-        total_files: 0,
-        total_additions: 0,
-        total_deletions: 0,
-        truncated_total: false,
-        files: [],
-        secret_scan: { repo_path: worktreePath, scanned_files: 0, findings: [], passed: true },
-      }
-    );
-  },
-
-  compareWorktreeFile(wtA: string, wtB: string, relPath: string): WorktreeFileCompareReport {
-    const da = this.inspectWorktreeDiff(wtA);
-    const db = this.inspectWorktreeDiff(wtB);
-    const fa = da.files.find((f) => f.path === relPath);
-    const fb = db.files.find((f) => f.path === relPath);
-    return {
-      rel_path: relPath,
-      worktree_a: wtA,
-      branch_a: da.branch,
-      patch_a: fa?.patch ?? "",
-      worktree_b: wtB,
-      branch_b: db.branch,
-      patch_b: fb?.patch ?? "",
-      cross_diff: `--- ${da.branch}/${relPath}\n+++ ${db.branch}/${relPath}\n@@ -15,8 +15,12 @@\n-  if (!params.codeVerifier) throw new AuthError("PKCE code_verifier is required");\n-  const res = await fetch(params.tokenEndpoint, { method: "POST", body });\n-  return parseTokenPayload(res);\n+  return withBackoff(3, async () => {\n+    const res = await fetch(params.tokenEndpoint, { method: "POST", body });\n+    return parseTokenPayload(res);\n+  });`,
-    };
-  },
-
-  dispatchAgentWorktree(opts: WorktreeDispatchOptions): WorktreeDispatchResult {
-    const slug = (opts.branch?.trim() || `agent/${opts.task.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "task"}`);
-    const dirName = slug.replace(/\//g, "-");
-    const wtPath = `${opts.repo_path}/.worktrees/${dirName}`;
-    const port = opts.allocate_port ? 3003 + Math.floor(Math.random() * 50) : null;
-    const repo = state.snapshot.worktrees.repos.find((r) => r.main_worktree_path === opts.repo_path);
-    if (repo) {
-      repo.worktrees.push({
-        path: wtPath,
-        name: dirName,
-        branch: slug,
-        head_short: "a18c4d2",
-        base_branch: "main",
-        ahead_count: 0,
-        behind_count: 0,
-        is_main: false,
-        is_detached: false,
-        is_locked: false,
-        is_prunable: false,
-        is_merged: false,
-        is_stale_clean: false,
-        dirty_files: [],
-        dirty_count: 0,
-        colliding_files: [],
-        missing_env_files: [],
-        bloat_bytes: 0,
-        last_commit_at: nowIso(),
-        active_sessions: opts.agent !== "none" ? [{ id: `${opts.agent}-new`, agent_id: opts.agent, agent_name: opts.agent.toUpperCase(), state: "working", pid: 61200, last_tool: null, session_cost_usd: 0 }] : [],
-        active_ports: port ? [{ port, framework: "Dev", pid: 61210, memory_bytes: 64_000_000 }] : [],
-        safe_to_prune: true,
-        prune_block_reason: null,
-      });
-      state.snapshot.worktrees.total_worktrees += 1;
-    }
-    return {
-      ok: true,
-      worktree: {
-        ok: true,
-        repo_path: opts.repo_path,
-        worktree_path: wtPath,
-        branch: slug,
-        base_ref: opts.base_ref || "main",
-        copied_env_files: opts.copy_env ? [".env"] : [],
-        linked_dep_dirs: [],
-        allocated_port: port,
-        launched_terminal: opts.launch_terminal ? "Ghostty" : null,
-        message: `已创建隔离工作区 ${slug}`,
+    ],
+    [
+      "/srv/app/deploy.sh",
+      {
+        is_dir: false,
+        permissions: "rwxr-xr-x",
+        mode_octal: "0755",
+        modified_at: now,
+        content: `#!/usr/bin/env bash\nset -euo pipefail\ndocker compose pull\ndocker compose up -d --remove-orphans\n`,
       },
-      agent: opts.agent,
-      sandbox_profile: opts.sandbox_profile ?? null,
-      launch_command: `${opts.agent} --prompt ${JSON.stringify(opts.task)}`,
-      checkpoint_id: opts.create_checkpoint ? "ckpt-init-01" : null,
-      task_file: `${wtPath}/.cage-task.md`,
-      terminal_launched: opts.launch_terminal,
-      terminal_name: opts.launch_terminal ? "Ghostty" : null,
-      message: `已派发到 ${slug} 并启动 ${opts.agent}`,
-    };
-  },
+    ],
+  ]);
+}
 
-  previewLandWorktree(worktreePath: string, strategy: string): WorktreeLandPreview {
-    const wt = state.snapshot.worktrees.repos.flatMap((r) => r.worktrees).find((w) => w.path === worktreePath);
-    const repo = state.snapshot.worktrees.repos.find((r) => r.worktrees.some((w) => w.path === worktreePath));
+export class DemoBackend {
+  vaultHosts: HostProfile[] = structuredClone(DEMO_HOSTS);
+  sshConfigHosts: HostProfile[] = structuredClone(DEMO_SSH_CONFIG);
+  tunnels: TunnelSpec[] = structuredClone(DEMO_TUNNELS);
+  snippets: CommandSnippet[] = structuredClone(DEMO_SNIPPETS);
+  settings: BastionSettings = {
+    theme: "dark",
+    terminal_theme: "graphite",
+    terminal_font_size: 13,
+    terminal_font_family: "JetBrains Mono, SF Mono, Menlo, monospace",
+    cursor_style: "bar",
+    strict_host_key: true,
+    default_keepalive_secs: 20,
+  };
+  sessions: Map<string, SessionSummary> = new Map();
+  activeTunnels: Map<string, ActiveTunnelInfo> = new Map();
+  fs: Map<string, DemoFileNode> = createDemoFs();
+  lineBuffers: Map<string, string> = new Map();
+  onTermData: ((sessionId: string, text: string) => void) | null = null;
+  onTermExit: ((sessionId: string, reason: string) => void) | null = null;
+
+  bootstrap(): WorkspaceBootstrap {
     return {
-      worktree_path: worktreePath,
-      main_worktree_path: repo?.main_worktree_path ?? `${DEMO_REPOS_ROOT}/acme-api`,
-      source_branch: wt?.branch ?? "agent/task",
-      target_branch: wt?.base_branch || "main",
-      strategy,
-      commits_ahead: wt?.ahead_count ?? 1,
-      commits_behind: wt?.behind_count ?? 0,
-      dirty_count: wt?.dirty_count ?? 0,
-      target_worktree_clean: true,
-      has_conflicts: false,
-      conflicting_files: [],
-      secret_findings: [],
-      commits:
-        (wt?.ahead_count ?? 1) > 0
-          ? [
-              { short_sha: "f42e901", subject: "feat: enforce PKCE code_verifier in exchangeCode", relative_time: "4 分钟前", author: "Claude Code" },
-              { short_sha: "8b1c304", subject: "feat: add S256 verifier/challenge generator", relative_time: "11 分钟前", author: "Claude Code" },
-              { short_sha: "39a2f1e", subject: "test: cover OAuth PKCE exchange flow", relative_time: "16 分钟前", author: "Claude Code" },
-            ].slice(0, wt?.ahead_count ?? 1)
-          : [],
-      can_land: true,
-      block_reasons: [],
-      suggested_commit_message: `feat: ${(wt?.branch ?? "task").replace(/^[^/]+\//, "").replace(/-/g, " ")}`,
+      vault_hosts: structuredClone(this.vaultHosts),
+      ssh_config_hosts: structuredClone(this.sshConfigHosts),
+      tunnels: structuredClone(this.tunnels),
+      snippets: structuredClone(this.snippets),
+      local_keys: [
+        {
+          name: "id_ed25519",
+          path: "~/.ssh/id_ed25519",
+          pub_path: "~/.ssh/id_ed25519.pub",
+          key_type: "ssh-ed25519",
+          fingerprint: "SHA256:8xKpQ4vL2nT9bR7mJ3wC6yF1dS5hA0zE9uV4kX2nP8Q",
+          has_passphrase_hint: false,
+          permissions_ok: true,
+        },
+        {
+          name: "id_rsa_legacy",
+          path: "~/.ssh/id_rsa_legacy",
+          pub_path: "~/.ssh/id_rsa_legacy.pub",
+          key_type: "ssh-rsa",
+          fingerprint: "SHA256:mN2bV9cX7zL4kJ1hG6fD3sA8pO5iU2yT0rE9wQ4mK1A",
+          has_passphrase_hint: true,
+          permissions_ok: true,
+        },
+      ],
+      settings: structuredClone(this.settings),
+      ssh_agent_available: true,
+      default_user: "jw000",
     };
-  },
+  }
 
-  landWorktree(opts: WorktreeLandOptions): WorktreeLandResult {
-    for (const r of state.snapshot.worktrees.repos) {
-      if (opts.cleanup_worktree) {
-        const prev = r.worktrees.length;
-        r.worktrees = r.worktrees.filter((w) => w.path !== opts.worktree_path);
-        if (r.worktrees.length !== prev) {
-          state.snapshot.worktrees.total_worktrees = Math.max(0, state.snapshot.worktrees.total_worktrees - 1);
-          r.collisions = r.collisions.filter((c) => !c.worktree_paths.includes(opts.worktree_path));
-          state.snapshot.worktrees.collisions = state.snapshot.worktrees.collisions.filter(
-            (c) => !c.worktree_paths.includes(opts.worktree_path)
-          );
-          state.snapshot.worktrees.collision_count = state.snapshot.worktrees.collisions.length;
-          for (const w of r.worktrees) {
-            w.colliding_files = [];
-          }
+  connectSsh(req: ConnectRequest): SessionSummary {
+    const sid = `demo-ssh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const summary: SessionSummary = {
+      session_id: sid,
+      host_id: req.host_id ?? null,
+      label: req.name || `${req.username}@${req.hostname}`,
+      hostname: req.hostname,
+      port: req.port,
+      username: req.username,
+      connected_at: new Date().toISOString(),
+      kind: "ssh",
+    };
+    this.sessions.set(sid, summary);
+    this.lineBuffers.set(sid, "");
+
+    // Auto-start demo tunnels bound to host
+    if (req.host_id) {
+      for (const spec of this.tunnels.filter((t) => t.host_id === req.host_id && t.auto_start)) {
+        if (!this.activeTunnels.has(spec.id)) {
+          this.startTunnel(sid, spec);
         }
       }
     }
-    return {
-      ok: true,
-      worktree_path: opts.worktree_path,
-      main_worktree_path: `${DEMO_REPOS_ROOT}/acme-api`,
-      source_branch: "agent/oauth-pkce",
-      target_branch: opts.target_branch || "main",
-      strategy: opts.strategy,
-      landed_commit_sha: "c91a4f8",
-      pre_land_checkpoint_id: "ckpt-preland-01",
-      cleaned_up: opts.cleanup_worktree,
-      branch_deleted: opts.delete_branch,
-      conflicting_files: [],
-      secret_findings: [],
-      message: `已合入 main (c91a4f8)`,
+
+    setTimeout(() => {
+      this.emitText(
+        sid,
+        `\x1b[38;5;75mBastion\x1b[0m · 已连接 ${req.username}@${req.hostname}:${req.port}\r\n` +
+          `Linux ${summary.label} 6.8.0-49-generic x86_64 · Ubuntu 24.04.1 LTS\r\n\r\n` +
+          `\x1b[32m${req.username}@${summary.label}\x1b[0m:\x1b[34m/srv/app\x1b[0m$ `,
+      );
+    }, 60);
+
+    return summary;
+  }
+
+  openLocalShell(): SessionSummary {
+    const sid = `demo-local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const summary: SessionSummary = {
+      session_id: sid,
+      host_id: null,
+      label: "本地 · zsh",
+      hostname: "localhost",
+      port: 0,
+      username: "jw000",
+      connected_at: new Date().toISOString(),
+      kind: "local",
     };
-  },
+    this.sessions.set(sid, summary);
+    this.lineBuffers.set(sid, "");
+    setTimeout(() => {
+      this.emitText(sid, `\x1b[32mjw000@macbook\x1b[0m:\x1b[34m~\x1b[0m % `);
+    }, 40);
+    return summary;
+  }
 
-  syncWorktreeFromBase(worktreePath: string, mode = "merge") {
-    const wt = state.snapshot.worktrees.repos.flatMap((r) => r.worktrees).find((w) => w.path === worktreePath);
-    const synced = wt?.behind_count ?? 0;
-    if (wt) wt.behind_count = 0;
-    return {
-      ok: true,
-      worktree_path: worktreePath,
-      branch: wt?.branch ?? "branch",
-      base_branch: wt?.base_branch || "main",
-      mode,
-      synced_commits: synced,
-      pre_sync_checkpoint_id: synced > 0 ? "ckpt-presync-01" : null,
-      conflicting_files: [],
-      message: synced > 0 ? `已从 main 同步 ${synced} 个新提交` : "已是最新",
-    };
-  },
+  writeTerminal(sessionId: string, text: string) {
+    const sess = this.sessions.get(sessionId);
+    if (!sess) return;
+    let buf = this.lineBuffers.get(sessionId) ?? "";
+    const prompt =
+      sess.kind === "local"
+        ? `\x1b[32m${sess.username}@macbook\x1b[0m:\x1b[34m~\x1b[0m % `
+        : `\x1b[32m${sess.username}@${sess.label}\x1b[0m:\x1b[34m/srv/app\x1b[0m$ `;
 
-  launchHandoffForWorktree(opts: HandoffLaunchOptions): HandoffLaunchResult {
-    const md = `# Cross-Agent Handoff · ${opts.target_agent}\n\n- Worktree: ${opts.worktree_path}\n- Goal: Continue implementing PKCE validation & unit tests\n${opts.extra_note ? `- Operator note: ${opts.extra_note}\n` : ""}`;
-    return {
-      ok: true,
-      worktree_path: opts.worktree_path,
-      target_agent: opts.target_agent,
-      source_session_id: "claude-91a4b2",
-      handoff_file: `${opts.worktree_path}/.cage-handoff.md`,
-      prompt_markdown: md,
-      launch_command: `${opts.target_agent} "Read .cage-handoff.md and continue"`,
-      terminal_launched: opts.launch_terminal,
-      terminal_name: opts.launch_terminal ? "Ghostty" : null,
-      message: opts.launch_terminal
-        ? `已生成交接上下文并在 Ghostty 启动 ${opts.target_agent}`
-        : `已生成交接上下文`,
-    };
-  },
-
-  replaySession(sessionRef: string): SessionReplayReport {
-    return {
-      session_id: sessionRef,
-      agent_id: "claude",
-      agent_name: "Claude Code",
-      project: "agent-oauth-pkce",
-      cwd: `${DEMO_REPOS_ROOT}/acme-api/.worktrees/agent-oauth-pkce`,
-      model: "claude-sonnet-4-6",
-      total_turns: 3,
-      total_cost_usd: 0.42,
-      redacted: true,
-      turns: [
-        { index: 1, role: "user", timestamp: minusMinsIso(15), text: "为 OAuth2 流程补齐 PKCE S256 校验并增加单测。", tools: [], model: null },
-        { index: 2, role: "assistant", timestamp: minusMinsIso(12), text: "已新增 src/auth/pkce.ts 并在 exchangeCode 中强制校验 code_verifier。", tools: ["Read", "Edit"], model: "claude-sonnet-4-6" },
-        { index: 3, role: "assistant", timestamp: minusMinsIso(4), text: "正在完善 tests/oauth.test.ts 边界用例。", tools: ["Edit", "Bash"], model: "claude-sonnet-4-6" },
-      ],
-    };
-  },
-
-  listCheckpoints(repoPath: string): CheckpointItem[] {
-    return structuredClone(demoCheckpoints[repoPath] ?? []);
-  },
-
-  createCheckpoint(repoPath: string, label?: string | null): CheckpointItem {
-    const item: CheckpointItem = {
-      id: `ckpt-${Date.now().toString().slice(-6)}`,
-      ref_name: "refs/cage/checkpoints/manual",
-      commit_sha: "b82d1f0",
-      tree_sha: "40a9c31",
-      label: label?.trim() || "手动快照",
-      agent: "manual",
-      branch: "agent/oauth-pkce",
-      head_sha: "f42e901",
-      changed_files: 3,
-      created_at: nowIso(),
-    };
-    demoCheckpoints[repoPath] = [item, ...(demoCheckpoints[repoPath] ?? [])];
-    return item;
-  },
-
-  diffCheckpoint(repoPath: string, id: string): CheckpointDiffResult {
-    return {
-      repo_path: repoPath,
-      checkpoint_id: id,
-      label: "PKCE 核心完成前",
-      changed_files: ["src/auth/oauth.ts", "tests/oauth.test.ts"],
-      additions: 14,
-      deletions: 3,
-      truncated: false,
-      patch: `--- a/src/auth/oauth.ts\n+++ b/src/auth/oauth.ts\n@@ -16,4 +16,9 @@\n+  if (!params.codeVerifier) {\n+    throw new AuthError("PKCE code_verifier is required");\n+  }`,
-    };
-  },
-
-  resolveApproval(requestId: string): boolean {
-    const prev = state.pending_approvals.length;
-    state.pending_approvals = state.pending_approvals.filter((p) => p.request_id !== requestId);
-    return state.pending_approvals.length !== prev;
-  },
-
-  toggleHook(agentId: string, install: boolean) {
-    const h = state.snapshot.agent_hooks.find((x) => x.agent_id === agentId);
-    if (h) {
-      h.installed = install;
-      h.detail = install ? "已接入" : "未启用";
+    for (const ch of text) {
+      if (ch === "\r" || ch === "\n") {
+        const cmd = buf.trim();
+        buf = "";
+        if (!cmd) {
+          this.emitText(sessionId, `\r\n${prompt}`);
+        } else if (cmd === "clear") {
+          this.emitText(sessionId, `\x1b[2J\x1b[H${prompt}`);
+        } else if (cmd === "exit") {
+          this.emitText(sessionId, `\r\nlogout\r\n`);
+          this.onTermExit?.(sessionId, "exit 0");
+        } else if (cmd === "whoami") {
+          this.emitText(sessionId, `\r\n${sess.username}\r\n${prompt}`);
+        } else if (cmd.startsWith("ls")) {
+          this.emitText(
+            sessionId,
+            `\r\n\x1b[34mnginx\x1b[0m  deploy.sh  docker-compose.yml  .env.example\r\n${prompt}`,
+          );
+        } else if (cmd.startsWith("docker ps")) {
+          this.emitText(
+            sessionId,
+            `\r\nNAMES          STATUS          PORTS\r\nacme-api       Up 14 days      127.0.0.1:8080->8080/tcp\r\nacme-redis     Up 14 days      6379/tcp\r\n${prompt}`,
+          );
+        } else if (cmd.startsWith("echo ")) {
+          this.emitText(sessionId, `\r\n${cmd.slice(5)}\r\n${prompt}`);
+        } else {
+          this.emitText(sessionId, `\r\n${cmd}: ok\r\n${prompt}`);
+        }
+      } else if (ch === "\x7f" || ch === "\b") {
+        if (buf.length > 0) {
+          buf = buf.slice(0, -1);
+          this.emitText(sessionId, "\b \b");
+        }
+      } else {
+        buf += ch;
+        this.emitText(sessionId, ch);
+      }
     }
-    return {
-      installed: install,
-      config_path: h?.config_path ?? "",
-      backup_path: null,
-      message: `${h?.agent_name ?? agentId} ${install ? "已启用" : "已关闭"}`,
-    };
-  },
+    this.lineBuffers.set(sessionId, buf);
+  }
 
-  saveConfig(cfg: WorkbenchBundle["snapshot"]["config"]) {
-    state.snapshot.config = structuredClone(cfg);
-    return structuredClone(cfg);
-  },
-};
+  private emitText(sessionId: string, text: string) {
+    this.onTermData?.(sessionId, text);
+  }
+
+  disconnect(sessionId: string) {
+    this.sessions.delete(sessionId);
+    for (const [tid, t] of this.activeTunnels) {
+      if (t.session_id === sessionId) {
+        this.activeTunnels.delete(tid);
+      }
+    }
+  }
+
+  pollTelemetry(sessionId: string): ServerTelemetry {
+    const sess = this.sessions.get(sessionId);
+    return {
+      rtt_ms: 16 + Math.floor(Math.random() * 6),
+      os_name: "Linux",
+      hostname: sess?.label ?? "prod-api-01",
+      cpu_percent: 12.4 + Math.round(Math.random() * 60) / 10,
+      mem_used_mb: 4280,
+      mem_total_mb: 16384,
+      disk_used_pct: 48,
+      load_1m: "0.42",
+      uptime_text: "14d 3h",
+      available: true,
+    };
+  }
+
+  sftpListDir(path: string): SftpDirListing {
+    const cwd = path === "." || path === "" ? "/srv/app" : path.replace(/\/+$/, "") || "/";
+    const entries: SftpEntry[] = [];
+    const prefix = cwd === "/" ? "/" : `${cwd}/`;
+
+    for (const [p, node] of this.fs.entries()) {
+      if (p === cwd) continue;
+      if (!p.startsWith(prefix)) continue;
+      const rest = p.slice(prefix.length);
+      if (rest.includes("/")) continue;
+      entries.push({
+        name: rest,
+        path: p,
+        is_dir: node.is_dir,
+        is_symlink: false,
+        size: node.content ? new TextEncoder().encode(node.content).length : 4096,
+        permissions: node.permissions,
+        mode_octal: node.mode_octal,
+        modified_at: node.modified_at,
+      });
+    }
+    entries.sort((a, b) => (a.is_dir === b.is_dir ? a.name.localeCompare(b.name) : a.is_dir ? -1 : 1));
+    return { cwd, entries };
+  }
+
+  sftpReadText(remotePath: string): string {
+    const node = this.fs.get(remotePath);
+    if (!node || node.is_dir) throw new Error(`文件不存在: ${remotePath}`);
+    return node.content ?? "";
+  }
+
+  sftpWriteText(remotePath: string, content: string) {
+    const prev = this.fs.get(remotePath);
+    this.fs.set(remotePath, {
+      is_dir: false,
+      permissions: prev?.permissions ?? "rw-r--r--",
+      mode_octal: prev?.mode_octal ?? "0644",
+      content,
+      modified_at: new Date().toISOString(),
+    });
+  }
+
+  sftpMkdir(remotePath: string) {
+    this.fs.set(remotePath, {
+      is_dir: true,
+      permissions: "rwxr-xr-x",
+      mode_octal: "0755",
+      modified_at: new Date().toISOString(),
+    });
+  }
+
+  sftpRename(oldPath: string, newPath: string) {
+    const node = this.fs.get(oldPath);
+    if (!node) throw new Error(`路径不存在: ${oldPath}`);
+    this.fs.delete(oldPath);
+    this.fs.set(newPath, node);
+  }
+
+  sftpDelete(remotePath: string) {
+    this.fs.delete(remotePath);
+    const prefix = `${remotePath}/`;
+    for (const key of Array.from(this.fs.keys())) {
+      if (key.startsWith(prefix)) this.fs.delete(key);
+    }
+  }
+
+  sftpChmod(remotePath: string, mode: number) {
+    const node = this.fs.get(remotePath);
+    if (!node) return;
+    node.mode_octal = `0${(mode & 0o777).toString(8).padStart(3, "0")}`;
+  }
+
+  startTunnel(sessionId: string, spec: TunnelSpec): ActiveTunnelInfo {
+    const info: ActiveTunnelInfo = {
+      tunnel_id: spec.id,
+      session_id: sessionId,
+      name: spec.name,
+      kind: spec.kind,
+      bind_host: spec.bind_host,
+      bind_port: spec.bind_port || 18080,
+      target_host: spec.target_host,
+      target_port: spec.target_port,
+      active_connections: 1,
+      bytes_up: 14_820,
+      bytes_down: 184_320,
+      started_at: new Date().toISOString(),
+    };
+    this.activeTunnels.set(spec.id, info);
+    return info;
+  }
+
+  stopTunnel(tunnelId: string) {
+    this.activeTunnels.delete(tunnelId);
+  }
+}
+
+export const demoBackend = new DemoBackend();

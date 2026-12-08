@@ -5,8 +5,10 @@ import {
   Lock,
   Save,
   Search,
+  Server,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Terminal,
   Trash2,
   Upload,
@@ -38,6 +40,7 @@ import {
   ColorPicker,
   Dialog,
   Field,
+  PasswordInput,
   SegmentedControl,
   Switch,
   TextInput,
@@ -296,6 +299,14 @@ function KeyPickerField({
   );
 }
 
+export interface SavedHostConnectPayload {
+  host: HostProfile;
+  transientPassword?: string | null;
+  transientPassphrase?: string | null;
+}
+
+type HostPropsTab = "connection" | "auth" | "advanced";
+
 export function HostModal({
   initial,
   defaultTarget = "vault",
@@ -305,6 +316,7 @@ export function HostModal({
   onKeysChanged,
   onSaveVault,
   onSaveSshConfig,
+  onSaveAndConnect,
   onClose,
 }: {
   initial: HostProfile | null;
@@ -313,11 +325,21 @@ export function HostModal({
   localKeys: LocalSshKeyInfo[];
   existingHosts: HostProfile[];
   onKeysChanged: () => Promise<void>;
-  onSaveVault: (host: HostProfile, password: string | null, clearPassword: boolean) => Promise<void>;
-  onSaveSshConfig: (input: SshConfigHostInput) => Promise<void>;
+  onSaveVault: (
+    host: HostProfile,
+    password: string | null,
+    clearPassword: boolean,
+  ) => Promise<HostProfile>;
+  onSaveSshConfig: (
+    input: SshConfigHostInput,
+    password: string | null,
+    clearPassword: boolean,
+  ) => Promise<HostProfile>;
+  onSaveAndConnect: (payload: SavedHostConnectPayload) => Promise<void>;
   onClose: () => void;
 }) {
   const isEditing = Boolean(initial);
+  const [section, setSection] = useState<HostPropsTab>("connection");
   const [target, setTarget] = useState<"vault" | "ssh_config">(
     initial?.source === "ssh_config" ? "ssh_config" : defaultTarget,
   );
@@ -330,18 +352,19 @@ export function HostModal({
   const [identityFile, setIdentityFile] = useState(initial?.identity_file ?? "");
   const [proxyJump, setProxyJump] = useState(initial?.proxy_jump ?? "");
   const [customJumpMode, setCustomJumpMode] = useState(false);
+  const [keepaliveSecs, setKeepaliveSecs] = useState(String(initial?.keepalive_secs ?? 20));
   const [startupCommand, setStartupCommand] = useState(initial?.startup_command ?? "");
   const [color, setColor] = useState(initial?.color ?? "blue");
   const [password, setPassword] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const [rememberPassword, setRememberPassword] = useState(true);
   const [clearPassword, setClearPassword] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [savingMode, setSavingMode] = useState<null | "save" | "connect">(null);
 
   const isSshConfig = target === "ssh_config";
   const jumpCandidates = useMemo(
     () =>
-      existingHosts.filter(
-        (h) => h.id !== initial?.id && h.name !== initial?.name,
-      ),
+      existingHosts.filter((h) => h.id !== initial?.id && h.name !== initial?.name),
     [existingHosts, initial],
   );
   const existingGroups = useMemo(() => {
@@ -354,31 +377,45 @@ export function HostModal({
 
   const jumpMatchesCandidate = jumpCandidates.some((h) => h.name === proxyJump);
   const showCustomJumpInput = customJumpMode || Boolean(proxyJump && !jumpMatchesCandidate);
-  const showKeyPicker = isSshConfig || authKind === "auto" || authKind === "key";
-  const showPasswordField = !isSshConfig && (authKind === "auto" || authKind === "password");
+  const showPassword = authKind === "auto" || authKind === "password";
+  const showKeyPicker = authKind === "auto" || authKind === "key";
+  const showPassphrase = authKind === "key";
 
-  const handleSubmit = async () => {
+  const canSubmit = Boolean(hostname.trim()) && savingMode === null;
+
+  const persistHost = async (andConnect: boolean) => {
     if (!hostname.trim()) return;
-    setSaving(true);
+    setSavingMode(andConnect ? "connect" : "save");
     try {
       const parsedPort = Number.parseInt(port, 10);
-      const effectivePort = Number.isNaN(parsedPort) ? 22 : parsedPort;
+      const effectivePort = Number.isNaN(parsedPort) ? 22 : Math.max(1, Math.min(65535, parsedPort));
+      const parsedKa = Number.parseInt(keepaliveSecs, 10);
+      const effectiveKa = Number.isNaN(parsedKa) ? 20 : Math.max(5, Math.min(300, parsedKa));
+      const effectiveIdentity =
+        authKind === "password" || authKind === "agent" ? null : identityFile.trim() || null;
+      const passwordToSave = showPassword && rememberPassword && password ? password : null;
+      const transientPassword = showPassword && !rememberPassword && password ? password : null;
+
+      let savedHost: HostProfile;
       if (isSshConfig) {
         const alias = (name.trim() || hostname.trim()).replace(/\s+/g, "-");
-        await onSaveSshConfig({
-          original_alias: initial?.source === "ssh_config" ? initial.name : null,
-          config_file: initial?.config_file ?? null,
-          alias,
-          hostname: hostname.trim(),
-          port: effectivePort,
-          username: username.trim() || defaultUser,
-          identity_file: identityFile.trim() || null,
-          proxy_jump: proxyJump.trim() || null,
-          keepalive_secs: initial?.keepalive_secs ?? 20,
-        });
+        savedHost = await onSaveSshConfig(
+          {
+            original_alias: initial?.source === "ssh_config" ? initial.name : null,
+            config_file: initial?.config_file ?? null,
+            alias,
+            hostname: hostname.trim(),
+            port: effectivePort,
+            username: username.trim() || defaultUser,
+            identity_file: effectiveIdentity,
+            proxy_jump: proxyJump.trim() || null,
+            keepalive_secs: effectiveKa,
+          },
+          passwordToSave,
+          clearPassword,
+        );
+        savedHost = { ...savedHost, auth_kind: authKind };
       } else {
-        const effectiveIdentity =
-          authKind === "password" || authKind === "agent" ? null : identityFile.trim() || null;
         const profile: HostProfile = {
           id: initial?.id ?? `host-${Date.now()}`,
           name: name.trim() || hostname.trim(),
@@ -392,26 +429,32 @@ export function HostModal({
           tags: initial?.tags ?? [],
           color,
           startup_command: startupCommand.trim() || null,
-          keepalive_secs: initial?.keepalive_secs ?? 20,
+          keepalive_secs: effectiveKa,
           source: "vault",
           config_file: null,
           last_connected_at: initial?.last_connected_at ?? null,
           has_saved_password: initial?.has_saved_password ?? false,
         };
-        await onSaveVault(
-          profile,
-          showPasswordField && password ? password : null,
-          clearPassword,
-        );
+        savedHost = await onSaveVault(profile, passwordToSave, clearPassword);
       }
+
       onClose();
+      if (andConnect) {
+        await onSaveAndConnect({
+          host: savedHost,
+          transientPassword,
+          transientPassphrase: showPassphrase && passphrase ? passphrase : null,
+        });
+      }
     } finally {
-      setSaving(false);
+      setSavingMode(null);
     }
   };
 
   return (
     <Dialog
+      size="wide"
+      flushBody
       onClose={onClose}
       title={isEditing ? (isSshConfig ? "编辑 SSH Config" : "编辑主机") : "新建主机"}
       testId="host-modal"
@@ -421,173 +464,280 @@ export function HostModal({
             取消
           </Button>
           <Button
-            variant="primary"
-            disabled={!hostname.trim() || (isSshConfig && !name.trim() && !hostname.trim()) || saving}
-            onClick={() => void handleSubmit()}
+            variant="secondary"
+            data-testid="host-save-btn"
+            disabled={!canSubmit}
+            onClick={() => void persistHost(false)}
           >
-            {saving ? "保存中" : "保存"}
+            {savingMode === "save" ? "保存中" : "保存"}
+          </Button>
+          <Button
+            variant="primary"
+            data-testid="host-save-connect-btn"
+            disabled={!canSubmit}
+            onClick={() => void persistHost(true)}
+          >
+            {savingMode === "connect" ? "连接中" : "保存并连接"}
           </Button>
         </>
       }
     >
-      {!isEditing && (
-        <SegmentedControl
-          fullWidth
-          testId="host-target-segment"
-          value={target}
-          onChange={setTarget}
-          options={[
-            { value: "vault", label: "本地主机" },
-            { value: "ssh_config", label: "SSH Config" },
-          ]}
-        />
-      )}
+      <div className="props-split">
+        <nav className="props-sidebar">
+          <button
+            type="button"
+            data-testid="host-tab-connection"
+            className={`props-nav-item${section === "connection" ? " active" : ""}`}
+            onClick={() => setSection("connection")}
+          >
+            <span className="props-nav-label">
+              <Server size={13} />
+              <span>连接</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            data-testid="host-tab-auth"
+            className={`props-nav-item${section === "auth" ? " active" : ""}`}
+            onClick={() => setSection("auth")}
+          >
+            <span className="props-nav-label">
+              <KeyRound size={13} />
+              <span>用户身份验证</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            data-testid="host-tab-advanced"
+            className={`props-nav-item${section === "advanced" ? " active" : ""}`}
+            onClick={() => setSection("advanced")}
+          >
+            <span className="props-nav-label">
+              <SlidersHorizontal size={13} />
+              <span>高级</span>
+            </span>
+          </button>
+        </nav>
 
-      <div className="form-grid">
-        <Field label={isSshConfig ? "别名" : "名称"} full={isSshConfig}>
-          <TextInput
-            autoFocus
-            mono={isSshConfig}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="prod-api"
-          />
-        </Field>
+        <div className="props-content">
+          {section === "connection" && (
+            <>
+              <Field label={isSshConfig ? "别名" : "名称"}>
+                <TextInput
+                  autoFocus
+                  mono={isSshConfig}
+                  data-testid="host-input-name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="prod-api"
+                />
+              </Field>
 
-        {!isSshConfig && (
-          <Field label="分组">
-            <TextInput
-              list="bastion-host-groups"
-              value={group}
-              onChange={(e) => setGroup(e.target.value)}
-            />
-            <datalist id="bastion-host-groups">
-              {existingGroups.map((g) => (
-                <option key={g} value={g} />
-              ))}
-            </datalist>
-          </Field>
-        )}
+              <div className="host-port-grid">
+                <Field label="主机">
+                  <TextInput
+                    mono
+                    data-testid="host-input-hostname"
+                    value={hostname}
+                    onChange={(e) => setHostname(e.target.value)}
+                    placeholder="10.0.0.1"
+                  />
+                </Field>
+                <Field label="端口">
+                  <TextInput
+                    mono
+                    data-testid="host-input-port"
+                    value={port}
+                    onChange={(e) => setPort(e.target.value)}
+                  />
+                </Field>
+              </div>
 
-        <Field label="地址">
-          <TextInput
-            mono
-            value={hostname}
-            onChange={(e) => setHostname(e.target.value)}
-            placeholder="10.0.0.1"
-          />
-        </Field>
+              {!isSshConfig && (
+                <div className="form-grid">
+                  <Field label="分组">
+                    <TextInput
+                      list="bastion-host-groups"
+                      data-testid="host-input-group"
+                      value={group}
+                      onChange={(e) => setGroup(e.target.value)}
+                    />
+                    <datalist id="bastion-host-groups">
+                      {existingGroups.map((g) => (
+                        <option key={g} value={g} />
+                      ))}
+                    </datalist>
+                  </Field>
+                  <Field label="颜色">
+                    <ColorPicker value={color} onChange={setColor} />
+                  </Field>
+                </div>
+              )}
 
-        <Field label="端口">
-          <TextInput mono value={port} onChange={(e) => setPort(e.target.value)} />
-        </Field>
+              {!isEditing && (
+                <Field label="保存位置">
+                  <SegmentedControl
+                    fullWidth
+                    testId="host-target-segment"
+                    value={target}
+                    onChange={setTarget}
+                    options={[
+                      { value: "vault", label: "本地主机" },
+                      { value: "ssh_config", label: "SSH Config" },
+                    ]}
+                  />
+                </Field>
+              )}
+            </>
+          )}
 
-        <Field label="用户">
-          <TextInput mono value={username} onChange={(e) => setUsername(e.target.value)} />
-        </Field>
+          {section === "auth" && (
+            <>
+              <Field label="方法">
+                <SegmentedControl
+                  fullWidth
+                  testId="host-auth-method"
+                  value={authKind}
+                  onChange={setAuthKind}
+                  options={[
+                    { value: "auto", label: "自动" },
+                    { value: "password", label: "密码" },
+                    { value: "key", label: "私钥" },
+                    { value: "agent", label: "Agent" },
+                  ]}
+                />
+              </Field>
 
-        <Field label="跳板机">
-          <div className="jump-row">
-            <select
-              className="ui-select"
-              value={showCustomJumpInput ? "__custom__" : proxyJump}
-              onChange={(e) => {
-                const v = e.target.value;
-                if (v === "__custom__") {
-                  setCustomJumpMode(true);
-                } else {
-                  setCustomJumpMode(false);
-                  setProxyJump(v);
-                }
-              }}
-            >
-              <option value="">无</option>
-              {jumpCandidates.map((h) => (
-                <option key={h.id} value={h.name}>
-                  {h.name} · {h.hostname}
-                </option>
-              ))}
-              <option value="__custom__">自定义</option>
-            </select>
-            {showCustomJumpInput && (
-              <TextInput
-                mono
-                value={proxyJump}
-                onChange={(e) => setProxyJump(e.target.value)}
-                placeholder="user@bastion:22"
-              />
-            )}
-          </div>
-        </Field>
+              <Field label="用户名">
+                <TextInput
+                  mono
+                  data-testid="host-input-username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                />
+              </Field>
 
-        {!isSshConfig && (
-          <Field label="认证" full>
-            <SegmentedControl
-              fullWidth
-              value={authKind}
-              onChange={setAuthKind}
-              options={[
-                { value: "auto", label: "自动" },
-                { value: "key", label: "私钥" },
-                { value: "password", label: "密码" },
-                { value: "agent", label: "Agent" },
-              ]}
-            />
-          </Field>
-        )}
+              {showPassword && (
+                <>
+                  <Field label="密码">
+                    <PasswordInput
+                      data-testid="host-input-password"
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        setClearPassword(false);
+                      }}
+                      placeholder={initial?.has_saved_password ? "••••••••" : ""}
+                    />
+                  </Field>
 
-        {showKeyPicker && (
-          <Field label="私钥" full>
-            <KeyPickerField
-              value={identityFile}
-              onChange={setIdentityFile}
-              localKeys={localKeys}
-              defaultKeyName={name.trim() || hostname.trim()}
-              allowAutoLabel={!isSshConfig && authKind === "auto"}
-              onKeysChanged={onKeysChanged}
-            />
-          </Field>
-        )}
+                  <div className="switch-row">
+                    <span>记住密码</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      {initial?.has_saved_password && !password && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setClearPassword((v) => !v)}
+                        >
+                          {clearPassword ? "保留已存" : "清除已存"}
+                        </Button>
+                      )}
+                      <Switch
+                        checked={rememberPassword}
+                        onChange={setRememberPassword}
+                        ariaLabel="记住密码"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
 
-        {showPasswordField && (
-          <Field label="密码" full>
-            <TextInput
-              type="password"
-              value={password}
-              onChange={(e) => {
-                setPassword(e.target.value);
-                setClearPassword(false);
-              }}
-              placeholder={initial?.has_saved_password ? "••••••••" : ""}
-            />
-            {initial?.has_saved_password && !password && (
-              <Button
-                variant="ghost"
-                size="sm"
-                style={{ alignSelf: "flex-start", paddingLeft: 0 }}
-                onClick={() => setClearPassword((v) => !v)}
-              >
-                {clearPassword ? "保留已存密码" : "清除已存密码"}
-              </Button>
-            )}
-          </Field>
-        )}
+              {showKeyPicker && (
+                <Field label="私钥">
+                  <KeyPickerField
+                    value={identityFile}
+                    onChange={setIdentityFile}
+                    localKeys={localKeys}
+                    defaultKeyName={name.trim() || hostname.trim()}
+                    allowAutoLabel={authKind === "auto"}
+                    onKeysChanged={onKeysChanged}
+                  />
+                </Field>
+              )}
 
-        {!isSshConfig && (
-          <>
-            <Field label="启动命令">
-              <TextInput
-                mono
-                value={startupCommand}
-                onChange={(e) => setStartupCommand(e.target.value)}
-              />
-            </Field>
+              {showPassphrase && (
+                <Field label="私钥口令">
+                  <PasswordInput
+                    data-testid="host-input-passphrase"
+                    value={passphrase}
+                    onChange={(e) => setPassphrase(e.target.value)}
+                  />
+                </Field>
+              )}
+            </>
+          )}
 
-            <Field label="颜色">
-              <ColorPicker value={color} onChange={setColor} />
-            </Field>
-          </>
-        )}
+          {section === "advanced" && (
+            <>
+              <Field label="跳板机">
+                <div className="jump-row">
+                  <select
+                    className="ui-select"
+                    data-testid="host-jump-select"
+                    value={showCustomJumpInput ? "__custom__" : proxyJump}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v === "__custom__") {
+                        setCustomJumpMode(true);
+                      } else {
+                        setCustomJumpMode(false);
+                        setProxyJump(v);
+                      }
+                    }}
+                  >
+                    <option value="">无</option>
+                    {jumpCandidates.map((h) => (
+                      <option key={h.id} value={h.name}>
+                        {h.name} · {h.hostname}
+                      </option>
+                    ))}
+                    <option value="__custom__">自定义</option>
+                  </select>
+                  {showCustomJumpInput && (
+                    <TextInput
+                      mono
+                      value={proxyJump}
+                      onChange={(e) => setProxyJump(e.target.value)}
+                      placeholder="user@bastion:22"
+                    />
+                  )}
+                </div>
+              </Field>
+
+              <Field label="保活间隔">
+                <TextInput
+                  type="number"
+                  min={5}
+                  max={300}
+                  mono
+                  value={keepaliveSecs}
+                  onChange={(e) => setKeepaliveSecs(e.target.value)}
+                />
+              </Field>
+
+              {!isSshConfig && (
+                <Field label="登录后执行">
+                  <TextInput
+                    mono
+                    value={startupCommand}
+                    onChange={(e) => setStartupCommand(e.target.value)}
+                  />
+                </Field>
+              )}
+            </>
+          )}
+        </div>
       </div>
     </Dialog>
   );
@@ -746,67 +896,139 @@ export function HostKeyModal({
 
 export function AuthPromptModal({
   targetLabel,
+  initialUsername,
+  initialMethod,
+  initialIdentityFile,
+  localKeys,
   canSaveKeychain,
+  onKeysChanged,
   onSubmit,
   onCancel,
 }: {
   targetLabel: string;
+  initialUsername: string;
+  initialMethod: "password" | "key";
+  initialIdentityFile: string;
+  localKeys: LocalSshKeyInfo[];
   canSaveKeychain: boolean;
-  onSubmit: (password: string, passphrase: string, saveToKeychain: boolean) => void;
+  onKeysChanged: () => Promise<void>;
+  onSubmit: (payload: {
+    username: string;
+    method: "password" | "key";
+    password: string;
+    identityFile: string;
+    passphrase: string;
+    saveToKeychain: boolean;
+  }) => void;
   onCancel: () => void;
 }) {
+  const [method, setMethod] = useState<"password" | "key">(initialMethod);
+  const [username, setUsername] = useState(initialUsername);
   const [password, setPassword] = useState("");
+  const [identityFile, setIdentityFile] = useState(initialIdentityFile);
   const [passphrase, setPassphrase] = useState("");
   const [saveKeychain, setSaveKeychain] = useState(canSaveKeychain);
+
+  const canConnect =
+    Boolean(username.trim()) &&
+    (method === "password" ? Boolean(password) : Boolean(identityFile.trim()));
+
+  const submit = () => {
+    if (!canConnect) return;
+    onSubmit({
+      username: username.trim(),
+      method,
+      password,
+      identityFile: identityFile.trim(),
+      passphrase,
+      saveToKeychain: method === "password" && saveKeychain,
+    });
+  };
 
   return (
     <Dialog
       size="sm"
       onClose={onCancel}
-      icon={<KeyRound size={15} style={{ color: "var(--accent)" }} />}
-      title={targetLabel}
+      icon={<KeyRound size={14} style={{ color: "var(--accent)" }} />}
+      title={`用户身份验证 · ${targetLabel}`}
       testId="auth-prompt-modal"
       footer={
         <>
           <Button variant="secondary" onClick={onCancel}>
             取消
           </Button>
-          <Button
-            variant="primary"
-            disabled={!password && !passphrase}
-            onClick={() => onSubmit(password, passphrase, saveKeychain)}
-          >
+          <Button variant="primary" disabled={!canConnect} onClick={submit}>
             连接
           </Button>
         </>
       }
     >
-      <Field label="密码">
+      <Field label="方法">
+        <SegmentedControl
+          fullWidth
+          value={method}
+          onChange={setMethod}
+          options={[
+            { value: "password", label: "密码" },
+            { value: "key", label: "私钥" },
+          ]}
+        />
+      </Field>
+
+      <Field label="用户名">
         <TextInput
-          autoFocus
-          type="password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
+          mono
+          data-testid="auth-prompt-username"
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") onSubmit(password, passphrase, saveKeychain);
+            if (e.key === "Enter") submit();
           }}
         />
       </Field>
-      <Field label="私钥口令">
-        <TextInput
-          type="password"
-          value={passphrase}
-          onChange={(e) => setPassphrase(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") onSubmit(password, passphrase, saveKeychain);
-          }}
-        />
-      </Field>
-      {canSaveKeychain && (
-        <div className="switch-row">
-          <span>保存到钥匙串</span>
-          <Switch checked={saveKeychain} onChange={setSaveKeychain} ariaLabel="保存到钥匙串" />
-        </div>
+
+      {method === "password" ? (
+        <>
+          <Field label="密码">
+            <PasswordInput
+              autoFocus
+              data-testid="auth-prompt-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") submit();
+              }}
+            />
+          </Field>
+          {canSaveKeychain && (
+            <div className="switch-row">
+              <span>记住密码</span>
+              <Switch checked={saveKeychain} onChange={setSaveKeychain} ariaLabel="记住密码" />
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <Field label="私钥">
+            <KeyPickerField
+              value={identityFile}
+              onChange={setIdentityFile}
+              localKeys={localKeys}
+              defaultKeyName={targetLabel}
+              allowAutoLabel={false}
+              onKeysChanged={onKeysChanged}
+            />
+          </Field>
+          <Field label="私钥口令">
+            <PasswordInput
+              value={passphrase}
+              onChange={(e) => setPassphrase(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") submit();
+              }}
+            />
+          </Field>
+        </>
       )}
     </Dialog>
   );

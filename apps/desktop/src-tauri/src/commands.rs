@@ -60,10 +60,48 @@ pub async fn delete_host(host_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn upsert_ssh_config_host(input: SshConfigHostInput) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || ssh_config::upsert_ssh_config_host(&input).map_err(err_to_ipc))
-        .await
-        .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
+pub async fn upsert_ssh_config_host(
+    input: SshConfigHostInput,
+    password: Option<String>,
+    clear_password: Option<bool>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let old_key = input
+            .original_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|a| format!("ssh-config::{a}"));
+        let new_key = format!("ssh-config::{}", input.alias.trim());
+        ssh_config::upsert_ssh_config_host(&input).map_err(err_to_ipc)?;
+        if clear_password.unwrap_or(false) {
+            let _ = keychain::delete_host_password(&new_key);
+            if let Some(ref ok) = old_key {
+                if ok != &new_key {
+                    let _ = keychain::delete_host_password(ok);
+                }
+            }
+        } else if let Some(pw) = password {
+            if !pw.is_empty() {
+                keychain::save_host_password(&new_key, &pw).map_err(err_to_ipc)?;
+                if let Some(ref ok) = old_key {
+                    if ok != &new_key {
+                        let _ = keychain::delete_host_password(ok);
+                    }
+                }
+            }
+        } else if let Some(ref ok) = old_key {
+            if ok != &new_key {
+                if let Some(existing_pw) = keychain::get_host_password(ok) {
+                    let _ = keychain::save_host_password(&new_key, &existing_pw);
+                    let _ = keychain::delete_host_password(ok);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
@@ -72,7 +110,12 @@ pub async fn delete_ssh_config_host(
     config_file: Option<String>,
 ) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || {
-        ssh_config::delete_ssh_config_host(&alias, config_file.as_deref()).map_err(err_to_ipc)
+        let removed =
+            ssh_config::delete_ssh_config_host(&alias, config_file.as_deref()).map_err(err_to_ipc)?;
+        if removed {
+            let _ = keychain::delete_host_password(&format!("ssh-config::{}", alias.trim()));
+        }
+        Ok(removed)
     })
     .await
     .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
@@ -172,16 +215,26 @@ pub async fn connect_ssh(
     save_password_to_keychain: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<SessionSummary, String> {
+    let keychain_key = req
+        .host_id
+        .clone()
+        .or_else(|| {
+            req.name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|n| format!("ssh-config::{n}"))
+        });
     if req.password.as_deref().unwrap_or("").is_empty() {
-        if let Some(hid) = req.host_id.clone() {
-            req.password = tokio::task::spawn_blocking(move || keychain::get_host_password(&hid))
+        if let Some(kid) = keychain_key.clone() {
+            req.password = tokio::task::spawn_blocking(move || keychain::get_host_password(&kid))
                 .await
                 .ok()
                 .flatten();
         }
     } else if save_password_to_keychain.unwrap_or(false) {
-        if let (Some(hid), Some(pw)) = (req.host_id.clone(), req.password.clone()) {
-            let _ = tokio::task::spawn_blocking(move || keychain::save_host_password(&hid, &pw)).await;
+        if let (Some(kid), Some(pw)) = (keychain_key, req.password.clone()) {
+            let _ = tokio::task::spawn_blocking(move || keychain::save_host_password(&kid, &pw)).await;
         }
     }
 

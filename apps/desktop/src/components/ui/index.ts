@@ -6,6 +6,7 @@ export {
   ACCENT_COLORS,
   ColorPicker,
   Field,
+  PasswordInput,
   SegmentedControl,
   Switch,
   TextInput,

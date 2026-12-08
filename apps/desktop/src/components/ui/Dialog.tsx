@@ -9,7 +9,8 @@ export interface DialogProps {
   icon?: ReactNode;
   headerRight?: ReactNode;
   footer?: ReactNode;
-  size?: "sm" | "md" | "lg";
+  size?: "sm" | "md" | "wide" | "lg";
+  flushBody?: boolean;
   testId?: string;
   children: ReactNode;
 }
@@ -22,6 +23,7 @@ export function Dialog({
   headerRight,
   footer,
   size = "md",
+  flushBody = false,
   testId,
   children,
 }: DialogProps) {
@@ -57,7 +59,7 @@ export function Dialog({
             </Button>
           </div>
         </div>
-        <div className="ui-dialog-body">{children}</div>
+        <div className={`ui-dialog-body${flushBody ? " is-flush" : ""}`}>{children}</div>
         {footer && <div className="ui-dialog-footer">{footer}</div>}
       </div>
     </div>

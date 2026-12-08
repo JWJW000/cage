@@ -559,9 +559,17 @@ export class DemoBackend {
     this.activeTunnels.delete(tunnelId);
   }
 
-  upsertSshConfigHost(input: SshConfigHostInput) {
+  upsertSshConfigHost(
+    input: SshConfigHostInput,
+    password?: string | null,
+    clearPassword?: boolean,
+  ) {
     const alias = input.alias.trim();
     const targetMatch = input.original_alias?.trim();
+    const idx = this.sshConfigHosts.findIndex(
+      (h) => h.name === (targetMatch || alias),
+    );
+    const prevSavedPw = idx >= 0 ? this.sshConfigHosts[idx].has_saved_password : false;
     const next: HostProfile = {
       id: `sshcfg:${alias}`,
       name: alias,
@@ -579,11 +587,8 @@ export class DemoBackend {
       source: "ssh_config",
       config_file: input.config_file || "~/.ssh/config",
       last_connected_at: null,
-      has_saved_password: false,
+      has_saved_password: clearPassword ? false : password ? true : prevSavedPw,
     };
-    const idx = this.sshConfigHosts.findIndex(
-      (h) => h.name === (targetMatch || alias),
-    );
     if (idx >= 0) this.sshConfigHosts[idx] = next;
     else this.sshConfigHosts.push(next);
   }

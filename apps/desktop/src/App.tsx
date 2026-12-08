@@ -328,7 +328,12 @@ export function App() {
   );
 
   const handleConnectHost = useCallback(
-    async (host: HostProfile, openTool?: "sftp") => {
+    async (
+      host: HostProfile,
+      openTool?: "sftp",
+      transientPassword?: string | null,
+      transientPassphrase?: string | null,
+    ) => {
       const policy: HostKeyPolicy =
         boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
       const { cols, rows } = estimateTerminalSize(openTool === "sftp" || rightTool !== "none");
@@ -339,7 +344,9 @@ export function App() {
         port: host.port,
         username: host.username,
         auth_kind: host.auth_kind,
+        password: transientPassword || null,
         identity_file: host.identity_file ?? null,
+        passphrase: transientPassphrase || null,
         proxy_jump: host.proxy_jump ?? null,
         keepalive_secs: host.keepalive_secs || boot?.settings.default_keepalive_secs || 20,
         cols,
@@ -347,6 +354,14 @@ export function App() {
         startup_command: host.startup_command ?? null,
         host_key_policy: policy,
       };
+      if (host.auth_kind === "password" && !host.has_saved_password && !transientPassword) {
+        setAuthFlow({
+          req,
+          openTool,
+          error: { code: "AUTH_FAILED", message: "请输入登录密码" },
+        });
+        return;
+      }
       await executeConnect(req, openTool);
     },
     [boot?.settings, executeConnect, rightTool],
@@ -800,21 +815,44 @@ export function App() {
           onKeysChanged={refreshBootstrap}
           onSaveVault={async (host, pw, clearPw) => {
             try {
-              await upsertHost(host, pw, clearPw);
+              const saved = await upsertHost(host, pw, clearPw);
               await refreshBootstrap();
+              return saved;
             } catch (err) {
               notify(parseIpcError(err).message, true);
               throw err;
             }
           }}
-          onSaveSshConfig={async (input) => {
+          onSaveSshConfig={async (input, pw, clearPw) => {
             try {
-              await upsertSshConfigHost(input);
+              await upsertSshConfigHost(input, pw, clearPw);
               await refreshBootstrap();
+              return {
+                id: `sshcfg:${input.alias}`,
+                name: input.alias,
+                hostname: input.hostname,
+                port: input.port,
+                username: input.username,
+                auth_kind: input.identity_file ? "key" : "auto",
+                identity_file: input.identity_file ?? null,
+                proxy_jump: input.proxy_jump ?? null,
+                group: "SSH Config",
+                tags: [],
+                color: "blue",
+                startup_command: null,
+                keepalive_secs: input.keepalive_secs ?? 20,
+                source: "ssh_config",
+                config_file: input.config_file ?? null,
+                last_connected_at: null,
+                has_saved_password: clearPw ? false : Boolean(pw) || Boolean(editingHost?.has_saved_password),
+              };
             } catch (err) {
               notify(parseIpcError(err).message, true);
               throw err;
             }
+          }}
+          onSaveAndConnect={async ({ host, transientPassword, transientPassphrase }) => {
+            await handleConnectHost(host, undefined, transientPassword, transientPassphrase);
           }}
           onClose={() => setHostModalOpen(false)}
         />
@@ -869,19 +907,28 @@ export function App() {
 
       {authFlow && (
         <AuthPromptModal
-          targetLabel={authFlow.req.name || `${authFlow.req.username}@${authFlow.req.hostname}`}
-          canSaveKeychain={Boolean(authFlow.req.host_id)}
-          onSubmit={(pw, passphrase, saveKc) => {
+          targetLabel={authFlow.req.name || authFlow.req.hostname}
+          initialUsername={authFlow.req.username}
+          initialMethod={authFlow.req.auth_kind === "key" ? "key" : "password"}
+          initialIdentityFile={authFlow.req.identity_file ?? ""}
+          localKeys={boot?.local_keys ?? []}
+          canSaveKeychain={Boolean(authFlow.req.host_id || authFlow.req.name)}
+          onKeysChanged={refreshBootstrap}
+          onSubmit={(payload) => {
             const flow = authFlow;
             setAuthFlow(null);
             void executeConnect(
               {
                 ...flow.req,
-                password: pw || flow.req.password,
-                passphrase: passphrase || flow.req.passphrase,
+                username: payload.username,
+                auth_kind: payload.method,
+                password: payload.method === "password" ? payload.password : null,
+                identity_file:
+                  payload.method === "key" ? payload.identityFile || flow.req.identity_file : null,
+                passphrase: payload.method === "key" ? payload.passphrase || null : null,
               },
               flow.openTool,
-              saveKc,
+              payload.saveToKeychain,
             );
           }}
           onCancel={() => setAuthFlow(null)}

@@ -580,11 +580,15 @@ svg.lucide {
 }
 
 .ui-dialog-sm {
-  width: 370px;
+  width: 400px;
 }
 
 .ui-dialog-md {
   width: 492px;
+}
+
+.ui-dialog-wide {
+  width: 636px;
 }
 
 .ui-dialog-lg {
@@ -622,6 +626,110 @@ svg.lucide {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.ui-dialog-body.is-flush {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  flex: 1;
+  min-height: 0;
+}
+
+/* Xshell-style Categorized Session Properties */
+.props-split {
+  display: flex;
+  min-height: 368px;
+  max-height: 66vh;
+}
+
+.props-sidebar {
+  width: 152px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 8px;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border);
+  user-select: none;
+}
+
+.props-nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.props-nav-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.props-nav-item.active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.props-nav-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.props-content {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.host-port-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  gap: 10px;
+}
+
+.ui-password-wrap {
+  height: 30px;
+  padding-right: 4px;
+  border-color: var(--border-strong);
+}
+
+.ui-password-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 100ms ease, background 100ms ease;
+}
+
+.ui-password-toggle:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
 }
 
 .ui-dialog-footer {

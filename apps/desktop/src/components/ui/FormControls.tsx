@@ -1,4 +1,5 @@
-import type { InputHTMLAttributes, ReactNode } from "react";
+import { Eye, EyeOff } from "lucide-react";
+import { useState, type InputHTMLAttributes, type ReactNode } from "react";
 
 export function Field({
   label,
@@ -40,6 +41,32 @@ export function TextInput({
     <div className={`ui-input-wrap${className ? ` ${className}` : ""}`}>
       <span className="ui-input-icon">{leadingIcon}</span>
       <input className={`ui-input-inner${mono ? " mono" : ""}`} {...rest} />
+    </div>
+  );
+}
+
+export function PasswordInput({
+  className = "",
+  ...rest
+}: Omit<InputHTMLAttributes<HTMLInputElement>, "type">) {
+  const [shown, setShown] = useState(false);
+  return (
+    <div className={`ui-input-wrap ui-password-wrap${className ? ` ${className}` : ""}`}>
+      <input
+        type={shown ? "text" : "password"}
+        className="ui-input-inner"
+        autoComplete="new-password"
+        {...rest}
+      />
+      <button
+        type="button"
+        tabIndex={-1}
+        className="ui-password-toggle"
+        aria-label={shown ? "隐藏密码" : "显示密码"}
+        onClick={() => setShown((v) => !v)}
+      >
+        {shown ? <EyeOff size={13} /> : <Eye size={13} />}
+      </button>
     </div>
   );
 }

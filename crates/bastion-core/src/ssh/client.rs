@@ -294,19 +294,27 @@ async fn authenticate_handle(
                 Err(e) => attempts.push(format!("密码认证异常: {e}")),
             }
 
-            if let Ok(russh::client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. }) =
-                session
-                    .authenticate_keyboard_interactive_start(req.username.clone(), None)
-                    .await
-            {
-                if !prompts.is_empty() {
-                    let responses = vec![pwd.clone(); prompts.len()];
-                    if let Ok(russh::client::KeyboardInteractiveAuthResponse::Success) = session
-                        .authenticate_keyboard_interactive_respond(responses)
-                        .await
-                    {
-                        return Ok(());
+            let mut kb_res = session
+                .authenticate_keyboard_interactive_start(req.username.clone(), None)
+                .await;
+            for _round in 0..4 {
+                match kb_res {
+                    Ok(russh::client::KeyboardInteractiveAuthResponse::Success) => return Ok(()),
+                    Ok(russh::client::KeyboardInteractiveAuthResponse::InfoRequest {
+                        prompts,
+                        ..
+                    }) => {
+                        let responses = if prompts.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![pwd.clone(); prompts.len()]
+                        };
+                        kb_res = session
+                            .authenticate_keyboard_interactive_respond(responses)
+                            .await;
                     }
+                    Ok(russh::client::KeyboardInteractiveAuthResponse::Failure { .. })
+                    | Err(_) => break,
                 }
             }
         }

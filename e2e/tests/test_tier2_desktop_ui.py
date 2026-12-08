@@ -45,14 +45,27 @@ class TestBastionDesktopUi(unittest.TestCase):
             }""")
             self.assertEqual(bad_ui_copy, [], f"Found parenthetical annotations in UI labels: {bad_ui_copy}")
 
-            # 2. Add a new vault host via HostModal: upload + paste private key, select existing key
+            # 2. Add a new vault host via Xshell-style HostModal (Connection + Auth + Advanced)
             page.get_by_test_id("new-host-btn").click()
             page.get_by_test_id("host-modal").wait_for(state="visible")
             modal = page.get_by_test_id("host-modal")
-            modal.locator("input").nth(0).fill("edge-sg-01")
-            modal.locator("input").nth(2).fill("10.88.0.9")
+            modal.get_by_test_id("host-input-name").fill("edge-sg-01")
+            modal.get_by_test_id("host-input-hostname").fill("10.88.0.9")
+            page.wait_for_timeout(160)
+            self._snap(page, "02_host_modal_conn_dark")
 
-            # Upload a private key file via real file input -> validates & displays key chip
+            # Switch to User Authentication tab: default method is "自动" with username, password + key picker
+            modal.get_by_test_id("host-tab-auth").click()
+            modal.get_by_test_id("host-input-username").wait_for(state="visible")
+            modal.get_by_test_id("host-input-password").wait_for(state="visible")
+
+            # Test switching to 密码 mode (shows ONLY username + password + remember toggle)
+            modal.get_by_test_id("host-auth-method").get_by_role("tab", name="密码").click()
+            self.assertEqual(modal.get_by_test_id("host-key-picker").count(), 0)
+            modal.get_by_test_id("host-input-password").fill("s3cr3t-pass")
+
+            # Switch back to 自动 -> upload + paste private key
+            modal.get_by_test_id("host-auth-method").get_by_role("tab", name="自动").click()
             modal.get_by_test_id("host-key-file-input").set_input_files(
                 {
                     "name": "aws-sg-prod.pem",
@@ -62,8 +75,8 @@ class TestBastionDesktopUi(unittest.TestCase):
             )
             modal.get_by_test_id("host-key-chip").wait_for(state="visible")
             self.assertIn("aws-sg-prod.pem", modal.get_by_test_id("host-key-chip").inner_text())
-            page.wait_for_timeout(180)
-            self._snap(page, "02_host_modal_dark")
+            page.wait_for_timeout(120)
+            self._snap(page, "02b_host_modal_auth_dark")
 
             # Also verify inline paste private key flow works
             modal.get_by_test_id("host-key-paste-btn").click()
@@ -76,7 +89,7 @@ class TestBastionDesktopUi(unittest.TestCase):
             modal.get_by_test_id("host-key-paste-panel").wait_for(state="detached")
             self.assertIn("pasted-deploy.pem", modal.get_by_test_id("host-key-chip").inner_text())
 
-            modal.get_by_role("button", name="保存").click()
+            modal.get_by_test_id("host-save-btn").click()
             page.get_by_test_id("host-card-edge-sg-01").wait_for(state="visible")
 
             # 3. Edit and delete real SSH Config entries + open raw ~/.ssh/config editor
@@ -86,9 +99,9 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("edit-host-staging-web").click()
             page.get_by_test_id("host-modal").wait_for(state="visible")
             ssh_modal = page.get_by_test_id("host-modal")
-            ssh_modal.locator("input").nth(0).fill("staging-api")
-            ssh_modal.locator("input").nth(2).fill("2222")
-            ssh_modal.get_by_role("button", name="保存").click()
+            ssh_modal.get_by_test_id("host-input-name").fill("staging-api")
+            ssh_modal.get_by_test_id("host-input-port").fill("2222")
+            ssh_modal.get_by_test_id("host-save-btn").click()
             page.get_by_test_id("host-card-staging-api").wait_for(state="visible")
 
             page.get_by_test_id("host-card-bastion-edge").hover()

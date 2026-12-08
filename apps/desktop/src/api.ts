@@ -109,12 +109,20 @@ export async function deleteHost(hostId: string): Promise<void> {
   return invoke("delete_host", { hostId });
 }
 
-export async function upsertSshConfigHost(input: SshConfigHostInput): Promise<void> {
+export async function upsertSshConfigHost(
+  input: SshConfigHostInput,
+  password?: string | null,
+  clearPassword?: boolean,
+): Promise<void> {
   if (!isTauriRuntime()) {
-    demoBackend.upsertSshConfigHost(input);
+    demoBackend.upsertSshConfigHost(input, password, clearPassword);
     return;
   }
-  return invoke("upsert_ssh_config_host", { input });
+  return invoke("upsert_ssh_config_host", {
+    input,
+    password: password ?? null,
+    clearPassword: clearPassword ?? false,
+  });
 }
 
 export async function deleteSshConfigHost(

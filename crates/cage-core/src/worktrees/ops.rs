@@ -31,7 +31,7 @@ pub fn commit_worktree(
     }
 
     let gate_report = if !bypass_gate {
-        let report = crate::git_gate::run_pre_commit_gate(&wt_str, false)?;
+        let report = crate::git_gate::run_pre_commit_gate(&wt_str)?;
         if !report.passed {
             if stage_all {
                 // Restore index cleanly so blocked commits don't leave everything staged behind
@@ -80,8 +80,6 @@ pub fn commit_worktree(
             blocked_reasons: vec![],
             warnings: vec!["已显式跳过预检拦截 (--bypass-gate)".into()],
             secret_findings: secrets.findings,
-            critical_trust_findings: vec![],
-            broken_memory_refs: vec![],
             latency_ms: 0,
         }
     };

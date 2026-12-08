@@ -559,7 +559,6 @@ pub fn terminate_live_session_checked(
         crate::ports::SignalOutcome::Sent => {
             invalidate_sessions_cache();
             crate::ports::invalidate_ports_cache();
-            crate::orphans::invalidate_orphans_cache();
             Ok(format!(
                 "已向 {agent_label} 会话进程 PID {pid} 发送 {}",
                 if force { "SIGKILL" } else { "SIGTERM" }

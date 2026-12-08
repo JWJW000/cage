@@ -1,11 +1,10 @@
 use crate::tray::should_send_notification;
 use cage_core::approval::{
-    bind_approval_listener_at, claimed_cwd_matches_peer, constant_time_eq,
-    default_approval_admin_socket_path, default_approval_admin_token_path,
-    default_approval_socket_path, peer_pid, peer_process_cwd, read_line_bounded_with_deadline,
-    verify_peer_uid, ApprovalDecision, ApprovalDecisionMessage, ApprovalListResponse,
-    ApprovalTimeoutSource, ApprovalWireMessage, BoundApprovalListener, PendingApprovalRequest,
-    MAX_APPROVAL_LINE_BYTES,
+    bind_approval_listener_at, constant_time_eq, default_approval_admin_socket_path,
+    default_approval_admin_token_path, default_approval_socket_path, peer_pid, peer_process_cwd,
+    read_line_bounded_with_deadline, verify_peer_uid, ApprovalDecision, ApprovalDecisionMessage,
+    ApprovalListResponse, ApprovalTimeoutSource, ApprovalWireMessage, BoundApprovalListener,
+    PendingApprovalRequest, MAX_APPROVAL_LINE_BYTES,
 };
 use cage_core::config::load_config;
 use cage_core::guard::{redact_secrets_in_text, GuardEvent};
@@ -867,51 +866,11 @@ pub(crate) fn handle_approval_stream(
             let _ = stream.write_all(format!("{ack}\n").as_bytes());
             let _ = stream.flush();
         }
-        ApprovalWireMessage::RecordTraceEvent { event } => {
+        ApprovalWireMessage::RecordTraceEvent { .. } => {
             if role != ApprovalSocketRole::HookRequestOnly {
                 return;
             }
-            let ok = if line_len <= MAX_RELAY_TELEMETRY_BYTES
-                && allow_relayed_telemetry_event(conn_peer_pid, conn_peer_cwd.as_deref())
-            {
-                if let Ok(mut ev) =
-                    serde_json::from_value::<cage_core::trace::ToolTraceEvent>(event)
-                {
-                    let st_lower = ev.status.trim().to_ascii_lowercase();
-                    let fp_ok = !ev.args_fingerprint.trim().is_empty();
-                    let cwd_ok = match (&ev.cwd, &conn_peer_cwd) {
-                        (Some(claimed), Some(real_cwd)) => {
-                            claimed_cwd_matches_peer(claimed, real_cwd)
-                        }
-                        (None, Some(real_cwd)) => {
-                            ev.cwd = Some(real_cwd.to_string_lossy().into_owned());
-                            true
-                        }
-                        #[cfg(unix)]
-                        (_, None) => false,
-                        #[cfg(not(unix))]
-                        (_, None) => true,
-                    };
-                    if (st_lower != "error" && st_lower != "blocked") || !fp_ok || !cwd_ok {
-                        false
-                    } else {
-                        ev.status = st_lower;
-                        ev.source = "hook-relay".to_string();
-                        let now = chrono::Utc::now();
-                        if ev.timestamp > now + chrono::Duration::seconds(5)
-                            || ev.timestamp < now - chrono::Duration::seconds(60)
-                        {
-                            ev.timestamp = now;
-                        }
-                        cage_core::trace::append_tool_trace_direct(&ev).is_ok()
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            let ack = serde_json::json!({ "ok": ok });
+            let ack = serde_json::json!({ "ok": false });
             let _ = stream.write_all(format!("{ack}\n").as_bytes());
             let _ = stream.flush();
         }

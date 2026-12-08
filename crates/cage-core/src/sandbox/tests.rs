@@ -1,4 +1,3 @@
-use super::profile::merge_repo_policy_into_sandbox;
 use super::*;
 use std::fs;
 #[cfg(target_os = "macos")]
@@ -321,81 +320,6 @@ use std::process::Command;
             .unwrap();
         assert!(!out.status.success());
         assert!(!ws_target.exists());
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn repo_policy_merges_monotonically_and_protects_cage_toml_even_in_workspace() {
-        let base = std::env::temp_dir().join(format!("cage_sb_policy_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let home = base.join("home");
-        let ws = base.join("repo");
-        let extra_cache = base.join("cache");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(ws.join("infra")).unwrap();
-        fs::create_dir_all(&extra_cache).unwrap();
-
-        let repo_spec = crate::policy::RepoPolicySpec {
-            sandbox_profile: Some("strict".into()),
-            env_policy: Some("scrub".into()),
-            protected_write_paths: vec!["infra/".into()],
-            allowed_write_paths: vec![extra_cache.display().to_string()],
-            pass_env: vec!["BUILD_TAG".into()],
-            ..Default::default()
-        };
-
-        let (p1, w1, e1, pe1, d1) = merge_repo_policy_into_sandbox(
-            &home,
-            SandboxProfileKind::Workspace,
-            &ws,
-            &[],
-            Some(SandboxEnvPolicy::Inherit),
-            &[],
-            Some((ws.clone(), repo_spec.clone(), "untrusted".into())),
-        );
-        assert_eq!(p1, SandboxProfileKind::Strict);
-        assert_eq!(e1, SandboxEnvPolicy::Scrub);
-        assert!(w1.is_empty());
-        assert!(pe1.is_empty());
-        assert!(d1.iter().any(|p| p.ends_with("infra")));
-
-        let (p2, w2, e2, pe2, d2) = merge_repo_policy_into_sandbox(
-            &home,
-            SandboxProfileKind::Workspace,
-            &ws,
-            &[],
-            None,
-            &[],
-            Some((ws.clone(), repo_spec, "trusted".into())),
-        );
-        assert_eq!(p2, SandboxProfileKind::Strict);
-        assert_eq!(e2, SandboxEnvPolicy::Scrub);
-        assert_eq!(w2, vec![extra_cache]);
-        assert_eq!(pe2, vec!["BUILD_TAG"]);
-        assert!(d2.iter().any(|p| p.ends_with("infra")));
-
-        let prev_ws = preview_sandbox_profile_in_with_env_and_denies(
-            &home,
-            SandboxProfileKind::Workspace,
-            &ws,
-            SandboxPreviewOpts {
-                extra_write_paths: &[],
-                env_policy: None,
-                pass_env: &[],
-                host_env: &[],
-                extra_denied_write_paths: &d2,
-            },
-        );
-        assert!(prev_ws
-            .denied_workspace_writes
-            .iter()
-            .any(|p| p.ends_with(".cage.toml")));
-        assert!(prev_ws
-            .denied_workspace_writes
-            .iter()
-            .any(|p| p.ends_with("infra")));
-        assert!(prev_ws.seatbelt_sbpl.contains(".cage.toml"));
 
         let _ = fs::remove_dir_all(&base);
     }

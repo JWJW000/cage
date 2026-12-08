@@ -22,7 +22,6 @@ pub struct WorktreeDiffReport {
     pub truncated_total: bool,
     pub files: Vec<WorktreeDiffFile>,
     pub secret_scan: crate::git_gate::StagedSecretsReport,
-    pub diff_impact: Option<crate::memory_graph::GitDiffImpactReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +43,18 @@ pub struct WorktreeDiscardResult {
     #[serde(default)]
     pub safety_checkpoint_id: Option<String>,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeFileCompareReport {
+    pub rel_path: String,
+    pub worktree_a: String,
+    pub branch_a: String,
+    pub patch_a: String,
+    pub worktree_b: String,
+    pub branch_b: String,
+    pub patch_b: String,
+    pub cross_diff: String,
 }
 
 const MAX_DIFF_FILE_BYTES: usize = 64 * 1024;
@@ -613,64 +624,17 @@ pub fn inspect_worktree_diff(
         truncated_total = true;
     }
 
-    let (secret_scan_res, mut diff_impact) = std::thread::scope(|s| {
-        let wt_canon_ref = &wt_canon;
-        let base_ref_opt = validated_base.as_deref();
-        let changed_ref = &changed_paths;
-        let untracked_ref = &untracked_files;
-        let wt_str_ref = &wt_str;
-        let h_sec = s.spawn(move || {
-            crate::git_gate::scan_working_tree_secrets(
-                wt_canon_ref,
-                base_ref_opt,
-                changed_ref,
-                untracked_ref,
-            )
-        });
-        let h_imp = s.spawn(move || {
-            crate::memory_graph::analyze_git_diff_impact_with_options(
-                wt_str_ref,
-                base_ref_opt,
-                false,
-            )
-            .ok()
-        });
-        (
-            h_sec
-                .join()
-                .unwrap_or_else(|_| Err(CageError::Command("密钥扫描线程异常".into()))),
-            h_imp.join().unwrap_or(None),
-        )
-    });
-    let mut secret_scan = secret_scan_res?;
+    let mut secret_scan = crate::git_gate::scan_working_tree_secrets(
+        &wt_canon,
+        validated_base.as_deref(),
+        &changed_paths,
+        &untracked_files,
+    )?;
     secret_scan.repo_path = crate::guard::redact_secrets_in_text(&secret_scan.repo_path);
     secret_scan.mode = crate::guard::redact_secrets_in_text(&secret_scan.mode);
     for finding in &mut secret_scan.findings {
         finding.file = crate::guard::redact_secrets_in_text(&finding.file);
         finding.masked_preview = crate::guard::redact_secrets_in_text(&finding.masked_preview);
-    }
-
-    if let Some(ref mut impact) = diff_impact {
-        impact.project_path = crate::guard::redact_secrets_in_text(&impact.project_path);
-        impact.base_ref = crate::guard::redact_secrets_in_text(&impact.base_ref);
-        impact.risk_summary = crate::guard::redact_secrets_in_text(&impact.risk_summary);
-        for cf in &mut impact.changed_files {
-            cf.path = crate::guard::redact_secrets_in_text(&cf.path);
-        }
-        for n in &mut impact.direct_dependents {
-            n.path = crate::guard::redact_secrets_in_text(&n.path);
-        }
-        for n in &mut impact.transitive_dependents {
-            n.path = crate::guard::redact_secrets_in_text(&n.path);
-        }
-        for rf in &mut impact.related_facts {
-            rf.title = crate::guard::redact_secrets_in_text(&rf.title);
-            rf.source_label = crate::guard::redact_secrets_in_text(&rf.source_label);
-        }
-        for hint in &mut impact.stale_doc_hints {
-            hint.doc_path = crate::guard::redact_secrets_in_text(&hint.doc_path);
-            hint.reason = crate::guard::redact_secrets_in_text(&hint.reason);
-        }
     }
 
     let eff_base = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&eff_base));
@@ -687,7 +651,83 @@ pub fn inspect_worktree_diff(
         truncated_total,
         files,
         secret_scan,
-        diff_impact,
+    })
+}
+
+/// Compare the exact same colliding file across two parallel worktrees of the same repo:
+/// returns each worktree's patch vs HEAD plus a redacted `git diff --no-index` between both copies.
+pub fn compare_worktree_file(
+    worktree_a: &str,
+    worktree_b: &str,
+    rel_path: &str,
+) -> Result<WorktreeFileCompareReport> {
+    let wt_a = ensure_valid_git_worktree(worktree_a)?;
+    let wt_b = ensure_valid_git_worktree(worktree_b)?;
+    let clean_rel = super::ops::validate_worktree_relative_path(&wt_a, rel_path)?;
+    let _ = super::ops::validate_worktree_relative_path(&wt_b, &clean_rel)?;
+
+    let branch_a = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&current_worktree_branch(&wt_a)));
+    let branch_b = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&current_worktree_branch(&wt_b)));
+
+    let single_patch = |wt: &Path| -> String {
+        let out = git_safe_worktree_cmd(wt)
+            .ok()
+            .and_then(|mut c| {
+                c.args([
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "HEAD",
+                    "--",
+                    &clean_rel,
+                ])
+                .output()
+                .ok()
+            });
+        let raw = out
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let (trunc, _) = truncate_utf8_bytes(&raw, MAX_DIFF_FILE_BYTES);
+        crate::guard::redact_secrets_in_text(&sanitize_diff_text(&trunc))
+    };
+
+    let patch_a = single_patch(&wt_a);
+    let patch_b = single_patch(&wt_b);
+
+    let file_a = wt_a.join(&clean_rel);
+    let file_b = wt_b.join(&clean_rel);
+    let cross_raw = if file_a.is_file() && file_b.is_file() {
+        git_safe_cmd(&wt_a)
+            .args([
+                "diff",
+                "--no-index",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                &file_a.display().to_string(),
+                &file_b.display().to_string(),
+            ])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (cross_trunc, _) = truncate_utf8_bytes(&cross_raw, MAX_DIFF_FILE_BYTES);
+    let cross_diff = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&cross_trunc));
+
+    Ok(WorktreeFileCompareReport {
+        rel_path: clean_rel,
+        worktree_a: wt_a.display().to_string(),
+        branch_a,
+        patch_a,
+        worktree_b: wt_b.display().to_string(),
+        branch_b,
+        patch_b,
+        cross_diff,
     })
 }
 

@@ -2,7 +2,7 @@
 name = "cage-desktop"
 version = "0.8.0"
 edition = "2021"
-description = "Cage — Native Menubar Runtime Guardian & Dev Control Plane"
+description = "Cage — Multi-Agent Parallel Workbench"
 authors = ["cage contributors"]
 
 [lib]

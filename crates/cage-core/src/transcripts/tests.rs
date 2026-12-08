@@ -490,7 +490,7 @@ fn transcripts_and_handoff_hardening() {
     for i in 0..80 {
         many.push_str(&format!("<system-reminder id=\"{i}\">hidden {i}</system-reminder>keep{i} "));
     }
-    let cleaned = crate::memory_distill::strip_injected_xml_blocks(&many);
+    let cleaned = super::strip_injected_xml_blocks(&many);
     assert!(!cleaned.contains("hidden 0"));
     assert!(!cleaned.contains("hidden 79"));
     assert!(cleaned.contains("keep0"));
@@ -663,14 +663,7 @@ fn phase17_transcript_prose_escaping_metadata_redaction_and_zero_cost_streaming(
     )
     .unwrap();
 
-    let mut cfg = CageConfig::default();
-    cfg.custom_model_pricing.push(crate::config::ModelPricingOverride {
-        model_pattern: "ollama/*".into(),
-        input_per_m: 0.0,
-        output_per_m: 0.0,
-        cache_read_per_m: 0.0,
-        cache_write_per_m: 0.0,
-    });
+    let cfg = CageConfig::default();
     let rep = replay_session_transcript_in(&home, &cfg, "claude:sess-p17", true, false, 50).unwrap();
     assert_eq!(rep.turns.len(), 1);
     assert_eq!(

@@ -313,7 +313,7 @@ fn search_gemini_json_file(
 }
 
 pub(super) fn sqlite_tables(db_path: &Path) -> HashSet<String> {
-    crate::cost::run_sqlite_json_checked(
+    crate::sqlite::run_sqlite_json_checked(
         db_path,
         "SELECT name FROM sqlite_master WHERE type='table';",
     )
@@ -402,7 +402,7 @@ fn search_opencode_db(
          FROM matched;"
     );
 
-    let Some(rows) = crate::cost::run_sqlite_json_checked(&db_path, &sql) else {
+    let Some(rows) = crate::sqlite::run_sqlite_json_checked(&db_path, &sql) else {
         return Vec::new();
     };
 
@@ -476,7 +476,7 @@ fn search_cursor_db(
     let sql = format!(
         "SELECT key, substr(CAST(value AS TEXT), 1, 16001) AS val FROM cursorDiskKV WHERE key LIKE 'composerData:%' AND ({like_clause}) LIMIT 25;"
     );
-    let Some(rows) = crate::cost::run_sqlite_json_checked(&db_path, &sql) else {
+    let Some(rows) = crate::sqlite::run_sqlite_json_checked(&db_path, &sql) else {
         return Vec::new();
     };
     let mut hits = Vec::new();
@@ -766,7 +766,7 @@ fn extract_transcript_head_meta(cand: &CandidateTranscriptFile) -> Option<(Strin
     (!sid.is_empty()).then_some((sid, proj))
 }
 
-pub(crate) fn find_latest_session_id_for_project(
+pub fn find_latest_session_id_for_project(
     project_filter: Option<&str>,
     days: u32,
 ) -> Option<String> {

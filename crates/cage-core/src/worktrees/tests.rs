@@ -144,7 +144,6 @@ fn w4_f1_inspect_commit_gate_and_safe_discard_worktree() {
     let diff = inspect_worktree_diff(&repo.display().to_string(), None, true).unwrap();
     assert_eq!(diff.branch, "main");
     assert_eq!(diff.total_files, 3);
-    assert!(diff.diff_impact.is_none());
     assert!(!diff.secret_scan.findings.is_empty());
     let secret_file = diff.files.iter().find(|f| f.path == "secret.txt").unwrap();
     assert!(
@@ -1055,6 +1054,187 @@ fn phase28_worktrees_bypass_gate_submodule_main_and_missing_locked_prune() {
     assert!(
         !remaining.iter().any(|p| p.path == wt_canon),
         "force-pruned missing locked worktree must be unregistered from git worktree list: {remaining:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn workbench_dispatch_collision_compare_handoff_and_land_end_to_end() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_workbench_e2e_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} in {:?} failed: {}",
+            args,
+            dir,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "t@cage.local"]);
+    run_git(&repo, &["config", "user.name", "Cage"]);
+    fs::write(repo.join("src/auth.rs"), "pub fn verify() -> bool { false }\n").unwrap();
+    fs::write(repo.join(".env"), "APP_MODE=dev\n").unwrap();
+    fs::write(repo.join(".gitignore"), ".env\n.env.local\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "initial"]);
+
+    // 1. Dispatch two parallel agent worktrees without launching real terminals.
+    let d1 = dispatch_agent_worktree(&WorktreeDispatchOptions {
+        repo_path: repo.display().to_string(),
+        branch: None,
+        task: "Implement OAuth PKCE".into(),
+        base_ref: Some("main".into()),
+        prompt: Some("Implement OAuth PKCE verification in src/auth.rs".into()),
+        agent: "claude".into(),
+        sandbox_profile: Some("workspace".into()),
+        copy_env: true,
+        allocate_port: true,
+        link_deps: false,
+        create_checkpoint: true,
+        terminal_id: None,
+        launch_terminal: false,
+    })
+    .unwrap();
+    assert!(d1.ok);
+    assert_eq!(d1.worktree.branch, "agent/implement-oauth-pkce");
+    assert!(d1.checkpoint_id.is_some());
+    assert!(d1.task_file.is_some());
+    assert!(d1.launch_command.contains("run --profile workspace -- claude "));
+    assert!(d1.worktree.allocated_port.is_some());
+    assert!(Path::new(&d1.worktree.worktree_path).join(".cage-task.md").is_file());
+    assert!(collect_dirty_files(Path::new(&d1.worktree.worktree_path)).is_empty());
+
+    let d2 = dispatch_agent_worktree(&WorktreeDispatchOptions {
+        repo_path: repo.display().to_string(),
+        branch: Some("fix/auth-timeout".into()),
+        task: "Fix auth timeout".into(),
+        base_ref: Some("main".into()),
+        prompt: None,
+        agent: "codex".into(),
+        sandbox_profile: None,
+        copy_env: true,
+        allocate_port: false,
+        link_deps: false,
+        create_checkpoint: false,
+        terminal_id: None,
+        launch_terminal: false,
+    })
+    .unwrap();
+    assert!(d2.ok);
+    assert_eq!(d2.worktree.branch, "fix/auth-timeout");
+
+    // 2. Both parallel worktrees edit `src/auth.rs` -> collision radar + cross-file compare.
+    let wt1 = PathBuf::from(&d1.worktree.worktree_path);
+    let wt2 = PathBuf::from(&d2.worktree.worktree_path);
+    fs::write(wt1.join("src/auth.rs"), "pub fn verify() -> bool { true /* pkce */ }\n").unwrap();
+    fs::write(wt2.join("src/auth.rs"), "pub fn verify() -> bool { true /* timeout */ }\n").unwrap();
+
+    let radar = scan_worktrees_from_inputs(std::slice::from_ref(&repo), &[], &[], false, Utc::now());
+    assert_eq!(radar.collision_count, 1);
+    assert_eq!(radar.collisions[0].file_path, "src/auth.rs");
+    assert_eq!(radar.collisions[0].worktree_paths.len(), 2);
+    let wt1_item = radar.repos[0]
+        .worktrees
+        .iter()
+        .find(|w| w.branch == "agent/implement-oauth-pkce")
+        .unwrap();
+    assert!(wt1_item.colliding_files.contains(&"src/auth.rs".to_string()));
+
+    let cmp = compare_worktree_file(
+        &d1.worktree.worktree_path,
+        &d2.worktree.worktree_path,
+        "src/auth.rs",
+    )
+    .unwrap();
+    assert!(cmp.patch_a.contains("pkce"));
+    assert!(cmp.patch_b.contains("timeout"));
+    assert!(cmp.cross_diff.contains("pkce") && cmp.cross_diff.contains("timeout"));
+
+    // 3. One-click cross-Agent handoff writes git-excluded `.cage-handoff.md` and builds relay command.
+    let ho = crate::sessions::launch_handoff_for_worktree(&crate::sessions::HandoffLaunchOptions {
+        worktree_path: d1.worktree.worktree_path.clone(),
+        session_ref: None,
+        target_agent: "codex".into(),
+        extra_note: Some("Focus on PKCE edge cases".into()),
+        sandbox_profile: None,
+        terminal_id: None,
+        launch_terminal: false,
+    })
+    .unwrap();
+    assert!(ho.ok);
+    assert!(Path::new(&ho.handoff_file).is_file());
+    assert!(ho.prompt_markdown.contains("Focus on PKCE edge cases"));
+    assert!(ho.launch_command.starts_with("codex "));
+    assert!(
+        !collect_dirty_files(&wt1).iter().any(|f| f.contains(".cage-handoff.md")),
+        ".cage-handoff.md must be git-excluded"
+    );
+
+    // 4. Land wt1 into main via squash + auto-commit + cleanup.
+    let preview1 = preview_land_worktree(&d1.worktree.worktree_path, Some("main"), "squash").unwrap();
+    assert!(preview1.can_land, "expected wt1 to be landable: {:?}", preview1.block_reasons);
+    assert_eq!(preview1.dirty_count, 1);
+
+    let land1 = land_worktree(&WorktreeLandOptions {
+        worktree_path: d1.worktree.worktree_path.clone(),
+        target_branch: Some("main".into()),
+        strategy: "squash".into(),
+        commit_message: Some("feat: implement oauth pkce".into()),
+        auto_commit_dirty: true,
+        cleanup_worktree: true,
+        delete_branch: true,
+        bypass_gate: false,
+    })
+    .unwrap();
+    assert!(land1.ok, "land1 failed: {}", land1.message);
+    assert!(land1.landed_commit_sha.is_some());
+    assert!(land1.pre_land_checkpoint_id.is_some());
+    assert!(land1.cleaned_up);
+    assert!(land1.branch_deleted);
+    assert!(!wt1.exists());
+    assert!(fs::read_to_string(repo.join("src/auth.rs")).unwrap().contains("pkce"));
+
+    // 5. Attempting to land wt2 detects conflict via merge-tree WITHOUT dirtying main.
+    let c2 = commit_worktree(&d2.worktree.worktree_path, "fix: auth timeout", true, false).unwrap();
+    assert!(c2.ok);
+    let preview2 = preview_land_worktree(&d2.worktree.worktree_path, Some("main"), "squash").unwrap();
+    assert!(preview2.has_conflicts);
+    assert!(preview2.conflicting_files.contains(&"src/auth.rs".to_string()));
+    assert!(!preview2.can_land);
+
+    let land2 = land_worktree(&WorktreeLandOptions {
+        worktree_path: d2.worktree.worktree_path.clone(),
+        target_branch: Some("main".into()),
+        strategy: "squash".into(),
+        commit_message: Some("fix: auth timeout".into()),
+        auto_commit_dirty: false,
+        cleanup_worktree: true,
+        delete_branch: true,
+        bypass_gate: false,
+    })
+    .unwrap();
+    assert!(!land2.ok);
+    assert!(land2.conflicting_files.contains(&"src/auth.rs".to_string()));
+    assert!(
+        collect_dirty_files(&repo).is_empty(),
+        "conflicting land attempt must keep main worktree spotless"
     );
 
     let _ = fs::remove_dir_all(&base);

@@ -751,11 +751,6 @@ fn assign_window_end(text: &str, sep_end: usize) -> usize {
     end
 }
 
-pub(crate) fn has_potential_secret_dlp_hit(text: &str) -> bool {
-    !text.trim().is_empty()
-        && (dlp_exact_prefilter().is_match(text) || dlp_ci_prefilter().is_match(text))
-}
-
 pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
     if text.trim().is_empty() {
         return Vec::new();

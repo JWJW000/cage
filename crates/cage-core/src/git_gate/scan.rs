@@ -12,7 +12,7 @@ use super::{
     resolve_gate_repo_root, safe_git_cmd, StagedSecretFinding, StagedSecretsReport,
     MAX_GIT_DIFF_BYTES, MAX_UNTRACKED_SCAN_BYTES,
 };
-use crate::audit::Severity;
+use crate::Severity;
 use crate::guard::scan_secret_dlp_hits;
 use crate::{CageError, Result};
 use std::collections::HashSet;

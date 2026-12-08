@@ -312,105 +312,6 @@ fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
 }
 
 /// Merge repository `.cage.toml` policy monotonically onto caller-requested sandbox options.
-/// Tightenings (`strict`/`offline`/`review`, `scrub`, `protected_write_paths`) ALWAYS apply;
-/// relaxations (`allowed_write_paths`, `pass_env`, `inherit`) apply ONLY when the repo is trusted.
-pub(super) fn merge_repo_policy_into_sandbox(
-    home: &Path,
-    profile: SandboxProfileKind,
-    workspace: &Path,
-    extra_write_paths: &[PathBuf],
-    env_policy: Option<SandboxEnvPolicy>,
-    pass_env: &[String],
-    policy_ctx: Option<(PathBuf, crate::policy::RepoPolicySpec, String)>,
-) -> (
-    SandboxProfileKind,
-    Vec<PathBuf>,
-    SandboxEnvPolicy,
-    Vec<String>,
-    Vec<PathBuf>,
-) {
-    let mut eff_profile = profile;
-    let mut eff_writes = extra_write_paths.to_vec();
-    let mut eff_pass_env = pass_env.to_vec();
-    let mut eff_denies: Vec<PathBuf> = Vec::new();
-    let mut eff_env = env_policy.unwrap_or_else(|| SandboxEnvPolicy::default_for_profile(profile));
-
-    if let Some((policy_root, repo_policy, trust_state)) = policy_ctx {
-        let trusted = trust_state == "trusted";
-
-        if let Some(ref prof_str) = repo_policy.sandbox_profile {
-            if let Ok(repo_prof) = SandboxProfileKind::parse(prof_str) {
-                let next_prof = eff_profile.max_strict(repo_prof);
-                if next_prof != eff_profile {
-                    eff_profile = next_prof;
-                    if env_policy.is_none() {
-                        eff_env = SandboxEnvPolicy::default_for_profile(eff_profile);
-                    }
-                }
-            }
-        }
-
-        if let Some(ref ep_str) = repo_policy.env_policy {
-            if ep_str.eq_ignore_ascii_case("scrub") {
-                eff_env = SandboxEnvPolicy::Scrub;
-            } else if ep_str.eq_ignore_ascii_case("inherit")
-                && trusted
-                && env_policy.is_none()
-                && eff_profile == SandboxProfileKind::Workspace
-            {
-                eff_env = SandboxEnvPolicy::Inherit;
-            }
-        }
-
-        let policy_toml = policy_root.join(".cage.toml");
-        if !eff_denies.contains(&policy_toml) {
-            eff_denies.push(policy_toml);
-        }
-
-        let same_ws_as_policy_root = match (fs::canonicalize(workspace), fs::canonicalize(&policy_root)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => workspace == policy_root,
-        };
-        for rel in &repo_policy.protected_write_paths {
-            let clean = rel.trim().trim_end_matches('/');
-            if !clean.is_empty() {
-                let pol_rel = policy_root.join(clean);
-                if !eff_denies.contains(&pol_rel) {
-                    eff_denies.push(pol_rel);
-                }
-                if same_ws_as_policy_root {
-                    let ws_rel = workspace.join(clean);
-                    if !eff_denies.contains(&ws_rel) {
-                        eff_denies.push(ws_rel);
-                    }
-                }
-            }
-        }
-
-        if trusted {
-            if eff_profile != SandboxProfileKind::Review {
-                for allowed in &repo_policy.allowed_write_paths {
-                    if crate::policy::is_hard_denied_allowed_write_path(allowed).is_some() {
-                        continue;
-                    }
-                    let p = expand_home_path(allowed, home);
-                    if !eff_writes.contains(&p) {
-                        eff_writes.push(p);
-                    }
-                }
-            }
-            for key in &repo_policy.pass_env {
-                let k = key.trim();
-                if !k.is_empty() && !eff_pass_env.iter().any(|x| x == k) {
-                    eff_pass_env.push(k.to_string());
-                }
-            }
-        }
-    }
-
-    (eff_profile, eff_writes, eff_env, eff_pass_env, eff_denies)
-}
-
 pub fn preview_sandbox_profile_with_options(
     profile: SandboxProfileKind,
     workspace: &Path,
@@ -420,27 +321,17 @@ pub fn preview_sandbox_profile_with_options(
 ) -> SandboxProfilePreview {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let host_env: Vec<(String, String)> = std::env::vars().collect();
-    let policy_ctx = crate::policy::load_effective_policy_for_cwd(workspace);
-    let (eff_profile, eff_writes, eff_env, eff_pass_env, eff_denies) =
-        merge_repo_policy_into_sandbox(
-            &home,
-            profile,
-            workspace,
-            extra_write_paths,
-            env_policy,
-            pass_env,
-            policy_ctx,
-        );
+    let eff_env = env_policy.unwrap_or_else(|| SandboxEnvPolicy::default_for_profile(profile));
     preview_sandbox_profile_in_with_env_and_denies(
         &home,
-        eff_profile,
+        profile,
         workspace,
         SandboxPreviewOpts {
-            extra_write_paths: &eff_writes,
+            extra_write_paths,
             env_policy: Some(eff_env),
-            pass_env: &eff_pass_env,
+            pass_env,
             host_env: &host_env,
-            extra_denied_write_paths: &eff_denies,
+            extra_denied_write_paths: &[],
         },
     )
 }

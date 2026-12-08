@@ -10,13 +10,9 @@ impl GlobOptions {
         support_question: false,
     };
 
+    #[cfg(test)]
     pub(crate) const CI_STAR_QUESTION: Self = Self {
         case_insensitive: true,
-        support_question: true,
-    };
-
-    pub(crate) const PLATFORM_PATH: Self = Self {
-        case_insensitive: cfg!(target_os = "macos"),
         support_question: true,
     };
 }
@@ -61,42 +57,6 @@ pub(crate) fn glob_match_flat(pattern: &str, text: &str, opts: GlobOptions) -> b
         pi += 1;
     }
     pi == p.len()
-}
-
-pub(crate) fn glob_match_path_segments(pattern: &str, t_segs: &[&str], opts: GlobOptions) -> bool {
-    let mut p_segs: Vec<&str> = Vec::new();
-    for seg in pattern.split('/').filter(|s| !s.is_empty()) {
-        if seg == "**" && p_segs.last() == Some(&"**") {
-            continue;
-        }
-        p_segs.push(seg);
-    }
-    let tn = t_segs.len();
-    let mut dp = vec![false; tn + 1];
-    dp[0] = true;
-    for &p in &p_segs {
-        let mut next = vec![false; tn + 1];
-        if p == "**" {
-            let mut seen_true = false;
-            for j in 0..=tn {
-                if dp[j] {
-                    seen_true = true;
-                }
-                next[j] = seen_true;
-            }
-        } else {
-            for j in 0..tn {
-                if dp[j] && glob_match_flat(p, t_segs[j], opts) {
-                    next[j + 1] = true;
-                }
-            }
-        }
-        dp = next;
-        if !dp.iter().any(|&b| b) {
-            return false;
-        }
-    }
-    dp[tn]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

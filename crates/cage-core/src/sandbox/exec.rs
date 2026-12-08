@@ -1,8 +1,5 @@
 #[cfg(target_os = "macos")]
-use super::profile::{
-    merge_repo_policy_into_sandbox, preview_sandbox_profile_in_with_env_and_denies,
-    SandboxPreviewOpts,
-};
+use super::profile::{preview_sandbox_profile_in_with_env_and_denies, SandboxPreviewOpts};
 #[cfg(target_os = "macos")]
 use super::scrub_environment;
 use super::{SandboxEnvPolicy, SandboxProfileKind};
@@ -58,31 +55,24 @@ pub fn run_sandboxed_command_with_options(
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let host_cfg = crate::config::load_config();
         let _ = crate::config::write_runtime_policy_snapshot(&host_cfg);
-        let policy_ctx = crate::policy::load_effective_policy_for_cwd(workspace);
-        let (eff_profile, eff_writes, eff_env, eff_pass_env, eff_denies) =
-            merge_repo_policy_into_sandbox(
-                &home,
-                profile,
-                workspace,
-                extra_write_paths,
-                env_policy,
-                pass_env,
-                policy_ctx,
-            );
+        let eff_profile = profile;
+        let eff_writes = extra_write_paths;
+        let eff_env = env_policy.unwrap_or_else(|| SandboxEnvPolicy::default_for_profile(profile));
+        let eff_pass_env = pass_env;
         let host_env: Vec<(String, String)> = std::env::vars().collect();
         let preview = preview_sandbox_profile_in_with_env_and_denies(
             &home,
             eff_profile,
             workspace,
             SandboxPreviewOpts {
-                extra_write_paths: &eff_writes,
+                extra_write_paths: eff_writes,
                 env_policy: Some(eff_env),
-                pass_env: &eff_pass_env,
+                pass_env: eff_pass_env,
                 host_env: &host_env,
-                extra_denied_write_paths: &eff_denies,
+                extra_denied_write_paths: &[],
             },
         );
-        let (mut filtered_env, _) = scrub_environment(&host_env, eff_env, &eff_pass_env);
+        let (mut filtered_env, _) = scrub_environment(&host_env, eff_env, eff_pass_env);
         // Never leak Cage approval admin/socket or hook-bypass override env vars into sandboxed children.
         // In Offline/Review profiles, also strip inherited proxy vars (unless explicitly passed) so
         // localhost proxy listeners cannot be abused as covert outbound network tunnels.

@@ -1,9 +1,112 @@
 use crate::config::{load_config, CageConfig};
-use crate::cost::lookup_model_rates_with_config;
 use crate::guard::redact_secrets_in_text;
-use crate::memory_distill::strip_injected_xml_blocks;
-use crate::report::escape_html;
+use crate::sqlite::estimate_model_rates;
 use crate::{CageError, Result};
+
+pub(super) fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub(super) fn strip_injected_xml_blocks(raw: &str) -> String {
+    if !raw.contains('<') {
+        return raw.to_string();
+    }
+    let mut out = raw.to_string();
+    for tag in [
+        "system-reminder",
+        "user-prompt-submit-hook",
+        "environment_context",
+        "INSTRUCTIONS",
+        "available_skills",
+        "claudeMd",
+        "telemetry_context",
+        "SYSTEM_MESSAGE",
+        "ADDITIONAL_METADATA",
+    ] {
+        let tag_lc = tag.to_ascii_lowercase();
+        let open_prefix = format!("<{tag_lc}");
+        let close_tag = format!("</{tag_lc}>");
+        let lower = out.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut open_stack: Vec<usize> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut pos = 0usize;
+
+        while pos < lower.len() {
+            let Some(rel_lt) = lower[pos..].find('<') else {
+                break;
+            };
+            let lt = pos + rel_lt;
+            if lower[lt..].starts_with(&close_tag) {
+                let close_end = lt + close_tag.len();
+                if let Some(open_start) = open_stack.pop() {
+                    ranges.push((open_start, close_end));
+                }
+                pos = close_end;
+                continue;
+            }
+            if lower[lt..].starts_with(&open_prefix) {
+                let after_name = lt + open_prefix.len();
+                let valid_open = bytes
+                    .get(after_name)
+                    .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace() || b == b'/');
+                if valid_open {
+                    if let Some(rel_gt) = lower[after_name..].find('>') {
+                        let open_end = after_name + rel_gt + 1;
+                        if bytes.get(open_end.saturating_sub(2)) == Some(&b'/') {
+                            ranges.push((lt, open_end));
+                        } else {
+                            open_stack.push(lt);
+                        }
+                        pos = open_end;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            pos = lt + 1;
+        }
+
+        if ranges.is_empty() {
+            continue;
+        }
+        ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    if e > last.1 {
+                        last.1 = e;
+                    }
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+
+        let mut next = String::with_capacity(out.len());
+        let mut cursor = 0usize;
+        for (s, e) in merged {
+            next.push_str(&out[cursor..s]);
+            next.push(' ');
+            cursor = e;
+        }
+        next.push_str(&out[cursor..]);
+        out = next;
+    }
+    out
+}
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -497,10 +600,7 @@ pub(crate) use export::export_session_transcript_in;
 pub use replay::replay_session_transcript;
 #[cfg(test)]
 pub(crate) use replay::replay_session_transcript_in;
-pub use search::search_session_transcripts;
-pub(crate) use search::{
-    find_latest_session_id_for_project, path_matches_project_boundary,
-};
+pub use search::{find_latest_session_id_for_project, search_session_transcripts};
 #[cfg(test)]
 pub(crate) use search::{
     find_latest_session_id_for_project_in, search_session_transcripts_in,

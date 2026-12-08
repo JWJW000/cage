@@ -19,27 +19,17 @@ pub fn runtime_policy_snapshot_path() -> Option<PathBuf> {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub(super) struct RuntimePolicySnapshot {
-    pub currency: String,
-    pub fx_rate: f64,
-    pub group_multiplier: f64,
-    pub disable_cache_discount: bool,
-    pub monthly_budget_usd: Option<f64>,
-    pub block_limit_usd: Option<f64>,
-    pub budget_guard_mode: String,
-    pub session_cost_warn_usd: Option<f64>,
     pub rule_overrides: HashMap<String, String>,
     pub custom_rules: Vec<CustomGuardRule>,
     pub trusted_dirs: Vec<String>,
-    pub custom_model_pricing: Vec<ModelPricingOverride>,
     pub interactive_approval: bool,
     pub approval_timeout_secs: u64,
-    pub loop_guard_mode: String,
     pub auto_checkpoint_mode: String,
     pub auto_checkpoint_keep: usize,
-    pub mcp_tool_rules: Vec<String>,
 }
 
-pub(super) static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 fn is_cage_owned_config_dir(dir: &Path) -> bool {
     let Some(home) = dirs::home_dir() else {
@@ -195,7 +185,10 @@ pub fn write_private_atomic_file(path: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn read_config_file_bounded_nofollow(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+pub(super) fn read_config_file_bounded_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> std::io::Result<String> {
     use std::io::Read;
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -237,58 +230,25 @@ pub fn write_runtime_policy_snapshot(cfg: &CageConfig) -> Result<()> {
         return Ok(());
     };
     let snap = RuntimePolicySnapshot {
-        currency: cfg.currency.clone(),
-        fx_rate: cfg.fx_rate,
-        group_multiplier: cfg.group_multiplier,
-        disable_cache_discount: cfg.disable_cache_discount,
-        monthly_budget_usd: Some(cfg.monthly_budget_usd),
-        block_limit_usd: Some(cfg.block_limit_usd),
-        budget_guard_mode: cfg.budget_guard_mode.clone(),
-        session_cost_warn_usd: Some(cfg.session_cost_warn_usd),
         rule_overrides: cfg.rule_overrides.clone(),
         custom_rules: cfg.custom_rules.clone(),
         trusted_dirs: cfg.trusted_dirs.clone(),
-        custom_model_pricing: cfg.custom_model_pricing.clone(),
         interactive_approval: cfg.interactive_approval,
         approval_timeout_secs: cfg.approval_timeout_secs,
-        loop_guard_mode: cfg.loop_guard_mode.clone(),
         auto_checkpoint_mode: cfg.auto_checkpoint_mode.clone(),
         auto_checkpoint_keep: cfg.auto_checkpoint_keep,
-        mcp_tool_rules: cfg.mcp_tool_rules.clone(),
     };
     let body = serde_json::to_string_pretty(&snap)?;
     write_private_atomic_file(&path, format!("{body}\n").as_bytes())
 }
 
 pub(super) fn parse_config_json(text: &str) -> std::result::Result<CageConfig, String> {
-    let raw_val = serde_json::from_str::<serde_json::Value>(text)
-        .map_err(|e| format!("JSON 解析失败：{e}"))?;
-    let Some(obj) = raw_val.as_object() else {
+    let raw_val =
+        serde_json::from_str::<serde_json::Value>(text).map_err(|e| format!("JSON 解析失败：{e}"))?;
+    if !raw_val.is_object() {
         return Err("根节点必须为 JSON 对象".into());
-    };
-    let has_llm_hub = obj.contains_key("llm_hub");
-    let mut cfg: CageConfig =
-        serde_json::from_value(raw_val).map_err(|e| format!("字段反序列化失败：{e}"))?;
-    if has_llm_hub {
-        cfg.normalize_llm_hub_fields();
-    } else {
-        cfg.normalize_llm_hub();
     }
-    for preset in &mut cfg.launch_presets {
-        let prof_raw = preset.sandbox_profile.trim();
-        if prof_raw.is_empty() {
-            preset.sandbox_profile = crate::sandbox::SandboxProfileKind::Strict.as_str().to_string();
-        } else if let Ok(prof) = crate::sandbox::SandboxProfileKind::parse(prof_raw) {
-            preset.sandbox_profile = prof.as_str().to_string();
-        }
-        let env_raw = preset.env_policy.trim();
-        if env_raw.is_empty() {
-            preset.env_policy = crate::sandbox::SandboxEnvPolicy::Scrub.as_str().to_string();
-        } else if let Ok(env_p) = crate::sandbox::SandboxEnvPolicy::parse(env_raw) {
-            preset.env_policy = env_p.as_str().to_string();
-        }
-    }
-    Ok(cfg)
+    serde_json::from_value(raw_val).map_err(|e| format!("字段反序列化失败：{e}"))
 }
 
 pub fn load_config_strict() -> Result<CageConfig> {
@@ -333,45 +293,15 @@ pub fn load_config() -> CageConfig {
                     read_config_file_bounded_nofollow(&snap_path, MAX_CONFIG_FILE_BYTES)
                 {
                     if let Ok(snap) = serde_json::from_str::<RuntimePolicySnapshot>(&snap_text) {
-                        let mut cfg = CageConfig::default();
-                        if !snap.currency.is_empty() {
-                            cfg.currency = snap.currency;
-                        }
-                        if snap.fx_rate.is_finite() && snap.fx_rate > 0.0 {
-                            cfg.fx_rate = snap.fx_rate;
-                        }
-                        if snap.group_multiplier.is_finite() && snap.group_multiplier > 0.0 {
-                            cfg.group_multiplier = snap.group_multiplier;
-                        }
-                        cfg.disable_cache_discount = snap.disable_cache_discount;
-                        if let Some(v) = snap.monthly_budget_usd {
-                            if v.is_finite() && v >= 0.0 {
-                                cfg.monthly_budget_usd = v;
-                            }
-                        }
-                        if let Some(v) = snap.block_limit_usd {
-                            if v.is_finite() && v >= 0.0 {
-                                cfg.block_limit_usd = v;
-                            }
-                        }
-                        if !snap.budget_guard_mode.is_empty() {
-                            cfg.budget_guard_mode = snap.budget_guard_mode;
-                        }
-                        if let Some(v) = snap.session_cost_warn_usd {
-                            if v.is_finite() && v >= 0.0 {
-                                cfg.session_cost_warn_usd = v;
-                            }
-                        }
-                        cfg.rule_overrides = snap.rule_overrides;
-                        cfg.custom_rules = snap.custom_rules;
-                        cfg.trusted_dirs = snap.trusted_dirs;
-                        cfg.custom_model_pricing = snap.custom_model_pricing;
-                        cfg.interactive_approval = snap.interactive_approval;
+                        let mut cfg = CageConfig {
+                            rule_overrides: snap.rule_overrides,
+                            custom_rules: snap.custom_rules,
+                            trusted_dirs: snap.trusted_dirs,
+                            interactive_approval: snap.interactive_approval,
+                            ..CageConfig::default()
+                        };
                         if snap.approval_timeout_secs > 0 {
                             cfg.approval_timeout_secs = snap.approval_timeout_secs;
-                        }
-                        if !snap.loop_guard_mode.is_empty() {
-                            cfg.loop_guard_mode = snap.loop_guard_mode;
                         }
                         if !snap.auto_checkpoint_mode.is_empty() {
                             cfg.auto_checkpoint_mode = snap.auto_checkpoint_mode;
@@ -379,7 +309,6 @@ pub fn load_config() -> CageConfig {
                         if snap.auto_checkpoint_keep > 0 {
                             cfg.auto_checkpoint_keep = snap.auto_checkpoint_keep;
                         }
-                        cfg.mcp_tool_rules = snap.mcp_tool_rules;
                         return cfg;
                     }
                 }
@@ -399,12 +328,9 @@ fn acquire_config_lock(path: &Path) -> Result<crate::system::AdvisoryFileLock> {
 }
 
 fn save_config_unlocked(path: &Path, cfg: &CageConfig) -> Result<()> {
-    let mut out = cfg.clone();
-    out.normalize_llm_hub_fields();
-    out.sync_legacy_llm_from_hub();
-    let body = serde_json::to_string_pretty(&out)?;
+    let body = serde_json::to_string_pretty(cfg)?;
     write_private_atomic_file(path, format!("{body}\n").as_bytes())?;
-    let _ = write_runtime_policy_snapshot(&out);
+    let _ = write_runtime_policy_snapshot(cfg);
     Ok(())
 }
 
@@ -443,4 +369,3 @@ where
         Ok((true, cfg.clone()))
     })
 }
-

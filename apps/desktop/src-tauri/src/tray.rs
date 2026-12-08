@@ -1,21 +1,18 @@
-use crate::approval_bridge::*;
+use crate::approval_bridge::ApprovalBridgeHealth;
 use cage_core::approval::PendingApprovalRequest;
-use cage_core::attention::{attention_events_path, read_attention_events, AttentionEvent, AttentionKind};
+use cage_core::attention::{
+    attention_events_path, read_attention_events, AttentionEvent, AttentionKind,
+};
 use cage_core::config::{load_config, CageConfig};
-use cage_core::cost::{export_cost_csv, export_cost_json, ActiveBlock5h, CostReport};
-use cage_core::doctor::DoctorReport;
 use cage_core::guard::{
     count_guard_events, guard_events_path, read_guard_events, redact_secrets_in_text,
     GuardDecision, GuardEvent,
 };
-use cage_core::orphans::OrphanProcess;
 use cage_core::ports::PortEntry;
-use cage_core::quota::SubscriptionQuota;
 use cage_core::sessions::LiveSessionsReport;
-use cage_core::trace::{default_trace_path, detect_loop_alerts, read_tool_traces_at, LoopAlert, ToolTraceReport};
 use cage_core::system::send_macos_notification_with_sound;
-use cage_core::{collect_tray_summary, StatusSnapshot, TraySummary};
-use crate::license::LicenseState;
+use cage_core::worktrees::WorktreeRadarReport;
+use cage_core::{collect_tray_summary, TraySummary, WorkbenchSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -28,36 +25,30 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, Monitor, PhysicalPosition};
 
 pub(crate) const TRAY_ID: &str = "cage-tray";
-
-
 pub(crate) const POPOVER_BLUR_DEBOUNCE: Duration = Duration::from_millis(250);
 
-
 pub(crate) static LAST_GUARD_EVENT_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-
-pub(crate) static LAST_AUDIT_HIGH_ALERT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-
-pub(crate) static LAST_BUDGET_ALERT_KEY: OnceLock<Mutex<String>> = OnceLock::new();
-
-
 pub(crate) static LAST_STALLED_NOTIFIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-
-pub(crate) static LAST_SESSION_COST_NOTIFIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-
-pub(crate) static LAST_UNACKED_ATTENTION: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-
-pub(crate) static LAST_STALLED_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-
+pub(crate) static LAST_UNACKED_ATTENTION: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static LAST_STALLED_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static LAST_POPOVER_BLUR: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchBundle {
+    pub snapshot: WorkbenchSnapshot,
+    pub pending_approvals: Vec<PendingApprovalRequest>,
+    pub approval_bridge: ApprovalBridgeHealth,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrayPopoverState {
+    pub summary: TraySummary,
+    pub worktrees: WorktreeRadarReport,
+    pub live_sessions: LiveSessionsReport,
+    pub attention_events: Vec<AttentionEvent>,
+    pub pending_approvals: Vec<PendingApprovalRequest>,
+    pub dev_ports: Vec<PortEntry>,
+}
 
 struct NotificationJob {
     title: String,
@@ -204,119 +195,61 @@ pub(crate) fn should_notify_guard_event(cfg: &CageConfig, ev: &GuardEvent) -> bo
         && should_send_notification(&cfg.notify_filter, false)
 }
 
-
-pub(crate) fn format_money_for_cfg(cfg: &CageConfig, usd: f64) -> String {
-    let amount = cfg.effective_amount(usd);
-    let sym = if cfg.currency.eq_ignore_ascii_case("CNY") {
-        "¥"
-    } else {
-        "$"
-    };
-    if amount >= 0.01 {
-        format!("{sym}{amount:.2}")
-    } else if amount > 0.0 {
-        format!("{sym}{amount:.3}")
-    } else {
-        format!("{sym}0")
-    }
-}
-
-
-pub(crate) fn format_tray_title_parts(
-    cfg: &CageConfig,
-    today_cost_usd: f64,
+pub(crate) fn format_tray_title(
+    active_sessions: usize,
+    attention_count: usize,
+    collision_count: usize,
+    total_worktrees: usize,
     dev_port_count: usize,
-    alert: bool,
 ) -> String {
-    let cost_str = format_money_for_cfg(cfg, today_cost_usd);
-    let unacked = LAST_UNACKED_ATTENTION.load(Ordering::Relaxed);
-    let stalled = LAST_STALLED_COUNT.load(Ordering::Relaxed);
-    if unacked > 0 {
-        format!(" {cost_str} · ⏳{unacked}")
-    } else if stalled > 0 {
-        format!(" {cost_str} · ⚠{stalled}")
+    if attention_count > 0 {
+        format!(" ⏳{attention_count}")
+    } else if collision_count > 0 {
+        format!(" ⚡{collision_count} · {active_sessions}a")
+    } else if active_sessions > 0 {
+        format!(" {active_sessions}a · {total_worktrees}wt")
+    } else if total_worktrees > 0 {
+        format!(" {total_worktrees}wt · {dev_port_count}p")
     } else {
-        let suffix = if alert { " !" } else { "" };
-        format!(" {cost_str} · {dev_port_count}p{suffix}")
+        format!(" {dev_port_count}p")
     }
 }
 
-
-pub(crate) fn update_tray_from_snapshot(app: &AppHandle, snap: &StatusSnapshot) {
-    let has_high = snap.audit.findings.iter().any(|f| {
-        matches!(
-            f.severity,
-            cage_core::audit::Severity::Critical | cage_core::audit::Severity::High
-        )
-    });
-    LAST_AUDIT_HIGH_ALERT.store(has_high, Ordering::Relaxed);
-    let unacked = LAST_UNACKED_ATTENTION.load(Ordering::Relaxed);
-    let title = format_tray_title_parts(
-        &snap.config,
-        snap.today_cost_usd,
-        snap.dev_port_count,
-        has_high || snap.active_block_5h.status == "exceeds" || unacked > 0,
+pub(crate) fn update_tray_from_snapshot(app: &AppHandle, snap: &WorkbenchSnapshot) {
+    let unacked = snap
+        .attention_events
+        .iter()
+        .filter(|e| !e.acknowledged)
+        .count();
+    LAST_UNACKED_ATTENTION.store(unacked, Ordering::Relaxed);
+    LAST_STALLED_COUNT.store(snap.live_sessions.stalled_count, Ordering::Relaxed);
+    let attention = unacked + snap.live_sessions.waiting_count + snap.live_sessions.stalled_count;
+    let title = format_tray_title(
+        snap.live_sessions.working_count,
+        attention,
+        snap.worktrees.collision_count,
+        snap.worktrees.total_worktrees,
+        snap.ports.len(),
     );
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_title(Some(title));
     }
 }
-
 
 pub(crate) fn update_tray_from_summary(app: &AppHandle, summary: &TraySummary) {
-    let has_high = LAST_AUDIT_HIGH_ALERT.load(Ordering::Relaxed);
     LAST_UNACKED_ATTENTION.store(summary.unacked_attention_count, Ordering::Relaxed);
-    let title = format_tray_title_parts(
-        &summary.config,
-        summary.today_cost_usd,
+    let attention = summary.unacked_attention_count + summary.attention_sessions;
+    let title = format_tray_title(
+        summary.active_sessions,
+        attention,
+        summary.collision_count,
+        summary.total_worktrees,
         summary.dev_port_count,
-        has_high
-            || summary.active_block_status == "exceeds"
-            || summary.unacked_attention_count > 0,
     );
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_title(Some(title));
     }
 }
-
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrayPopoverState {
-    pub today_cost_usd: f64,
-    pub active_block_5h: ActiveBlock5h,
-    pub attention_events: Vec<AttentionEvent>,
-    pub unacknowledged_attention_count: usize,
-    pub dev_ports: Vec<PortEntry>,
-    pub dev_port_count: usize,
-    pub orphans: Vec<OrphanProcess>,
-    pub orphan_count: usize,
-    pub orphan_memory_kb: u64,
-    #[serde(default)]
-    pub live_sessions: Option<LiveSessionsReport>,
-    #[serde(default)]
-    pub pending_approvals: Vec<PendingApprovalRequest>,
-    #[serde(default)]
-    pub quotas: Vec<SubscriptionQuota>,
-    #[serde(default)]
-    pub loop_alerts: Vec<LoopAlert>,
-    pub config: CageConfig,
-}
-
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DashboardBundle {
-    pub status: StatusSnapshot,
-    pub license: LicenseState,
-    pub attention_events: Vec<AttentionEvent>,
-    pub pending_approvals: Vec<PendingApprovalRequest>,
-    pub orphans: Vec<OrphanProcess>,
-    pub live_sessions: LiveSessionsReport,
-    pub quotas: Vec<SubscriptionQuota>,
-    pub tool_trace: ToolTraceReport,
-    pub doctor: DoctorReport,
-    pub approval_bridge: ApprovalBridgeHealth,
-}
-
 
 pub(crate) fn should_send_notification(filter: &str, is_approval: bool) -> bool {
     match filter.trim().to_ascii_lowercase().as_str() {
@@ -326,18 +259,6 @@ pub(crate) fn should_send_notification(filter: &str, is_approval: bool) -> bool 
     }
 }
 
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CostExportResult {
-    pub format: String,
-    pub window: String,
-    pub file_name: String,
-    pub content: String,
-    pub written_path: Option<String>,
-    pub bytes: usize,
-}
-
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RectI32 {
     pub(crate) x: i32,
@@ -346,7 +267,6 @@ pub(crate) struct RectI32 {
     pub(crate) height: i32,
 }
 
-
 pub(crate) fn record_popover_blur_at(now: Instant) {
     let lock = LAST_POPOVER_BLUR.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
@@ -354,11 +274,9 @@ pub(crate) fn record_popover_blur_at(now: Instant) {
     }
 }
 
-
 pub(crate) fn record_popover_blur() {
     record_popover_blur_at(Instant::now());
 }
-
 
 pub(crate) fn last_popover_blur() -> Option<Instant> {
     LAST_POPOVER_BLUR
@@ -368,7 +286,6 @@ pub(crate) fn last_popover_blur() -> Option<Instant> {
         .and_then(|g| *g)
 }
 
-
 pub(crate) fn should_open_popover_on_tray_click(
     is_visible: bool,
     last_blur: Option<Instant>,
@@ -377,7 +294,6 @@ pub(crate) fn should_open_popover_on_tray_click(
 ) -> bool {
     !is_visible && last_blur.is_none_or(|t| now.saturating_duration_since(t) >= debounce)
 }
-
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RectF64 {
@@ -437,8 +353,11 @@ pub(crate) fn compute_popover_physical_position(input: PopoverLayoutInput) -> (i
     (clamped_x, clamped_y)
 }
 
-
-pub(crate) fn find_monitor_for_physical_point(monitors: &[Monitor], px: f64, py: f64) -> Option<&Monitor> {
+pub(crate) fn find_monitor_for_physical_point(
+    monitors: &[Monitor],
+    px: f64,
+    py: f64,
+) -> Option<&Monitor> {
     monitors.iter().find(|m| {
         let pos = m.position();
         let size = m.size();
@@ -449,7 +368,6 @@ pub(crate) fn find_monitor_for_physical_point(monitors: &[Monitor], px: f64, py:
         px >= mx && px < mx + mw && py >= my && py < my + mh
     })
 }
-
 
 pub(crate) fn show_main_window_impl(app: &AppHandle) {
     if let Some(pop) = app.get_webview_window("popover") {
@@ -463,7 +381,6 @@ pub(crate) fn show_main_window_impl(app: &AppHandle) {
         let _ = win.set_focus();
     }
 }
-
 
 pub(crate) fn toggle_popover_window(
     app: &AppHandle,
@@ -536,7 +453,6 @@ pub(crate) fn toggle_popover_window(
     let _ = pop.emit("cage://popover-opened", ());
 }
 
-
 pub(crate) fn file_fingerprint(path: &Path) -> Option<(u64, Option<SystemTime>)> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -544,7 +460,6 @@ pub(crate) fn file_fingerprint(path: &Path) -> Option<(u64, Option<SystemTime>)>
     }
     Some((meta.len(), meta.modified().ok()))
 }
-
 
 pub(crate) fn guard_event_sig(ev: &GuardEvent) -> String {
     format!(
@@ -556,7 +471,6 @@ pub(crate) fn guard_event_sig(ev: &GuardEvent) -> String {
     )
 }
 
-
 pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
     thread::spawn(move || {
         let initial_events = read_attention_events(0);
@@ -565,16 +479,15 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
         let mut seen_attention_ids: HashSet<String> =
             initial_events.into_iter().map(|e| e.id).collect();
         LAST_GUARD_EVENT_COUNT.store(count_guard_events(), Ordering::Relaxed);
-        let mut last_guard_sig: Option<String> =
-            read_guard_events(1).into_iter().next().map(|e| guard_event_sig(&e));
+        let mut last_guard_sig: Option<String> = read_guard_events(1)
+            .into_iter()
+            .next()
+            .map(|e| guard_event_sig(&e));
 
         let attn_path = attention_events_path();
         let guard_path = guard_events_path();
-        let trace_path = default_trace_path();
         let mut last_attn_fp = attn_path.as_deref().and_then(file_fingerprint);
         let mut last_guard_fp = guard_path.as_deref().and_then(file_fingerprint);
-        let mut last_trace_fp = trace_path.as_deref().and_then(file_fingerprint);
-        let mut last_loop_alert_sent: HashMap<String, Instant> = HashMap::new();
         if initial_unacked > 0 {
             request_tray_summary_refresh(app.clone());
         }
@@ -621,8 +534,7 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
                 }
 
                 if seen_attention_ids.len() > 2000 {
-                    let current_ids: HashSet<String> = events.into_iter().map(|e| e.id).collect();
-                    seen_attention_ids = current_ids;
+                    seen_attention_ids = events.into_iter().map(|e| e.id).collect();
                 }
             }
 
@@ -662,89 +574,9 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
                     }
                 }
             }
-
-            let cur_trace_fp = trace_path.as_deref().and_then(file_fingerprint);
-            if cur_trace_fp != last_trace_fp {
-                last_trace_fp = cur_trace_fp;
-                if let Some(ref tp) = trace_path {
-                    let recent = read_tool_traces_at(tp, 48);
-                    let alerts = detect_loop_alerts(&recent, 300);
-                    let _ = app.emit("cage://trace-updated", alerts.len());
-                    if !alerts.is_empty() {
-                        let now = Instant::now();
-                        let dedup_window = Duration::from_secs(300);
-                        let cfg = load_config();
-                        for alert in alerts.into_iter().take(2) {
-                            let key = format!("{}|{}|{}", alert.kind, alert.server, alert.tool);
-                            let should_emit = last_loop_alert_sent
-                                .get(&key)
-                                .is_none_or(|prev| {
-                                    now.saturating_duration_since(*prev) >= dedup_window
-                                });
-                            if should_emit {
-                                last_loop_alert_sent.insert(key, now);
-                                let _ = app.emit("cage://loop-alert", &alert);
-                                if should_send_notification(&cfg.notify_filter, true) {
-                                    let subtitle = format!("{} · {}", alert.server, alert.tool);
-                                    enqueue_macos_notification(
-                                        "Cage 检测到 Agent 异常循环",
-                                        &subtitle,
-                                        &alert.detail,
-                                        cfg.notify_sound,
-                                    );
-                                }
-                            }
-                        }
-                        if last_loop_alert_sent.len() > 64 {
-                            last_loop_alert_sent
-                                .retain(|_, ts| now.saturating_duration_since(*ts) < dedup_window);
-                        }
-                    }
-                }
-            }
         }
     });
 }
-
-
-pub(crate) fn parse_cost_window(window: &str) -> Result<Option<u32>, String> {
-    match window.trim().to_ascii_lowercase().as_str() {
-        "today" | "1d" => Ok(Some(1)),
-        "7d" => Ok(Some(7)),
-        "30d" => Ok(Some(30)),
-        "all" => Ok(None),
-        other => Err(format!("不支持的统计周期: {other}")),
-    }
-}
-
-
-pub(crate) fn build_cost_export_from_report(
-    report: &CostReport,
-    window: &str,
-    format: &str,
-) -> Result<CostExportResult, String> {
-    let norm_fmt = format.trim().to_ascii_lowercase();
-    let norm_win = window.trim().to_ascii_lowercase();
-    let (content, ext) = match norm_fmt.as_str() {
-        "csv" => (export_cost_csv(report), "csv"),
-        "json" => {
-            let s = export_cost_json(report).map_err(|e| e.to_string())?;
-            (format!("{s}\n"), "json")
-        }
-        other => return Err(format!("不支持的导出格式: {other}")),
-    };
-    let bytes = content.len();
-    let file_name = format!("cage-cost-{norm_win}.{ext}");
-    Ok(CostExportResult {
-        format: norm_fmt,
-        window: norm_win,
-        file_name,
-        content,
-        written_path: None,
-        bytes,
-    })
-}
-
 
 pub(crate) fn expand_tilde_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
@@ -760,4 +592,3 @@ pub(crate) fn expand_tilde_path(raw: &str) -> PathBuf {
     }
     PathBuf::from(trimmed)
 }
-

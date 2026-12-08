@@ -1,3 +1,4 @@
+mod agents;
 mod handoff;
 mod parsers;
 mod procs;
@@ -5,7 +6,11 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-pub use handoff::{build_resume_command, default_handoff_path, generate_session_handoff};
+pub use agents::{detect_installed_coding_agents, CodingAgentInfo};
+pub use handoff::{
+    build_resume_command, default_handoff_path, generate_session_handoff,
+    launch_handoff_for_worktree, HandoffLaunchOptions, HandoffLaunchResult,
+};
 pub use parsers::invalidate_sessions_cache;
 pub use procs::{
     classify_running_agent, focus_live_session, terminate_live_session,

@@ -515,7 +515,7 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
          FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id \
          WHERE s.id = '{escaped}' ORDER BY m.id ASC LIMIT 120;"
     );
-    let rows = crate::cost::run_sqlite_json_checked(&db_path, &sql)
+    let rows = crate::sqlite::run_sqlite_json_checked(&db_path, &sql)
         .ok_or_else(|| CageError::Command("查询 OpenCode 数据库失败".into()))?;
     if rows.is_empty() {
         return Err(CageError::NotFound(format!(
@@ -623,7 +623,7 @@ fn extract_cursor_session_context(home: &Path, raw_sid: &str) -> Result<Resolved
     let sql = format!(
         "SELECT substr(CAST(value AS TEXT), 1, 2000001) AS val FROM cursorDiskKV WHERE key = 'composerData:{esc_sid}' LIMIT 1;"
     );
-    let rows = crate::cost::run_sqlite_json_checked(&db_path, &sql)
+    let rows = crate::sqlite::run_sqlite_json_checked(&db_path, &sql)
         .ok_or_else(|| CageError::Command("读取 Cursor 会话失败".into()))?;
     if rows.is_empty() {
         return Err(CageError::NotFound(format!("未找到 Cursor 会话：{sid}")));
@@ -674,7 +674,7 @@ fn extract_cursor_session_context(home: &Path, raw_sid: &str) -> Result<Resolved
         let bubble_sql = format!(
             "SELECT substr(CAST(value AS TEXT), 1, 32001) AS val FROM cursorDiskKV WHERE key LIKE 'bubbleId:{like_sid}:%' ESCAPE '\\' ORDER BY rowid ASC LIMIT 120;"
         );
-        if let Some(b_rows) = crate::cost::run_sqlite_json_checked(&db_path, &bubble_sql) {
+        if let Some(b_rows) = crate::sqlite::run_sqlite_json_checked(&db_path, &bubble_sql) {
             for brow in b_rows {
                 let b_str = trim_capped_sql_tail(
                     brow.get("val").and_then(|v| v.as_str()).unwrap_or(""),

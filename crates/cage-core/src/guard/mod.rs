@@ -1,4 +1,3 @@
-mod budget;
 mod dlp;
 mod files;
 mod hook_eval;
@@ -8,27 +7,15 @@ mod rules;
 #[cfg(test)]
 mod tests;
 
-pub use budget::{
-    evaluate_budget_circuit_breaker, evaluate_budget_circuit_breaker_with_session,
-    write_budget_cache_snapshot_full,
-};
-pub(crate) use dlp::{
-    has_potential_secret_dlp_hit, is_pure_env_var_ref, is_safe_angle_placeholder,
-};
 pub use dlp::{
     mask_secret_preview, redact_secrets_in_text, redact_secrets_preserving_lines,
     scan_secret_dlp_hits, DlpMatch,
-};
-pub(crate) use files::{
-    check_repo_protected_write_for_policy, check_target_repo_protected_write,
-    evaluate_file_access_in_cwd, evaluate_write_persistence_access_with_cfg,
 };
 pub use files::evaluate_file_access;
 pub use hook_eval::{
     evaluate_claude_hook_payload, evaluate_hook_payload_with_event,
     evaluate_hook_payload_with_options, evaluate_permission_request_hook,
 };
-pub(crate) use install::uninstall_agent_hook_in;
 pub use install::{
     claude_hook_status, install_agent_hook, install_cage_cli_to_path, install_cage_cli_to_path_in,
     install_claude_hook, list_agent_hooks, resolve_cage_cli_bin, resolve_cage_cli_bin_in,
@@ -38,7 +25,6 @@ pub use rules::{
     add_custom_rule, delete_custom_rule, evaluate_command, evaluate_command_in_cwd,
     list_guard_rules, set_rule_mode,
 };
-pub(crate) use rules::{coalesce_shell_continuations_and_quotes, list_guard_rules_with_cfg};
 
 use crate::{CageError, Result};
 use chrono::{DateTime, Utc};

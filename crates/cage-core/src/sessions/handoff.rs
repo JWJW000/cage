@@ -612,3 +612,157 @@ pub(crate) fn build_resume_command_in(home: &Path, session_ref: &str) -> Result<
     })
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HandoffLaunchOptions {
+    pub worktree_path: String,
+    pub session_ref: Option<String>,
+    pub target_agent: String,
+    pub extra_note: Option<String>,
+    pub sandbox_profile: Option<String>,
+    pub terminal_id: Option<String>,
+    pub launch_terminal: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HandoffLaunchResult {
+    pub ok: bool,
+    pub worktree_path: String,
+    pub target_agent: String,
+    pub source_session_id: Option<String>,
+    pub handoff_file: String,
+    pub prompt_markdown: String,
+    pub launch_command: String,
+    pub terminal_launched: bool,
+    pub terminal_name: Option<String>,
+    pub message: String,
+}
+
+/// Generate a redacted cross-Agent handoff brief for a worktree (from its live/latest session
+/// or Git state), write it to git-excluded `.cage-handoff.md`, and optionally launch the target
+/// coding Agent directly inside that worktree in the user's terminal.
+pub fn launch_handoff_for_worktree(opts: &HandoffLaunchOptions) -> Result<HandoffLaunchResult> {
+    let wt_raw = Path::new(opts.worktree_path.trim());
+    if !wt_raw.is_dir() {
+        return Err(CageError::NotFound(format!(
+            "工作区目录不存在：{}",
+            wt_raw.display()
+        )));
+    }
+    let wt_canon = fs::canonicalize(wt_raw)?;
+    let wt_str = wt_canon.display().to_string();
+    let target = normalize_target_agent(&opts.target_agent);
+    if target == "generic" {
+        return Err(CageError::SafetyBlocked(format!(
+            "不支持的接力目标 Agent `{}`（可选：claude | codex | gemini | opencode）",
+            opts.target_agent.trim()
+        )));
+    }
+
+    let handoff_path = wt_canon.join(".cage-handoff.md");
+    let resolved_sid = opts
+        .session_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::transcripts::find_latest_session_id_for_project(Some(&wt_str), 7));
+
+    let mut prompt_markdown = if let Some(ref sid) = resolved_sid {
+        match generate_session_handoff(sid, target, 10_000, None) {
+            Ok(rep) => rep.prompt_markdown,
+            Err(_) => String::new(),
+        }
+    } else {
+        String::new()
+    };
+
+    if prompt_markdown.is_empty() {
+        let (branch_opt, status_lines) = collect_live_git_context(&wt_canon);
+        let branch = branch_opt.unwrap_or_else(|| "(unknown)".into());
+        let diff_stat = crate::system::safe_git_worktree_cmd(&wt_canon)
+            .ok()
+            .and_then(|mut c| c.args(["diff", "--stat", "HEAD"]).output().ok())
+            .filter(|o| o.status.success())
+            .map(|o| sanitize_untrusted_excerpt(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+        let proj_name = wt_canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace");
+        let mut md = format!(
+            "# Agent Handoff · {proj_name}\n\n- Workspace: `{wt_str}`\n- Branch: `{branch}`\n- Target Agent: `{target}`\n\n"
+        );
+        if !status_lines.is_empty() {
+            md.push_str("## Working Tree Status\n```text\n");
+            for l in &status_lines {
+                md.push_str(&sanitize_untrusted_excerpt(l));
+                md.push('\n');
+            }
+            md.push_str("```\n\n");
+        }
+        if !diff_stat.trim().is_empty() {
+            md.push_str("## Diff Summary\n```text\n");
+            md.push_str(diff_stat.trim());
+            md.push_str("\n```\n\n");
+        }
+        md.push_str("Please inspect the current git diff and continue implementing and verifying this branch.\n");
+        prompt_markdown = md;
+    }
+
+    if let Some(note) = opts.extra_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        prompt_markdown.push_str("\n## Operator Note\n");
+        prompt_markdown.push_str(&sanitize_untrusted_excerpt(note));
+        prompt_markdown.push('\n');
+    }
+
+    add_cage_git_exclude_if_applicable(&handoff_path);
+    crate::system::write_private_export_file(&handoff_path, prompt_markdown.as_bytes())?;
+
+    let relay_prompt =
+        "Read .cage-handoff.md in the workspace root and continue the task from the current git state.";
+    let launch_command = crate::worktrees::dispatch::build_agent_launch_command(
+        target,
+        Some(relay_prompt),
+        opts.sandbox_profile.as_deref(),
+        None,
+    )?;
+
+    let mut terminal_launched = false;
+    let mut terminal_name = None;
+    if opts.launch_terminal && !launch_command.is_empty() {
+        let cfg = crate::config::load_config();
+        let term_id = opts
+            .terminal_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.preferred_terminal);
+        let res = crate::system::launch_command_in_terminal(term_id, &wt_canon, &launch_command)?;
+        terminal_launched = res.launched;
+        terminal_name = Some(res.terminal_name);
+    }
+
+    let message = if terminal_launched {
+        format!(
+            "已写入接力上下文并在 {} 启动 {target}",
+            terminal_name.as_deref().unwrap_or("终端")
+        )
+    } else {
+        format!("已生成 {target} 接力上下文（.cage-handoff.md）")
+    };
+
+    Ok(HandoffLaunchResult {
+        ok: true,
+        worktree_path: wt_str,
+        target_agent: target.to_string(),
+        source_session_id: resolved_sid,
+        handoff_file: handoff_path.display().to_string(),
+        prompt_markdown,
+        launch_command,
+        terminal_launched,
+        terminal_name,
+        message,
+    })
+}
+

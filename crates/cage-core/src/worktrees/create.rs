@@ -22,7 +22,6 @@ pub struct WorktreeCreateResult {
     pub copied_env_files: Vec<String>,
     pub linked_deps: Vec<String>,
     pub allocated_port: Option<u16>,
-    pub repo_trust: crate::skills_guard::RepoTrustReport,
     #[serde(default)]
     pub launched_terminal: Option<String>,
     pub message: String,
@@ -55,7 +54,7 @@ pub(super) fn validate_branch_slug(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn ensure_git_info_exclude(common_dir: &Path, entries: &[&str]) -> Result<()> {
+pub(super) fn ensure_git_info_exclude(common_dir: &Path, entries: &[&str]) -> Result<()> {
     let info_dir = common_dir.join("info");
     if let Ok(m) = fs::symlink_metadata(&info_dir) {
         if m.file_type().is_symlink() || !m.is_dir() {
@@ -592,7 +591,6 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
         }
 
         let wt_canon_str = wt_canon.display().to_string();
-        let repo_trust = crate::skills_guard::audit_repo_trust(&wt_canon_str)?;
 
         Ok(WorktreeCreateResult {
             ok: true,
@@ -602,7 +600,6 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
             copied_env_files,
             linked_deps,
             allocated_port,
-            repo_trust,
             launched_terminal: None,
             message: format!("已创建隔离工作区 `{}` ({wt_canon_str})", pre.branch),
         })
@@ -685,8 +682,6 @@ pub fn preview_create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<Wor
         None
     };
 
-    let repo_trust =
-        crate::skills_guard::audit_repo_trust(&pre.main_repo_canon.display().to_string())?;
     let wt_str = pre.wt_path.display().to_string();
     Ok(WorktreeCreateResult {
         ok: true,
@@ -696,7 +691,6 @@ pub fn preview_create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<Wor
         copied_env_files,
         linked_deps,
         allocated_port,
-        repo_trust,
         launched_terminal: None,
         message: format!(
             "[dry-run] Would create isolated worktree `{}` at {wt_str}",

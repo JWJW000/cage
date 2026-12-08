@@ -1,6 +1,6 @@
 use super::LiveAgentSession;
 use crate::config::CageConfig;
-use crate::cost::lookup_model_rates_with_config;
+use crate::sqlite::estimate_model_rates;
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -203,19 +203,8 @@ struct CachedSessionFile {
     awaiting_tool: bool,
 }
 
-fn config_pricing_fingerprint(cfg: &CageConfig) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    cfg.disable_cache_discount.hash(&mut h);
-    cfg.custom_model_pricing.len().hash(&mut h);
-    for p in &cfg.custom_model_pricing {
-        p.model_pattern.hash(&mut h);
-        p.input_per_m.to_bits().hash(&mut h);
-        p.output_per_m.to_bits().hash(&mut h);
-        p.cache_write_per_m.to_bits().hash(&mut h);
-        p.cache_read_per_m.to_bits().hash(&mut h);
-    }
-    h.finish()
+fn config_pricing_fingerprint(_cfg: &CageConfig) -> u64 {
+    1
 }
 
 pub fn invalidate_sessions_cache() {
@@ -349,19 +338,13 @@ pub(super) fn parse_claude_session_file(
                         context_tokens = ctx;
                     }
                     if ctx > 0 || out > 0 {
-                        let rates = lookup_model_rates_with_config(
+                        let (r_in, r_out, r_cr, r_cw) = estimate_model_rates(
                             model.as_deref().unwrap_or("claude-sonnet-4-5"),
-                            cfg,
                         );
-                        let cost = (inp as f64 * rates.input
-                            + out as f64 * rates.output
-                            + cr as f64
-                                * if cfg.disable_cache_discount {
-                                    rates.input
-                                } else {
-                                    rates.cache_read
-                                }
-                            + cw as f64 * rates.cache_write)
+                        let cost = (inp as f64 * r_in
+                            + out as f64 * r_out
+                            + cr as f64 * r_cr
+                            + cw as f64 * r_cw)
                             / 1_000_000.0;
                         if msg_id.is_empty() {
                             unkeyed_turns = unkeyed_turns.saturating_add(1);
@@ -682,18 +665,12 @@ pub(super) fn parse_codex_session_file(
                                     } else {
                                         (d_inp, d_inp.saturating_add(d_cr))
                                     };
-                                    let rates = lookup_model_rates_with_config(
+                                    let (r_in, r_out, r_cr, _) = estimate_model_rates(
                                         model.as_deref().unwrap_or("gpt-5-codex"),
-                                        cfg,
                                     );
-                                    let delta_usd = (uncached as f64 * rates.input
-                                        + d_cr as f64
-                                            * if cfg.disable_cache_discount {
-                                                rates.input
-                                            } else {
-                                                rates.cache_read
-                                            }
-                                        + d_out as f64 * rates.output)
+                                    let delta_usd = (uncached as f64 * r_in
+                                        + d_cr as f64 * r_cr
+                                        + d_out as f64 * r_out)
                                         / 1_000_000.0;
                                     session_cost_usd += delta_usd;
                                     cum_input_denom = cum_input_denom.saturating_add(input_denom);
@@ -848,7 +825,7 @@ pub(super) fn scan_opencode_recent_sessions(
 
     let mut rows: Vec<Value> = Vec::new();
     for sql in &queries {
-        if let Some(parsed) = crate::cost::run_sqlite_json_checked(&db_path, sql) {
+        if let Some(parsed) = crate::sqlite::run_sqlite_json_checked(&db_path, sql) {
             rows = parsed;
             break;
         }

@@ -4,7 +4,7 @@ use chrono::DateTime;
 
 const MAX_RAW_ASSISTANT_SLOT_BYTES: usize = 256 * 1024;
 
-pub(super) fn annotate_turn_cache_waste(turns: &mut [ReplayTurn], cfg: &CageConfig) -> (f64, u8) {
+pub(super) fn annotate_turn_cache_waste(turns: &mut [ReplayTurn], _cfg: &CageConfig) -> (f64, u8) {
     let mut prev_ts: Option<DateTime<Utc>> = None;
     let mut prev_ctx: u64 = 0;
     let mut total_wasted = 0.0f64;
@@ -28,13 +28,8 @@ pub(super) fn annotate_turn_cache_waste(turns: &mut [ReplayTurn], cfg: &CageConf
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Utc));
         let model = turn.model.as_deref().unwrap_or("claude-sonnet-4-5");
-        let rates = lookup_model_rates_with_config(model, cfg);
-        let eff_cr_rate = if cfg.disable_cache_discount {
-            rates.input
-        } else {
-            rates.cache_read
-        };
-        let cw_delta = (rates.cache_write - eff_cr_rate).max(0.0);
+        let (_, _, eff_cr_rate, r_cw) = estimate_model_rates(model);
+        let cw_delta = (r_cw - eff_cr_rate).max(0.0);
 
         let mut waste = 0.0f64;
         let mut tag: Option<&str> = None;
@@ -231,22 +226,16 @@ fn replay_claude_jsonl(
                     .get("cache_creation_input_tokens")
                     .and_then(|n| n.as_u64())
                     .unwrap_or(0);
-                let rates = lookup_model_rates_with_config(
+                let (r_in, r_out, r_cr, r_cw) = estimate_model_rates(
                     model
                         .as_deref()
                         .or(last_model.as_deref())
                         .unwrap_or("claude-sonnet-4-5"),
-                    cfg,
                 );
-                let c = (inp as f64 * rates.input
-                    + out as f64 * rates.output
-                    + cr as f64
-                        * if cfg.disable_cache_discount {
-                            rates.input
-                        } else {
-                            rates.cache_read
-                        }
-                    + cw as f64 * rates.cache_write)
+                let c = (inp as f64 * r_in
+                    + out as f64 * r_out
+                    + cr as f64 * r_cr
+                    + cw as f64 * r_cw)
                     / 1_000_000.0;
                 (inp, out, cr, cw, c)
             } else {
@@ -589,18 +578,12 @@ fn replay_codex_jsonl(
                         prev_total_cr = tot_cr;
                         prev_total_out = tot_out;
                         let uncached = if d_inp >= d_cr { d_inp - d_cr } else { d_inp };
-                        let rates = lookup_model_rates_with_config(
+                        let (r_in, r_out, r_cr, _) = estimate_model_rates(
                             cur_model.as_deref().unwrap_or("gpt-5-codex"),
-                            cfg,
                         );
-                        let cost = (uncached as f64 * rates.input
-                            + d_cr as f64
-                                * if cfg.disable_cache_discount {
-                                    rates.input
-                                } else {
-                                    rates.cache_read
-                                }
-                            + d_out as f64 * rates.output)
+                        let cost = (uncached as f64 * r_in
+                            + d_cr as f64 * r_cr
+                            + d_out as f64 * r_out)
                             / 1_000_000.0;
                         if let Some(last) =
                             turns.iter_mut().rev().find(|t| t.role == "assistant")
@@ -722,7 +705,7 @@ fn replay_opencode_session(
          WHERE s.id = '{esc_sid}' ORDER BY m.time_created ASC LIMIT {};",
         max_turns.clamp(1, 300)
     );
-    let rows = crate::cost::run_sqlite_json_checked(&db_path, &sql)
+    let rows = crate::sqlite::run_sqlite_json_checked(&db_path, &sql)
         .ok_or_else(|| CageError::Command("读取 OpenCode 会话失败".into()))?;
     if rows.is_empty() {
         return Err(CageError::NotFound(format!(
@@ -1041,7 +1024,7 @@ fn replay_cursor_session(
     let sql = format!(
         "SELECT substr(CAST(value AS TEXT), 1, 2000001) AS val FROM cursorDiskKV WHERE key = 'composerData:{esc_sid}' LIMIT 1;"
     );
-    let rows = crate::cost::run_sqlite_json_checked(&db_path, &sql)
+    let rows = crate::sqlite::run_sqlite_json_checked(&db_path, &sql)
         .ok_or_else(|| CageError::Command("读取 Cursor 会话失败".into()))?;
     if rows.is_empty() {
         return Err(CageError::NotFound(format!("未找到 Cursor 会话：{sid}")));
@@ -1082,7 +1065,7 @@ fn replay_cursor_session(
             "SELECT substr(CAST(value AS TEXT), 1, 32001) AS val FROM cursorDiskKV WHERE key LIKE 'bubbleId:{like_sid}:%' ESCAPE '\\' ORDER BY rowid ASC LIMIT {};",
             max_turns.clamp(1, 300)
         );
-        if let Some(b_rows) = crate::cost::run_sqlite_json_checked(&db_path, &bubble_sql) {
+        if let Some(b_rows) = crate::sqlite::run_sqlite_json_checked(&db_path, &bubble_sql) {
             for brow in b_rows {
                 let b_str = trim_capped_sql_tail(
                     brow.get("val").and_then(|v| v.as_str()).unwrap_or(""),

@@ -4,60 +4,22 @@ mod format;
 mod tui;
 
 use clap::Parser;
-use cli::{Cli, Commands};
-use std::io::{self, IsTerminal};
+use colored::Colorize;
 
 fn main() {
-    let cli = Cli::parse();
-    let cwd = std::env::current_dir().ok();
-
-    let cmd = match cli.command {
-        Some(c) => c,
-        None => {
-            if io::stdin().is_terminal() && io::stdout().is_terminal() {
-                Commands::Tui
-            } else {
-                Commands::Status { json: false }
-            }
+    let cli = cli::Cli::parse();
+    let json_mode = commands::command_wants_json(&cli.command);
+    if let Err(err) = commands::dispatch_command(cli.command) {
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&err.to_error_json()).unwrap_or_else(|_| {
+                    format!("{{\"ok\":false,\"message\":{:?}}}", err.to_string())
+                })
+            );
+        } else {
+            eprintln!("{} {}", "cage error:".bright_red().bold(), err);
         }
-    };
-
-    match cmd {
-        Commands::Status { .. }
-        | Commands::Ports { .. }
-        | Commands::Update { .. }
-        | Commands::Attention { .. }
-        | Commands::Orphans { .. }
-        | Commands::Sessions { .. }
-        | Commands::Run { .. }
-        | Commands::Clean { .. }
-        | Commands::Presets { .. }
-        | Commands::Completions { .. }
-        | Commands::Tui => commands::runtime::run(cmd, cwd.as_deref()),
-
-        Commands::Worktrees { .. } | Commands::Checkpoint { .. } => {
-            commands::worktrees::run(cmd, cwd.as_deref())
-        }
-
-        Commands::Audit { .. }
-        | Commands::Guard { .. }
-        | Commands::Hook { .. }
-        | Commands::Gate { .. }
-        | Commands::Trace { .. }
-        | Commands::Doctor { .. }
-        | Commands::Diet { .. }
-        | Commands::Policy { .. }
-        | Commands::Ci { .. } => commands::security::run(cmd, cwd.as_deref()),
-
-        Commands::Mcp { .. }
-        | Commands::Agents { .. }
-        | Commands::Skills { .. }
-        | Commands::Llm { .. } => commands::mcp_agents::run(cmd, cwd.as_deref()),
-
-        Commands::Memory { .. } => commands::memory::run(cmd, cwd.as_deref()),
-
-        Commands::Cost { .. } | Commands::Quota { .. } | Commands::Report { .. } => {
-            commands::billing::run(cmd, cwd.as_deref())
-        }
+        std::process::exit(1);
     }
 }

@@ -146,53 +146,6 @@ pub fn resolve_markdown_or_html_export_format(
     }
 }
 
-pub(crate) fn scrub_inherited_cage_env(cmd: &mut Command) {
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().to_ascii_uppercase().starts_with("CAGE_") {
-            cmd.env_remove(k);
-        }
-    }
-}
-
-pub(crate) fn sanitize_xml_tag_delimiters(text: &str, tag: &str) -> String {
-    let tag_lower = tag.to_ascii_lowercase();
-    if tag_lower.is_empty() {
-        return text.to_string();
-    }
-    let lower = text.to_ascii_lowercase();
-    if !lower.contains(&tag_lower) {
-        return text.to_string();
-    }
-    let bytes = text.as_bytes();
-    let lower_bytes = lower.as_bytes();
-    let needle = tag_lower.as_bytes();
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'/' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-            }
-            if lower_bytes[j..].starts_with(needle) {
-                out.push_str("&lt;");
-                i += 1;
-                continue;
-            }
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 pub(crate) fn safe_git_cmd_preserving_hooks_path(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
@@ -380,32 +333,6 @@ pub(crate) fn run_cmd_stdout_capped(
         )));
     }
     Ok((buf, false))
-}
-
-pub(crate) fn read_private_json_strict<T>(
-    path: &Path,
-    max_bytes: usize,
-    label: &str,
-) -> Result<T>
-where
-    T: serde::de::DeserializeOwned + Default,
-{
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(CageError::SafetyBlocked(format!(
-                    "拒绝读取符号链接或非常规{label}：{}",
-                    path.display()
-                )));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
-        Err(e) => return Err(CageError::Io(e)),
-    }
-    let raw = read_file_capped_nofollow(path, max_bytes)
-        .ok_or_else(|| CageError::Command(format!("无法读取{label}或超出上限：{}", path.display())))?;
-    serde_json::from_str::<T>(&raw)
-        .map_err(|e| CageError::Command(format!("{label} JSON 损坏，已中止写入以防覆盖：{e}")))
 }
 
 pub fn detect_installed_apps_cached() -> Vec<InstalledApp> {
@@ -1300,7 +1227,7 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
         .exe()
         .map(|p| p.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let ppid = proc_info.parent().map(|p| p.as_u32()).unwrap_or(0);
+    let _ppid = proc_info.parent().map(|p| p.as_u32()).unwrap_or(0);
 
     if crate::ports::is_protected_system_process(&name)
         || matches!(name_lower.as_str(), "finder" | "dock")
@@ -1347,15 +1274,6 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
 
     let expected_exe = proc_info.exe().map(Path::to_path_buf);
     let is_managed = is_agent_or_ai
-        || crate::orphans::is_orphan_process_candidate_detailed(
-            pid,
-            ppid,
-            &name,
-            &cmd,
-            proc_info.exe(),
-            argv.first().map(String::as_str),
-        )
-        .is_some()
         || crate::ports::scan_ports(true)
             .unwrap_or_default()
             .iter()
@@ -1363,7 +1281,7 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
 
     if !is_managed {
         return Err(CageError::SafetyBlocked(format!(
-            "PID {pid} (`{name}`) 不属于受管开发服务、AI 会话或孤儿进程，已拒绝终止"
+            "PID {pid} (`{name}`) 不属于受管开发服务或 AI 会话，已拒绝终止"
         )));
     }
 
@@ -1414,7 +1332,6 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
     let killed = fresh.kill_with(Signal::Term).unwrap_or(false);
     if killed {
         crate::ports::invalidate_ports_cache();
-        crate::orphans::invalidate_orphans_cache();
         crate::sessions::invalidate_sessions_cache();
         Ok(format!("已终止受管进程 {name} · PID {pid}"))
     } else {
@@ -2012,17 +1929,6 @@ pub(crate) fn read_file_prefix_lossy_nofollow(path: &Path, max_bytes: u64) -> Op
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-pub(crate) fn read_stream_bounded<R: std::io::Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
-    use std::io::Read;
-    let mut buf = Vec::new();
-    let _ = reader.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
-    let exceeded = buf.len() > cap;
-    if exceeded {
-        buf.truncate(cap);
-    }
-    (buf, exceeded)
-}
-
 pub(crate) fn canonicalize_deepest_existing(path: &Path) -> Option<PathBuf> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
@@ -2111,22 +2017,6 @@ pub(crate) fn set_new_process_group(cmd: &mut std::process::Command) {
 
 #[cfg(not(unix))]
 pub(crate) fn set_new_process_group(_cmd: &mut std::process::Command) {}
-
-pub(crate) fn terminate_child_process_group(child: &mut std::process::Child) {
-    // Signal `-pid` BEFORE `wait()` because POSIX keeps a zombie's PID/PGID reserved until reaped;
-    // skipping kill when `try_wait()` sees an exited leader would orphan background grandchildren.
-    #[cfg(unix)]
-    {
-        let pid = child.id() as libc::pid_t;
-        if pid > 0 {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
 
 #[cfg(test)]
 mod tests {

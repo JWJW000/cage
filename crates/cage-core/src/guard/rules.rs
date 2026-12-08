@@ -4,7 +4,6 @@ use super::{GuardDecision, GuardRuleInfo, GuardVerdict};
 use crate::config::{load_config, CageConfig, CustomGuardRule};
 use crate::{CageError, Result};
 use regex::Regex;
-use std::path::{Path, PathBuf};
 
 pub(super) struct BuiltinRule {
     id: &'static str,
@@ -592,10 +591,7 @@ pub fn evaluate_command(command: &str) -> GuardVerdict {
 
 pub fn evaluate_command_in_cwd(command: &str, cwd: Option<&str>) -> GuardVerdict {
     let cfg = load_config();
-    let repo_policy = cwd
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|c| crate::policy::load_effective_policy_for_cwd(Path::new(c)));
-    evaluate_command_with_ctx(command, cwd, &cfg, repo_policy.as_ref())
+    evaluate_command_with_ctx(command, cwd, &cfg)
 }
 
 #[derive(Default)]
@@ -2387,7 +2383,6 @@ pub(super) fn evaluate_command_with_ctx(
     command: &str,
     cwd: Option<&str>,
     cfg: &CageConfig,
-    repo_policy: Option<&(PathBuf, crate::policy::RepoPolicySpec, String)>,
 ) -> GuardVerdict {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -2517,122 +2512,6 @@ pub(super) fn evaluate_command_with_ctx(
                 }
                 if first_warn.is_none() {
                     first_warn = Some(verdict);
-                }
-            }
-        }
-    }
-
-    if let Some((_, spec, _)) = repo_policy {
-        for pat in &spec.blocked_command_patterns {
-            let trimmed_pat = pat.trim();
-            if trimmed_pat.is_empty() {
-                continue;
-            }
-            let matched = regex::RegexBuilder::new(trimmed_pat)
-                .size_limit(256 * 1024)
-                .build()
-                .ok()
-                .and_then(|re| {
-                    cmd_variants
-                        .iter()
-                        .find_map(|cand| re.find(cand).map(|m| m.as_str().to_string()))
-                })
-                .or_else(|| {
-                    cmd_variants
-                        .iter()
-                        .any(|cand| cand.contains(trimmed_pat))
-                        .then(|| trimmed_pat.to_string())
-                });
-            if let Some(excerpt) = matched {
-                return GuardVerdict {
-                    decision: GuardDecision::Block,
-                    rule_id: Some("REPO-POLICY-BLOCK".into()),
-                    reason: format!("命中仓级策略 .cage.toml 拦截规则：{trimmed_pat}"),
-                    matched_excerpt: Some(redact_secrets_in_text(&excerpt)),
-                };
-            }
-        }
-    }
-
-    let resolve_shell_dir = |cur: &str, dest: &str| -> String {
-        let dt = dest.trim().trim_matches(['"', '\'', ')', '}', ';']);
-        if dt.is_empty() {
-            return cur.to_string();
-        }
-        if dt == "~"
-            || dt.starts_with("~/")
-            || dt == "$HOME"
-            || dt.starts_with("$HOME/")
-            || dt == "${HOME}"
-            || dt.starts_with("${HOME}/")
-        {
-            if let Some(home) = dirs::home_dir() {
-                let tail = dt
-                    .strip_prefix("~/")
-                    .or_else(|| dt.strip_prefix("$HOME/"))
-                    .or_else(|| dt.strip_prefix("${HOME}/"))
-                    .unwrap_or("");
-                return if tail.is_empty() {
-                    home.display().to_string()
-                } else {
-                    home.join(tail).display().to_string()
-                };
-            }
-        }
-        if Path::new(dt).is_absolute() || cur.is_empty() {
-            dt.to_string()
-        } else {
-            PathBuf::from(cur).join(dt).display().to_string()
-        }
-    };
-    let base_dir_str = cwd
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| repo_policy.map(|(root, _, _)| root.display().to_string()))
-        .unwrap_or_default();
-    for &cand in &cmd_variants {
-        let mut cur_dir = base_dir_str.clone();
-        for seg in split_shell_segments(cand) {
-            let tokens: Vec<&str> = seg.split_whitespace().collect();
-            if let Some(dest) = extract_cd_target(&tokens) {
-                cur_dir = resolve_shell_dir(&cur_dir, dest);
-                continue;
-            }
-            if !segment_has_file_mutator(seg, &tokens) {
-                continue;
-            }
-            let eff_dir = extract_env_chdir(&tokens)
-                .map(|d| resolve_shell_dir(&cur_dir, d))
-                .unwrap_or_else(|| cur_dir.clone());
-            let eff_dir_opt = (!eff_dir.is_empty()).then_some(eff_dir.as_str());
-            for raw_tok in &tokens {
-                let clean = raw_tok.trim_matches(['"', '\'', ')', '}', ';']);
-                let target = if let Some((_, rhs)) = clean.rsplit_once('>') {
-                    let rt = rhs.trim();
-                    (!rt.is_empty()).then_some(rt)
-                } else if let Some(rhs) = clean
-                    .strip_prefix("of=")
-                    .or_else(|| clean.strip_prefix("--output="))
-                    .or_else(|| clean.strip_prefix("--output-document="))
-                {
-                    let rt = rhs.trim_matches(['"', '\'']);
-                    (!rt.is_empty()).then_some(rt)
-                } else if (clean.starts_with("-o") || clean.starts_with("-O")) && clean.len() > 2 {
-                    let rt = clean[2..].trim_matches(['"', '\'']);
-                    (!rt.is_empty()).then_some(rt)
-                } else {
-                    (!clean.is_empty() && !clean.starts_with('-')).then_some(clean)
-                };
-                if let Some(t) = target {
-                    if let Some(pv) = super::files::check_target_repo_protected_write(
-                        t,
-                        eff_dir_opt,
-                        cfg,
-                        repo_policy,
-                    ) {
-                        return pv;
-                    }
                 }
             }
         }

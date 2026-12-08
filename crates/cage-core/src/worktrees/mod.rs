@@ -1,4 +1,4 @@
-use crate::memory::discover_project_roots;
+use discover::discover_repo_roots;
 use crate::ports::{scan_ports, PortEntry};
 use crate::sessions::{scan_live_sessions_cached, LiveAgentSession};
 use crate::{CageError, Result};
@@ -38,6 +38,12 @@ pub struct WorktreeItem {
     pub name: String,
     pub branch: String,
     pub head_short: String,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub ahead_count: usize,
+    #[serde(default)]
+    pub behind_count: usize,
     pub is_main: bool,
     pub is_detached: bool,
     pub is_locked: bool,
@@ -46,6 +52,8 @@ pub struct WorktreeItem {
     pub is_stale_clean: bool,
     pub dirty_files: Vec<String>,
     pub dirty_count: usize,
+    #[serde(default)]
+    pub colliding_files: Vec<String>,
     pub missing_env_files: Vec<String>,
     pub bloat_bytes: u64,
     pub last_commit_at: Option<String>,
@@ -66,6 +74,8 @@ pub struct WorktreeCollision {
     pub file_path: String,
     pub related_file_path: Option<String>,
     pub worktrees: Vec<String>,
+    #[serde(default)]
+    pub worktree_paths: Vec<String>,
     pub agents: Vec<String>,
     pub detail: String,
 }
@@ -524,7 +534,14 @@ pub(super) fn measure_worktree_bloat_bytes(wt_dir: &Path) -> u64 {
                 }
             }
         }
-        total = total.saturating_add(crate::cleaner::dir_size(&p).0);
+        let sz: u64 = walkdir::WalkDir::new(&p)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum();
+        total = total.saturating_add(sz);
     }
     total
 }
@@ -549,6 +566,9 @@ pub(super) fn longest_matching_worktree_idx_canon(
 
 mod create;
 mod diff;
+mod discover;
+pub(crate) mod dispatch;
+mod land;
 mod ops;
 mod radar;
 
@@ -560,10 +580,17 @@ pub use create::{
     WorktreeCreateResult,
 };
 pub use diff::{
-    inspect_worktree_diff, WorktreeCommitResult, WorktreeDiffFile, WorktreeDiffReport,
-    WorktreeDiscardResult,
+    compare_worktree_file, inspect_worktree_diff, WorktreeCommitResult, WorktreeDiffFile,
+    WorktreeDiffReport, WorktreeDiscardResult, WorktreeFileCompareReport,
+};
+pub use dispatch::{
+    dispatch_agent_worktree, slugify_task_branch, WorktreeDispatchOptions, WorktreeDispatchResult,
+};
+pub use land::{
+    land_worktree, preview_land_worktree, WorktreeLandOptions, WorktreeLandPreview,
+    WorktreeLandResult,
 };
 pub use ops::{commit_worktree, discard_worktree_changes};
-pub use radar::{prune_worktree, scan_worktrees};
+pub use radar::{prune_worktree, scan_worktrees, scan_worktrees_with_live};
 #[cfg(test)]
 pub(crate) use radar::scan_worktrees_from_inputs;

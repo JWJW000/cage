@@ -1,5 +1,5 @@
 use super::StagedSecretFinding;
-use crate::audit::Severity;
+use crate::Severity;
 use crate::guard::scan_secret_dlp_hits;
 use crate::{CageError, Result};
 use std::collections::HashSet;
@@ -211,62 +211,6 @@ pub(super) fn parse_hunk_header(header: &str) -> (usize, usize, usize) {
         }
     }
     (old_count, new_start, new_count)
-}
-
-pub(super) const REPO_TRUST_EXACT_LOWER_FILES: &[&str] = &[
-    ".mcp.json",
-    ".cursor/mcp.json",
-    ".cursor/hooks.json",
-    ".vscode/mcp.json",
-    ".vscode/tasks.json",
-    ".vscode/settings.json",
-    ".codex/config.toml",
-    ".codex/hooks.json",
-    ".gemini/settings.json",
-    ".cursorrules",
-    ".windsurfrules",
-    ".github/copilot-instructions.md",
-];
-
-pub(super) const REPO_TRUST_DIR_PREFIXES: &[&str] = &[
-    ".claude/commands/",
-    ".claude/rules/",
-    ".claude/skills/",
-    ".agents/skills/",
-    ".codex/skills/",
-    ".cursor/rules/",
-    ".cursor/skills/",
-    ".git/hooks/",
-];
-
-pub(super) fn is_repo_trust_sensitive_path(path: &str) -> bool {
-    let lower = path.trim_end_matches('/').to_ascii_lowercase();
-    REPO_TRUST_EXACT_LOWER_FILES.contains(&lower.as_str())
-        || matches!(
-            lower.as_str(),
-            "agents.md"
-                | "claude.md"
-                | "gemini.md"
-                | ".github"
-                | ".claude"
-                | ".claude/commands"
-                | ".claude/rules"
-                | ".claude/skills"
-                | ".agents"
-                | ".agents/skills"
-                | ".codex"
-                | ".codex/skills"
-                | ".cursor"
-                | ".cursor/rules"
-                | ".cursor/skills"
-                | ".gemini"
-                | ".vscode"
-                | ".git/hooks"
-        )
-        || lower.starts_with(".claude/settings")
-        || REPO_TRUST_DIR_PREFIXES
-            .iter()
-            .any(|prefix| lower.starts_with(prefix))
 }
 
 pub(super) fn is_media_or_archive_extension(path: &str) -> bool {

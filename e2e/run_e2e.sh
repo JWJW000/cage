@@ -103,6 +103,8 @@ resolve_cage_bin() {
 
   local rel_bin="${REPO_ROOT}/target/release/cage"
   local dbg_bin="${REPO_ROOT}/target/debug/cage"
+  local cargo_rel_bin="${CARGO_TARGET_DIR:-}/release/cage"
+  local cargo_dbg_bin="${CARGO_TARGET_DIR:-}/debug/cage"
   local chosen=""
 
   if [[ -x "$rel_bin" && -x "$dbg_bin" ]]; then
@@ -115,6 +117,10 @@ resolve_cage_bin() {
     chosen="$rel_bin"
   elif [[ -x "$dbg_bin" ]]; then
     chosen="$dbg_bin"
+  elif [[ -n "${CARGO_TARGET_DIR:-}" && -x "$cargo_rel_bin" ]]; then
+    chosen="$cargo_rel_bin"
+  elif [[ -n "${CARGO_TARGET_DIR:-}" && -x "$cargo_dbg_bin" ]]; then
+    chosen="$cargo_dbg_bin"
   elif [[ "$STRICT_LOCAL" != "1" ]] && command -v cage >/dev/null 2>&1; then
     chosen="$(command -v cage)"
   fi
@@ -197,57 +203,27 @@ for t in "${UNIQUE_TIERS[@]}"; do
   case "$t" in
     1)
       TEST_MODULES+=(
-        "e2e.tests.test_tier1_r1_popover_attention_orphans"
-        "e2e.tests.test_tier1_r2_mcp_security"
-        "e2e.tests.test_tier1_r2_dlp_audit"
-        "e2e.tests.test_tier1_r3_billing_quota_export"
-        "e2e.tests.test_tier1_r4_r5_packaging_ui_copy"
-        "e2e.tests.test_tier1_w4_w1_3_parity"
-        "e2e.tests.test_tier1_w4_security_worktrees_sandbox"
-        "e2e.tests.test_tier1_w4_handoff_approval_tui_presets"
-        "e2e.tests.test_tier1_w5_desktop_and_cli"
-        "e2e.tests.test_tier1_w7_features"
+        "e2e.tests.test_tier1_workbench_core"
       )
       ;;
     2)
       TEST_MODULES+=(
-        "e2e.tests.test_tier2_r1_r2_boundaries"
-        "e2e.tests.test_tier2_r3_r4_r5_boundaries"
-        "e2e.tests.test_tier2_w4_w1_3_boundaries"
-        "e2e.tests.test_tier2_w4_boundaries_security"
+        "e2e.tests.test_tier2_boundaries"
       )
       ;;
     3)
       TEST_MODULES+=(
         "e2e.tests.test_tier3_pairwise"
-        "e2e.tests.test_tier3_w4_pairwise"
       )
       ;;
     4)
       TEST_MODULES+=(
         "e2e.tests.test_tier4_scenarios"
-        "e2e.tests.test_tier4_w4_scenarios"
       )
       ;;
     5)
       TEST_MODULES+=(
         "e2e.tests.test_tier5_adversarial"
-        "e2e.tests.test_tier5_w4_adversarial"
-        "e2e.tests.test_tier5_w5_adversarial"
-        "e2e.tests.test_tier5_w7_adversarial"
-        "e2e.tests.test_tier5_phase16_hardening"
-        "e2e.tests.test_tier5_phase17_hardening"
-        "e2e.tests.test_tier5_phase18_hardening"
-        "e2e.tests.test_tier5_phase19_hardening"
-        "e2e.tests.test_tier5_phase20_hardening"
-        "e2e.tests.test_tier5_phase21_hardening"
-        "e2e.tests.test_tier5_phase22_hardening"
-        "e2e.tests.test_tier5_phase23_hardening"
-        "e2e.tests.test_tier5_phase24_hardening"
-        "e2e.tests.test_tier5_phase25_hardening"
-        "e2e.tests.test_tier5_phase26_hardening"
-        "e2e.tests.test_tier5_phase27_hardening"
-        "e2e.tests.test_tier5_phase28_hardening"
       )
       ;;
   esac

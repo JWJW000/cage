@@ -102,8 +102,8 @@ export function TunnelsPanel({
       testId="tunnels-drawer"
       onClose={onClose}
       actions={
-        <Button variant="primary" size="sm" onClick={() => setCreating((v) => !v)}>
-          <Plus size={13} />
+        <Button variant="secondary" size="sm" onClick={() => setCreating((v) => !v)}>
+          <Plus size={12} />
           新建
         </Button>
       }
@@ -169,7 +169,7 @@ export function TunnelsPanel({
                     <Badge mono tone={isRunning ? "success" : "neutral"}>
                       {kindLabel(spec.kind)}
                     </Badge>
-                    <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    <span style={{ fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis" }}>
                       {spec.name}
                     </span>
                   </div>
@@ -194,7 +194,7 @@ export function TunnelsPanel({
                   <span
                     className="mono"
                     style={{
-                      fontSize: 12.5,
+                      fontSize: 11.5,
                       color: "var(--text-secondary)",
                       overflow: "hidden",
                       textOverflow: "ellipsis",

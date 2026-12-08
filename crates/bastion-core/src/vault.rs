@@ -97,6 +97,7 @@ pub struct CommandSnippet {
     pub name: String,
     pub group: String,
     pub command: String,
+    #[serde(rename = "auto_enter", alias = "auto_run")]
     pub auto_run: bool,
 }
 
@@ -119,13 +120,16 @@ pub struct BastionSettings {
     pub theme: String,
     /// "graphite" | "porcelain" | "tokyo-night" | "nord"
     pub terminal_theme: String,
+    #[serde(rename = "terminal_font_family", alias = "font_family")]
     pub font_family: String,
+    #[serde(rename = "terminal_font_size", alias = "font_size")]
     pub font_size: u16,
     /// "bar" | "block" | "underline"
     pub cursor_style: String,
     pub cursor_blink: bool,
     pub scrollback_lines: u32,
     pub default_shell: String,
+    #[serde(rename = "default_keepalive_secs", alias = "keepalive_secs")]
     pub keepalive_secs: u64,
     pub strict_host_key: bool,
     pub telemetry_enabled: bool,
@@ -136,7 +140,7 @@ impl Default for BastionSettings {
         Self {
             theme: "dark".into(),
             terminal_theme: "graphite".into(),
-            font_family: "SF Mono, Menlo, Monaco, monospace".into(),
+            font_family: "\"JetBrainsMono Nerd Font\", \"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, monospace".into(),
             font_size: 13,
             cursor_style: "bar".into(),
             cursor_blink: true,
@@ -475,4 +479,39 @@ pub fn save_settings(mut settings: BastionSettings) -> Result<BastionSettings> {
     vault.settings = settings.clone();
     save_vault(&vault)?;
     Ok(settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_serde_matches_frontend_wire_schema_and_legacy_aliases() {
+        let s = BastionSettings {
+            font_family: "ui-monospace, Menlo".into(),
+            font_size: 14,
+            keepalive_secs: 30,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["terminal_font_family"], "ui-monospace, Menlo");
+        assert_eq!(v["terminal_font_size"], 14);
+        assert_eq!(v["default_keepalive_secs"], 30);
+
+        let legacy: BastionSettings = serde_json::from_str(
+            r#"{"font_family":"SF Mono","font_size":15,"keepalive_secs":45}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.font_family, "SF Mono");
+        assert_eq!(legacy.font_size, 15);
+        assert_eq!(legacy.keepalive_secs, 45);
+
+        let wire: BastionSettings = serde_json::from_str(
+            r#"{"terminal_font_family":"JetBrainsMono Nerd Font","terminal_font_size":16,"default_keepalive_secs":25}"#,
+        )
+        .unwrap();
+        assert_eq!(wire.font_family, "JetBrainsMono Nerd Font");
+        assert_eq!(wire.font_size, 16);
+        assert_eq!(wire.keepalive_secs, 25);
+    }
 }

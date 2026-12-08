@@ -100,55 +100,54 @@ export function HostsDashboard({
     <div className="hosts-layout" data-testid="hosts-dashboard">
       <aside className="hosts-sidebar">
         <nav className="sidebar-nav">
-          {navGroups.map((g) => (
-            <button
-              key={g.label}
-              type="button"
-              data-testid={`sidebar-group-${g.label}`}
-              className={`nav-item${selectedGroup === g.label ? " active" : ""}`}
-              onClick={() => setSelectedGroup(g.label)}
-            >
-              <span className="nav-item-label">
-                {g.kind === "ssh_config" ? (
-                  <FileCode2 size={14} />
-                ) : g.kind === "all" ? (
-                  <Layers size={14} />
-                ) : (
-                  <Server size={14} />
-                )}
-                <span>{g.label}</span>
-              </span>
-              <span className="nav-count mono">{g.count}</span>
-            </button>
+          {navGroups.map((g, idx) => (
+            <div key={g.label}>
+              {g.kind === "custom" && navGroups[idx - 1]?.kind !== "custom" && (
+                <div className="sidebar-divider" />
+              )}
+              <button
+                type="button"
+                data-testid={`sidebar-group-${g.label}`}
+                className={`nav-item${selectedGroup === g.label ? " active" : ""}`}
+                style={{ width: "100%" }}
+                onClick={() => setSelectedGroup(g.label)}
+              >
+                <span className="nav-item-label">
+                  {g.kind === "ssh_config" ? (
+                    <FileCode2 size={13} />
+                  ) : g.kind === "all" ? (
+                    <Layers size={13} />
+                  ) : (
+                    <Server size={13} />
+                  )}
+                  <span>{g.label}</span>
+                </span>
+                <span className="nav-count mono">{g.count}</span>
+              </button>
+            </div>
           ))}
         </nav>
 
         <div className="sidebar-foot">
-          <Button
-            variant="primary"
-            style={{ width: "100%" }}
-            data-testid="new-host-btn"
-            onClick={() => onNewHost(defaultCreateTarget)}
-          >
-            <Plus size={14} />
-            新建主机
-          </Button>
-          <Button
-            variant="secondary"
-            style={{ width: "100%" }}
+          <button
+            type="button"
+            className="nav-item"
             data-testid="open-local-shell-btn"
             onClick={() => void onOpenLocalShell()}
           >
-            <Terminal size={14} />
-            本地终端
-          </Button>
+            <span className="nav-item-label">
+              <Terminal size={13} />
+              <span>本地终端</span>
+            </span>
+            <span className="kbd-hint mono">⌘T</span>
+          </button>
         </div>
       </aside>
 
       <div className="hosts-main">
         <div className="hosts-main-inner">
           <div className="quick-connect-bar">
-            <Zap size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
+            <Zap size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
             <input
               className="quick-connect-input mono"
               data-testid="quick-connect-input"
@@ -160,7 +159,7 @@ export function HostsDashboard({
               }}
             />
             <Button
-              variant="primary"
+              variant={quickSpec.trim() ? "primary" : "secondary"}
               size="sm"
               disabled={!quickSpec.trim() || connectingId === "__quick__"}
               onClick={submitQuick}
@@ -172,6 +171,13 @@ export function HostsDashboard({
           <div className="hosts-header-row">
             <span className="section-heading">{selectedGroup}</span>
             <div className="hosts-header-right">
+              <TextInput
+                leadingIcon={<Search size={13} />}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索"
+                style={{ width: 196 }}
+              />
               {selectedGroup === "SSH Config" && (
                 <Button
                   variant="secondary"
@@ -183,13 +189,15 @@ export function HostsDashboard({
                   编辑源码
                 </Button>
               )}
-              <TextInput
-                leadingIcon={<Search size={14} />}
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索"
-                style={{ width: 210 }}
-              />
+              <Button
+                variant="primary"
+                size="sm"
+                data-testid="new-host-btn"
+                onClick={() => onNewHost(defaultCreateTarget)}
+              >
+                <Plus size={13} />
+                新建主机
+              </Button>
             </div>
           </div>
 
@@ -276,6 +284,7 @@ export function HostsDashboard({
                       <Button
                         variant="secondary"
                         size="sm"
+                        className="host-connect-btn"
                         disabled={isBusy}
                         onClick={(e) => {
                           e.stopPropagation();

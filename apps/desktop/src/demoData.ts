@@ -245,7 +245,7 @@ export class DemoBackend {
     theme: "dark",
     terminal_theme: "graphite",
     terminal_font_size: 13,
-    terminal_font_family: "JetBrains Mono, SF Mono, Menlo, monospace",
+    terminal_font_family: '"JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace',
     cursor_style: "bar",
     strict_host_key: true,
     default_keepalive_secs: 20,

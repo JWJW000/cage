@@ -109,12 +109,12 @@ export function Switch({
 }
 
 export const ACCENT_COLORS: Record<string, string> = {
-  blue: "#4c8bf5",
-  green: "#34c77b",
-  amber: "#e6a23c",
-  purple: "#a78bfa",
-  cyan: "#38bdf8",
-  red: "#ef5f5f",
+  blue: "#0a84ff",
+  green: "#30d158",
+  amber: "#ff9f0a",
+  purple: "#bf5af2",
+  cyan: "#64d2ff",
+  red: "#ff453a",
 };
 
 export function ColorPicker({

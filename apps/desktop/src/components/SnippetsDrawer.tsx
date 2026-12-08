@@ -68,8 +68,8 @@ export function SnippetsDrawer({
       testId="snippets-drawer"
       onClose={onClose}
       actions={
-        <Button variant="primary" size="sm" onClick={() => setCreating((v) => !v)}>
-          <Plus size={13} />
+        <Button variant="secondary" size="sm" onClick={() => setCreating((v) => !v)}>
+          <Plus size={12} />
           新建
         </Button>
       }
@@ -125,42 +125,45 @@ export function SnippetsDrawer({
         </div>
       )}
 
-      {filtered.map((snip) => (
-        <div key={snip.id} className="item-card">
-          <div className="item-card-row">
-            <span style={{ fontWeight: 600 }}>{snip.name}</span>
-            <div style={{ display: "flex", gap: 4 }}>
-              <Button
-                variant="ghost"
-                size="icon"
-                title="填入"
-                onClick={() => onRunSnippet(snip.command, false)}
-              >
-                <CornerDownLeft size={13} />
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => onRunSnippet(snip.command, true)}
-              >
-                <Play size={12} />
-                执行
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                title="删除"
-                onClick={() => void deleteSnippet(snip.id).then(onRefresh)}
-              >
-                <Trash2 size={13} />
-              </Button>
+      <div className="snippet-list">
+        {filtered.map((snip) => (
+          <div key={snip.id} className="snippet-item">
+            <div className="snippet-item-head">
+              <span className="snippet-item-title">{snip.name}</span>
+              <div className="snippet-item-actions">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="snippet-delete-btn"
+                  title="删除"
+                  onClick={() => void deleteSnippet(snip.id).then(onRefresh)}
+                >
+                  <Trash2 size={12} />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  title="填入"
+                  onClick={() => onRunSnippet(snip.command, false)}
+                >
+                  <CornerDownLeft size={12} />
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => onRunSnippet(snip.command, true)}
+                >
+                  <Play size={11} />
+                  执行
+                </Button>
+              </div>
+            </div>
+            <div className="snippet-cmd mono" title={snip.command}>
+              {snip.command}
             </div>
           </div>
-          <div className="snippet-cmd mono" title={snip.command}>
-            {snip.command}
-          </div>
-        </div>
-      ))}
+        ))}
+      </div>
     </DrawerShell>
   );
 }

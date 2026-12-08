@@ -10,36 +10,54 @@ import { decodeBase64Bytes, terminalResize, terminalWrite } from "../api";
 import type { BastionSettings } from "../types";
 import { Button } from "./ui";
 
+const DEFAULT_MONO_STACK =
+  '"JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace';
+
+function resolveTerminalFontFamily(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (
+    !trimmed ||
+    trimmed === "SF Mono, Menlo, Monaco, monospace" ||
+    trimmed === "JetBrains Mono, SF Mono, Menlo, monospace"
+  ) {
+    return DEFAULT_MONO_STACK;
+  }
+  if (trimmed.includes("SF Mono") && !trimmed.includes("ui-monospace")) {
+    return `ui-monospace, ${trimmed}`;
+  }
+  return trimmed;
+}
+
 export const TERMINAL_THEMES: Record<string, ITheme> = {
   graphite: {
-    background: "#0e1014",
-    foreground: "#e8ecf4",
-    cursor: "#4c8bf5",
-    cursorAccent: "#0e1014",
-    selectionBackground: "rgba(76, 139, 245, 0.30)",
-    black: "#1b1f27",
-    red: "#ef6b73",
-    green: "#45d08a",
-    yellow: "#f0b756",
-    blue: "#5c9cf5",
-    magenta: "#c297ff",
-    cyan: "#56d4dd",
-    white: "#d5dce6",
-    brightBlack: "#5b6475",
-    brightRed: "#f78c93",
-    brightGreen: "#6be0a4",
-    brightYellow: "#f5cb7d",
-    brightBlue: "#82b4fa",
-    brightMagenta: "#d5b8ff",
-    brightCyan: "#7fe3eb",
+    background: "#0c0c0e",
+    foreground: "#eceef2",
+    cursor: "#0a84ff",
+    cursorAccent: "#0c0c0e",
+    selectionBackground: "rgba(10, 132, 255, 0.28)",
+    black: "#18181b",
+    red: "#ff5f57",
+    green: "#30d158",
+    yellow: "#ffd60a",
+    blue: "#409cff",
+    magenta: "#bf5af2",
+    cyan: "#64d2ff",
+    white: "#d4d4d8",
+    brightBlack: "#63636e",
+    brightRed: "#ff7b74",
+    brightGreen: "#52de75",
+    brightYellow: "#ffe047",
+    brightBlue: "#6cb5ff",
+    brightMagenta: "#d282f7",
+    brightCyan: "#8be0ff",
     brightWhite: "#ffffff",
   },
   porcelain: {
-    background: "#fbfcfe",
-    foreground: "#171c26",
-    cursor: "#2563eb",
+    background: "#ffffff",
+    foreground: "#141416",
+    cursor: "#007aff",
     cursorAccent: "#ffffff",
-    selectionBackground: "rgba(37, 99, 235, 0.22)",
+    selectionBackground: "rgba(0, 122, 255, 0.20)",
     black: "#1f2937",
     red: "#dc2626",
     green: "#15803d",
@@ -160,7 +178,11 @@ export const TerminalPane = memo(function TerminalPane({
 
     const term = new Terminal({
       fontSize: settings.terminal_font_size || 13,
-      fontFamily: settings.terminal_font_family || "JetBrains Mono, SF Mono, Menlo, monospace",
+      fontFamily: resolveTerminalFontFamily(settings.terminal_font_family),
+      fontWeight: "400",
+      fontWeightBold: "600",
+      lineHeight: 1.38,
+      letterSpacing: 0,
       cursorStyle:
         settings.cursor_style === "block" || settings.cursor_style === "underline"
           ? settings.cursor_style
@@ -333,8 +355,8 @@ export const TerminalPane = memo(function TerminalPane({
     if (!term) return;
     term.options.theme = termTheme;
     term.options.fontSize = settings.terminal_font_size || 13;
-    term.options.fontFamily =
-      settings.terminal_font_family || "JetBrains Mono, SF Mono, Menlo, monospace";
+    term.options.fontFamily = resolveTerminalFontFamily(settings.terminal_font_family);
+    term.options.lineHeight = 1.38;
     term.options.cursorStyle =
       settings.cursor_style === "block" || settings.cursor_style === "underline"
         ? settings.cursor_style

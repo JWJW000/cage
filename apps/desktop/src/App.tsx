@@ -67,18 +67,19 @@ const DEFAULT_SETTINGS: BastionSettings = {
   theme: "dark",
   terminal_theme: "graphite",
   terminal_font_size: 13,
-  terminal_font_family: "JetBrains Mono, SF Mono, Menlo, monospace",
+  terminal_font_family:
+    '"JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace',
   cursor_style: "bar",
   strict_host_key: true,
   default_keepalive_secs: 20,
 };
 
 function estimateTerminalSize(drawerOpen: boolean): { cols: number; rows: number } {
-  const usableW = Math.max(320, window.innerWidth - (drawerOpen ? 388 : 0) - 36);
-  const usableH = Math.max(200, window.innerHeight - 130);
+  const usableW = Math.max(320, window.innerWidth - (drawerOpen ? 344 : 0) - 38);
+  const usableH = Math.max(200, window.innerHeight - 118);
   return {
-    cols: Math.max(40, Math.min(240, Math.floor(usableW / 8.2))),
-    rows: Math.max(12, Math.min(100, Math.floor(usableH / 18))),
+    cols: Math.max(40, Math.min(240, Math.floor(usableW / 7.9))),
+    rows: Math.max(12, Math.min(100, Math.floor(usableH / 20))),
   };
 }
 
@@ -611,9 +612,9 @@ export function App() {
                           : ""
                     }`}
                   />
-                  <span style={{ fontWeight: 600 }}>{activeSession.label}</span>
+                  <span className="session-toolbar-title">{activeSession.label}</span>
                   {activeSession.kind === "ssh" && (
-                    <span className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    <span className="session-toolbar-endpoint mono">
                       {activeSession.username}@{activeSession.hostname}
                       {activeSession.port !== 22 ? `:${activeSession.port}` : ""}
                     </span>

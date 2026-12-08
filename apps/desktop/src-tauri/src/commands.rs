@@ -17,47 +17,65 @@ fn err_to_ipc(err: BastionError) -> String {
 }
 
 #[tauri::command]
-pub fn get_bootstrap() -> WorkspaceBootstrap {
-    load_workspace_bootstrap()
+pub async fn get_bootstrap() -> Result<WorkspaceBootstrap, String> {
+    tokio::task::spawn_blocking(load_workspace_bootstrap)
+        .await
+        .map_err(|e| err_to_ipc(BastionError::Ssh(format!("加载配置失败: {e}"))))
 }
 
 #[tauri::command]
-pub fn upsert_host(
-    mut host: HostProfile,
+pub async fn upsert_host(
+    host: HostProfile,
     password: Option<String>,
     clear_password: Option<bool>,
 ) -> Result<HostProfile, String> {
-    let saved = vault::upsert_host(host.clone()).map_err(err_to_ipc)?;
-    host.id = saved.id.clone();
+    tokio::task::spawn_blocking(move || {
+        let saved = vault::upsert_host(host).map_err(err_to_ipc)?;
 
-    if clear_password.unwrap_or(false) {
-        let _ = keychain::delete_host_password(&saved.id);
-    } else if let Some(pw) = password {
-        if !pw.is_empty() {
-            keychain::save_host_password(&saved.id, &pw).map_err(err_to_ipc)?;
+        if clear_password.unwrap_or(false) {
+            let _ = keychain::delete_host_password(&saved.id);
+        } else if let Some(pw) = password {
+            if !pw.is_empty() {
+                keychain::save_host_password(&saved.id, &pw).map_err(err_to_ipc)?;
+            }
         }
-    }
 
-    let mut out = saved;
-    out.has_saved_password = keychain::has_host_password(&out.id);
-    Ok(out)
+        let mut out = saved;
+        out.has_saved_password = keychain::has_host_password(&out.id);
+        Ok(out)
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn delete_host(host_id: String) -> Result<(), String> {
-    vault::delete_host(&host_id).map_err(err_to_ipc)?;
-    let _ = keychain::delete_host_password(&host_id);
-    Ok(())
+pub async fn delete_host(host_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        vault::delete_host(&host_id).map_err(err_to_ipc)?;
+        let _ = keychain::delete_host_password(&host_id);
+        Ok(())
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn upsert_ssh_config_host(input: SshConfigHostInput) -> Result<(), String> {
-    ssh_config::upsert_ssh_config_host(&input).map_err(err_to_ipc)
+pub async fn upsert_ssh_config_host(input: SshConfigHostInput) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || ssh_config::upsert_ssh_config_host(&input).map_err(err_to_ipc))
+        .await
+        .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn delete_ssh_config_host(alias: String, config_file: Option<String>) -> Result<bool, String> {
-    ssh_config::delete_ssh_config_host(&alias, config_file.as_deref()).map_err(err_to_ipc)
+pub async fn delete_ssh_config_host(
+    alias: String,
+    config_file: Option<String>,
+) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        ssh_config::delete_ssh_config_host(&alias, config_file.as_deref()).map_err(err_to_ipc)
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[derive(serde::Serialize)]
@@ -67,54 +85,85 @@ pub struct SshConfigRawDoc {
 }
 
 #[tauri::command]
-pub fn read_ssh_config_raw(config_file: Option<String>) -> Result<SshConfigRawDoc, String> {
-    let (path, content) =
-        ssh_config::read_ssh_config_raw(config_file.as_deref()).map_err(err_to_ipc)?;
-    Ok(SshConfigRawDoc { path, content })
+pub async fn read_ssh_config_raw(config_file: Option<String>) -> Result<SshConfigRawDoc, String> {
+    tokio::task::spawn_blocking(move || {
+        let (path, content) =
+            ssh_config::read_ssh_config_raw(config_file.as_deref()).map_err(err_to_ipc)?;
+        Ok(SshConfigRawDoc { path, content })
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn write_ssh_config_raw(config_file: Option<String>, content: String) -> Result<(), String> {
-    ssh_config::write_ssh_config_raw(config_file.as_deref(), &content).map_err(err_to_ipc)
+pub async fn write_ssh_config_raw(
+    config_file: Option<String>,
+    content: String,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        ssh_config::write_ssh_config_raw(config_file.as_deref(), &content).map_err(err_to_ipc)
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn save_host_password(host_id: String, password: String) -> Result<(), String> {
-    keychain::save_host_password(&host_id, &password).map_err(err_to_ipc)
+pub async fn save_host_password(host_id: String, password: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        keychain::save_host_password(&host_id, &password).map_err(err_to_ipc)
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn delete_host_password(host_id: String) -> Result<(), String> {
-    keychain::delete_host_password(&host_id).map_err(err_to_ipc)
+pub async fn delete_host_password(host_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || keychain::delete_host_password(&host_id).map_err(err_to_ipc))
+        .await
+        .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn upsert_tunnel(spec: TunnelSpec) -> Result<TunnelSpec, String> {
-    vault::upsert_tunnel(spec).map_err(err_to_ipc)
+pub async fn upsert_tunnel(spec: TunnelSpec) -> Result<TunnelSpec, String> {
+    tokio::task::spawn_blocking(move || vault::upsert_tunnel(spec).map_err(err_to_ipc))
+        .await
+        .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn delete_tunnel(tunnel_id: String) -> Result<(), String> {
-    vault::delete_tunnel(&tunnel_id)
-        .map(|_| ())
-        .map_err(err_to_ipc)
+pub async fn delete_tunnel(tunnel_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        vault::delete_tunnel(&tunnel_id)
+            .map(|_| ())
+            .map_err(err_to_ipc)
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn upsert_snippet(snippet: CommandSnippet) -> Result<CommandSnippet, String> {
-    vault::upsert_snippet(snippet).map_err(err_to_ipc)
+pub async fn upsert_snippet(snippet: CommandSnippet) -> Result<CommandSnippet, String> {
+    tokio::task::spawn_blocking(move || vault::upsert_snippet(snippet).map_err(err_to_ipc))
+        .await
+        .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn delete_snippet(snippet_id: String) -> Result<(), String> {
-    vault::delete_snippet(&snippet_id)
-        .map(|_| ())
-        .map_err(err_to_ipc)
+pub async fn delete_snippet(snippet_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        vault::delete_snippet(&snippet_id)
+            .map(|_| ())
+            .map_err(err_to_ipc)
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn save_settings(settings: BastionSettings) -> Result<BastionSettings, String> {
-    vault::save_settings(settings).map_err(err_to_ipc)
+pub async fn save_settings(settings: BastionSettings) -> Result<BastionSettings, String> {
+    tokio::task::spawn_blocking(move || vault::save_settings(settings).map_err(err_to_ipc))
+        .await
+        .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
 #[tauri::command]
@@ -124,12 +173,15 @@ pub async fn connect_ssh(
     state: State<'_, AppState>,
 ) -> Result<SessionSummary, String> {
     if req.password.as_deref().unwrap_or("").is_empty() {
-        if let Some(ref hid) = req.host_id {
-            req.password = keychain::get_host_password(hid);
+        if let Some(hid) = req.host_id.clone() {
+            req.password = tokio::task::spawn_blocking(move || keychain::get_host_password(&hid))
+                .await
+                .ok()
+                .flatten();
         }
     } else if save_password_to_keychain.unwrap_or(false) {
-        if let (Some(ref hid), Some(ref pw)) = (&req.host_id, &req.password) {
-            let _ = keychain::save_host_password(hid, pw);
+        if let (Some(hid), Some(pw)) = (req.host_id.clone(), req.password.clone()) {
+            let _ = tokio::task::spawn_blocking(move || keychain::save_host_password(&hid, &pw)).await;
         }
     }
 
@@ -140,15 +192,26 @@ pub async fn connect_ssh(
         .map_err(err_to_ipc)?;
 
     // Auto-start any saved tunnels bound to this host_id with auto_start == true
-    if let Some(ref hid) = summary.host_id {
-        let v = vault::load_vault();
-        if let Ok(entry) = state.ssh.get(&summary.session_id).await {
-            for t in v.tunnels.into_iter().filter(|t| t.host_id == *hid && t.auto_start) {
-                let _ = state
-                    .ssh
-                    .tunnels
-                    .start_tunnel(summary.session_id.clone(), Arc::clone(&entry.session), t)
-                    .await;
+    if let Some(hid) = summary.host_id.clone() {
+        let auto_tunnels = tokio::task::spawn_blocking(move || {
+            vault::load_vault()
+                .tunnels
+                .into_iter()
+                .filter(|t| t.host_id == hid && t.auto_start)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+
+        if !auto_tunnels.is_empty() {
+            if let Ok(entry) = state.ssh.get(&summary.session_id).await {
+                for t in auto_tunnels {
+                    let _ = state
+                        .ssh
+                        .tunnels
+                        .start_tunnel(summary.session_id.clone(), Arc::clone(&entry.session), t)
+                        .await;
+                }
             }
         }
     }

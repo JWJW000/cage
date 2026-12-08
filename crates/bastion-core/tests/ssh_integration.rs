@@ -607,3 +607,186 @@ Host *
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn concurrent_multiplexed_channels_tunnel_cancel_sftp_recovery_and_jump_cycle_guard() {
+    let tmp = make_temp_dir("stress");
+    let sftp_root = tmp.join("sftp_root");
+    let known_hosts = tmp.join("known_hosts");
+
+    // 1. ProxyJump self-cycle must fail immediately with SafetyBlocked
+    let cycle_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: 2222,
+        username: "alice".into(),
+        proxy_jump: Some("alice@127.0.0.1:2222".into()),
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let cycle_err = match ConnectedSshSession::connect(&cycle_req).await {
+        Ok(_) => panic!("self-referencing ProxyJump must be rejected"),
+        Err(e) => e,
+    };
+    assert!(matches!(cycle_err, BastionError::SafetyBlocked(_)));
+
+    let srv = start_test_server(
+        "127.0.0.1:0",
+        TestServerConfig {
+            username: "ops".into(),
+            password: Some("stress-pass".into()),
+            authorized_keys: vec![],
+            sftp_root: sftp_root.clone(),
+            host_key: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: srv.addr.port(),
+        username: "ops".into(),
+        auth_kind: "password".into(),
+        password: Some("stress-pass".into()),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let session = Arc::new(ConnectedSshSession::connect(&req).await.unwrap());
+
+    // 2. Concurrent lock-free multiplexing: 8 parallel forwarded TCP streams + 4 execs + SFTP
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = echo_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let tunnels = TunnelManager::new();
+    let active = tunnels
+        .start_tunnel(
+            "stress-sess".into(),
+            Arc::clone(&session),
+            TunnelSpec {
+                id: "t-stress".into(),
+                name: "Stress Echo".into(),
+                host_id: "h".into(),
+                kind: "local".into(),
+                bind_host: "127.0.0.1".into(),
+                bind_port: 0,
+                target_host: "127.0.0.1".into(),
+                target_port: echo_port,
+                auto_start: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut handles = Vec::new();
+    for idx in 0..8usize {
+        let port = active.bind_port;
+        handles.push(tokio::spawn(async move {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let msg = format!("parallel-stream-{idx:02}");
+            stream.write_all(msg.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; msg.len()];
+            stream.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, msg.as_bytes());
+        }));
+    }
+    for idx in 0..4usize {
+        let s = Arc::clone(&session);
+        handles.push(tokio::spawn(async move {
+            let (code, out, _) = s.exec_command(&format!("echo job-{idx}"), 5).await.unwrap();
+            assert_eq!(code, 0);
+            assert_eq!(out.trim(), format!("job-{idx}"));
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    // 3. Stopping a tunnel immediately terminates active proxied connections
+    let mut held = TcpStream::connect(("127.0.0.1", active.bind_port))
+        .await
+        .unwrap();
+    held.write_all(b"ping").await.unwrap();
+    let mut pong = [0u8; 4];
+    held.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"ping");
+
+    tunnels.stop_tunnel("t-stress").await;
+    let mut eof_buf = [0u8; 8];
+    let read_after_stop = tokio::time::timeout(Duration::from_secs(2), held.read(&mut eof_buf))
+        .await
+        .expect("held tunnel socket should close promptly when tunnel stops");
+    assert!(matches!(read_after_stop, Ok(0) | Err(_)));
+    assert!(tunnels.list_active().await.is_empty());
+
+    // 4. Large 1.5MB SFTP upload/download + throttled progress + cache invalidation recovery
+    let big_src = tmp.join("big_1_5mb.bin");
+    let big_payload: Vec<u8> = (0..(1536 * 1024)).map(|i| ((i * 31) % 256) as u8).collect();
+    std::fs::write(&big_src, &big_payload).unwrap();
+    let mut saw_done = false;
+    let mut progress_events = 0usize;
+    sftp::upload_file(&session, &big_src, "/big.bin", "up-big".into(), |p| {
+        progress_events += 1;
+        if p.done {
+            saw_done = true;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(saw_done);
+    assert!(progress_events >= 1);
+
+    let big_dst = tmp.join("big_out.bin");
+    sftp::download_file(&session, "/big.bin", &big_dst, "down-big".into(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&big_dst).unwrap(), big_payload);
+
+    // Force SFTP cache invalidation and ensure seamless automatic re-open
+    session.invalidate_sftp().await;
+    let listing = sftp::list_dir(&session, "/").await.unwrap();
+    assert!(listing.entries.iter().any(|e| e.name == "big.bin"));
+
+    echo_task.abort();
+    session.disconnect().await.unwrap();
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn local_pty_close_all_cleans_up_multiple_shells() {
+    let pty_reg = LocalPtyRegistry::new();
+    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+
+    let s1 = pty_reg
+        .spawn_shell(80, 24, None, out_tx.clone(), exit_tx.clone())
+        .await
+        .unwrap();
+    let s2 = pty_reg
+        .spawn_shell(80, 24, None, out_tx, exit_tx)
+        .await
+        .unwrap();
+    assert_eq!(pty_reg.list().await.len(), 2);
+    assert!(pty_reg.has(&s1.session_id).await);
+    assert!(pty_reg.has(&s2.session_id).await);
+
+    pty_reg.close_all().await;
+    assert!(pty_reg.list().await.is_empty());
+}

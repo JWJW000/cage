@@ -162,7 +162,7 @@ impl SshShellSender {
 }
 
 pub struct ConnectedSshSession {
-    pub handle: Arc<Mutex<Handle<BastionClientHandler>>>,
+    pub handle: Arc<Handle<BastionClientHandler>>,
     pub remote_forwards: RemoteForwardMap,
     _jump_guard: Option<Box<ConnectedSshSession>>,
     sftp_cache: Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
@@ -332,11 +332,32 @@ impl ConnectedSshSession {
         req: &ConnectRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + '_>> {
         Box::pin(async move {
+            let mut visited = std::collections::HashSet::new();
+            Self::connect_inner(req, 0, &mut visited).await
+        })
+    }
+
+    fn connect_inner<'a>(
+        req: &'a ConnectRequest,
+        depth: usize,
+        visited: &'a mut std::collections::HashSet<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + 'a>> {
+        Box::pin(async move {
+            const MAX_JUMP_DEPTH: usize = 5;
+            if depth > MAX_JUMP_DEPTH {
+                return Err(BastionError::SafetyBlocked("跳板机嵌套层级超过上限 (5)".into()));
+            }
             let host = req.hostname.trim();
             if host.is_empty() {
                 return Err(BastionError::InvalidInput("主机地址不能为空".into()));
             }
             let port = if req.port == 0 { 22 } else { req.port };
+            let visit_key = format!("{}@{}:{}", req.username.trim(), host.to_ascii_lowercase(), port);
+            if !visited.insert(visit_key.clone()) {
+                return Err(BastionError::SafetyBlocked(format!(
+                    "检测到跳板机循环引用: {visit_key}"
+                )));
+            }
 
             let keepalive = req.keepalive_secs.clamp(5, 300);
             let cfg = Arc::new(Config {
@@ -363,26 +384,47 @@ impl ConnectedSshSession {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let (j_host, j_port, j_user, j_key) = parse_jump_spec(jump_spec, &req.username);
+                // Support comma-separated OpenSSH multi-hop ProxyJump (e.g. "hop1,hop2")
+                let hops: Vec<&str> = jump_spec
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let (immediate_hop, remaining_jumps) = match hops.split_last() {
+                    Some((last, rest)) => (
+                        *last,
+                        if rest.is_empty() {
+                            None
+                        } else {
+                            Some(rest.join(","))
+                        },
+                    ),
+                    None => (jump_spec, None),
+                };
+
+                let (j_host, j_port, j_user, j_key) = parse_jump_spec(immediate_hop, &req.username);
                 let jump_req = ConnectRequest {
                     hostname: j_host,
                     port: j_port,
                     username: j_user,
                     auth_kind: if j_key.is_some() { "key".into() } else { "auto".into() },
                     identity_file: j_key,
+                    proxy_jump: remaining_jumps,
                     keepalive_secs: keepalive,
                     host_key_policy: req.host_key_policy,
                     known_hosts_path: req.known_hosts_path.clone(),
                     ..Default::default()
                 };
-                let jump = Self::connect(&jump_req).await?;
-                let tcpip_ch = {
-                    let guard = jump.handle.lock().await;
-                    guard
-                        .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
-                        .await
-                        .map_err(|e| BastionError::Ssh(format!("通过跳板机转发失败: {e}")))?
-                };
+                let jump = Self::connect_inner(&jump_req, depth + 1, visited).await?;
+                let tcpip_ch = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    jump.handle
+                        .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0),
+                )
+                .await
+                .map_err(|_| BastionError::Ssh("跳板机建立转发通道超时".into()))?
+                .map_err(|e| BastionError::Ssh(format!("通过跳板机转发失败: {e}")))?;
+
                 let res = tokio::time::timeout(
                     Duration::from_secs(15),
                     client::connect_stream(cfg, tcpip_ch.into_stream(), handler),
@@ -415,7 +457,7 @@ impl ConnectedSshSession {
             authenticate_handle(&mut handle, req).await?;
 
             Ok(Self {
-                handle: Arc::new(Mutex::new(handle)),
+                handle: Arc::new(handle),
                 remote_forwards,
                 _jump_guard: jump_guard,
                 sftp_cache: Mutex::new(None),
@@ -432,13 +474,13 @@ impl ConnectedSshSession {
         output_tx: mpsc::UnboundedSender<TerminalOutputChunk>,
         exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
     ) -> Result<SshShellSender> {
-        let mut channel = {
-            let guard = self.handle.lock().await;
-            guard
-                .channel_open_session()
-                .await
-                .map_err(|e| BastionError::Ssh(format!("打开 SSH 会话通道失败: {e}")))?
-        };
+        let mut channel = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.handle.channel_open_session(),
+        )
+        .await
+        .map_err(|_| BastionError::Ssh("打开 SSH 会话通道超时".into()))?
+        .map_err(|e| BastionError::Ssh(format!("打开 SSH 会话通道失败: {e}")))?;
         channel
             .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
             .await
@@ -516,13 +558,11 @@ impl ConnectedSshSession {
     }
 
     pub async fn exec_command(&self, command: &str, timeout_secs: u64) -> Result<(u32, String, String)> {
-        let mut channel = {
-            let guard = self.handle.lock().await;
-            guard
-                .channel_open_session()
-                .await
-                .map_err(|e| BastionError::Ssh(format!("打开 exec 通道失败: {e}")))?
-        };
+        let dur = Duration::from_secs(timeout_secs.max(1));
+        let mut channel = tokio::time::timeout(dur, self.handle.channel_open_session())
+            .await
+            .map_err(|_| BastionError::Ssh("打开 exec 通道超时".into()))?
+            .map_err(|e| BastionError::Ssh(format!("打开 exec 通道失败: {e}")))?;
         channel
             .exec(true, command)
             .await
@@ -532,7 +572,7 @@ impl ConnectedSshSession {
         let mut stderr = Vec::new();
         let mut code = 0u32;
 
-        let res = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), async {
+        let res = tokio::time::timeout(dur, async {
             while let Some(msg) = channel.wait().await {
                 match msg {
                     ChannelMsg::Data { data } => {
@@ -567,25 +607,33 @@ impl ConnectedSshSession {
         ))
     }
 
+    pub async fn invalidate_sftp(&self) {
+        *self.sftp_cache.lock().await = None;
+    }
+
     pub async fn get_or_open_sftp(&self) -> Result<Arc<russh_sftp::client::SftpSession>> {
         let mut cache = self.sftp_cache.lock().await;
         if let Some(ref existing) = *cache {
             return Ok(Arc::clone(existing));
         }
-        let channel = {
-            let guard = self.handle.lock().await;
-            guard
-                .channel_open_session()
-                .await
-                .map_err(|e| BastionError::Sftp(format!("打开 SFTP 通道失败: {e}")))?
-        };
+        let channel = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.handle.channel_open_session(),
+        )
+        .await
+        .map_err(|_| BastionError::Sftp("打开 SFTP 通道超时".into()))?
+        .map_err(|e| BastionError::Sftp(format!("打开 SFTP 通道失败: {e}")))?;
         channel
             .request_subsystem(true, "sftp")
             .await
             .map_err(|e| BastionError::Sftp(format!("请求 SFTP 子系统失败: {e}")))?;
-        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| BastionError::Sftp(format!("初始化 SFTP 会话失败: {e}")))?;
+        let sftp = tokio::time::timeout(
+            Duration::from_secs(10),
+            russh_sftp::client::SftpSession::new(channel.into_stream()),
+        )
+        .await
+        .map_err(|_| BastionError::Sftp("初始化 SFTP 会话超时".into()))?
+        .map_err(|e| BastionError::Sftp(format!("初始化 SFTP 会话失败: {e}")))?;
         let arc = Arc::new(sftp);
         *cache = Some(Arc::clone(&arc));
         Ok(arc)
@@ -593,10 +641,11 @@ impl ConnectedSshSession {
 
     pub async fn disconnect(&self) -> Result<()> {
         *self.sftp_cache.lock().await = None;
-        let guard = self.handle.lock().await;
-        let _ = guard
-            .disconnect(Disconnect::ByApplication, "bye", "en")
-            .await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.handle.disconnect(Disconnect::ByApplication, "bye", "en"),
+        )
+        .await;
         Ok(())
     }
 }

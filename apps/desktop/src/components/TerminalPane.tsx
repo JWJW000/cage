@@ -5,7 +5,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { decodeBase64Bytes, terminalResize, terminalWrite } from "../api";
 import type { BastionSettings } from "../types";
 import { Button } from "./ui";
@@ -119,25 +119,31 @@ interface TerminalPaneProps {
   focusedSplit?: boolean;
   onFocus?: () => void;
   registerController: (sessionId: string, ctrl: TerminalController | null) => void;
-  pendingChunks: string[];
+  pendingChunks?: string[];
   onFlushedPending: (sessionId: string) => void;
 }
 
-export function TerminalPane({
+const EMPTY_CHUNKS: string[] = [];
+
+export const TerminalPane = memo(function TerminalPane({
   sessionId,
   settings,
   visible,
   focusedSplit,
   onFocus,
   registerController,
-  pendingChunks,
+  pendingChunks = EMPTY_CHUNKS,
   onFlushedPending,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
+  const webglRef = useRef<WebglAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
+  const resizeTimerRef = useRef<number | null>(null);
+  const rafFitRef = useRef<number | null>(null);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -145,6 +151,8 @@ export function TerminalPane({
   const termTheme =
     TERMINAL_THEMES[settings.terminal_theme] ??
     (settings.theme === "light" ? TERMINAL_THEMES.porcelain : TERMINAL_THEMES.graphite);
+
+  const scheduleFit = useRef<() => void>(() => {});
 
   useEffect(() => {
     const el = containerRef.current;
@@ -158,7 +166,7 @@ export function TerminalPane({
           ? settings.cursor_style
           : "bar",
       cursorBlink: true,
-      scrollback: 8000,
+      scrollback: 6000,
       allowProposedApi: true,
       macOptionIsMeta: true,
       theme: termTheme,
@@ -172,31 +180,36 @@ export function TerminalPane({
     term.loadAddon(links);
     term.open(el);
 
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        webgl.dispose();
-      });
-      term.loadAddon(webgl);
-    } catch {
-      // Automatic fallback to standard canvas/DOM renderer
-    }
-
     termRef.current = term;
     fitRef.current = fit;
     searchRef.current = search;
 
     const doFit = () => {
+      rafFitRef.current = null;
       if (!el.offsetWidth || !el.offsetHeight) return;
       try {
         fit.fit();
-        void terminalResize(sessionId, term.cols, term.rows);
+        const { cols, rows } = term;
+        if (cols === lastSizeRef.current.cols && rows === lastSizeRef.current.rows) {
+          return;
+        }
+        lastSizeRef.current = { cols, rows };
+        if (resizeTimerRef.current) window.clearTimeout(resizeTimerRef.current);
+        resizeTimerRef.current = window.setTimeout(() => {
+          resizeTimerRef.current = null;
+          void terminalResize(sessionId, cols, rows);
+        }, 60);
       } catch {
         // Ignore transient layout measurements
       }
     };
 
-    requestAnimationFrame(doFit);
+    const requestFit = () => {
+      if (rafFitRef.current !== null) return;
+      rafFitRef.current = requestAnimationFrame(doFit);
+    };
+    scheduleFit.current = requestFit;
+    requestFit();
 
     const dataDisp = term.onData((data) => {
       void terminalWrite(sessionId, data);
@@ -217,7 +230,7 @@ export function TerminalPane({
     term.attachCustomKeyEventHandler(keyHandler);
 
     const ro = new ResizeObserver(() => {
-      doFit();
+      requestFit();
     });
     ro.observe(el);
 
@@ -239,16 +252,57 @@ export function TerminalPane({
 
     return () => {
       registerController(sessionId, null);
+      if (rafFitRef.current !== null) cancelAnimationFrame(rafFitRef.current);
+      if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
       ro.disconnect();
       dataDisp.dispose();
+      try {
+        webglRef.current?.dispose();
+      } catch {
+        // Ignore
+      }
+      webglRef.current = null;
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
       searchRef.current = null;
     };
-    // Mount once per sessionId; appearance updates are applied reactively below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
+
+  // Visible-only WebGL lifecycle prevents exhausting WebKit's WebGL context limit across many tabs
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    if (visible) {
+      if (!webglRef.current) {
+        try {
+          const webgl = new WebglAddon();
+          webgl.onContextLoss(() => {
+            try {
+              webgl.dispose();
+            } catch {
+              // Ignore
+            }
+            if (webglRef.current === webgl) webglRef.current = null;
+          });
+          term.loadAddon(webgl);
+          webglRef.current = webgl;
+        } catch {
+          // Automatic fallback to standard DOM/Canvas renderer
+        }
+      }
+      scheduleFit.current();
+      requestAnimationFrame(() => termRef.current?.focus());
+    } else if (webglRef.current) {
+      try {
+        webglRef.current.dispose();
+      } catch {
+        // Ignore
+      }
+      webglRef.current = null;
+    }
+  }, [visible, sessionId]);
 
   useEffect(() => {
     const term = termRef.current;
@@ -274,16 +328,7 @@ export function TerminalPane({
       settings.cursor_style === "block" || settings.cursor_style === "underline"
         ? settings.cursor_style
         : "bar";
-    requestAnimationFrame(() => {
-      try {
-        fitRef.current?.fit();
-        if (termRef.current) {
-          void terminalResize(sessionId, termRef.current.cols, termRef.current.rows);
-        }
-      } catch {
-        // Ignore
-      }
-    });
+    scheduleFit.current();
   }, [
     sessionId,
     settings.terminal_font_size,
@@ -291,22 +336,6 @@ export function TerminalPane({
     settings.cursor_style,
     termTheme,
   ]);
-
-  useEffect(() => {
-    if (!visible) return;
-    const id = requestAnimationFrame(() => {
-      try {
-        fitRef.current?.fit();
-        if (termRef.current) {
-          void terminalResize(sessionId, termRef.current.cols, termRef.current.rows);
-          termRef.current.focus();
-        }
-      } catch {
-        // Ignore
-      }
-    });
-    return () => cancelAnimationFrame(id);
-  }, [visible, sessionId]);
 
   const runSearch = (dir: "next" | "prev") => {
     if (!searchQuery.trim()) return;
@@ -362,4 +391,4 @@ export function TerminalPane({
       <div ref={containerRef} className="xterm-mount" />
     </div>
   );
-}
+});

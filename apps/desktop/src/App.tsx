@@ -4,6 +4,7 @@ import {
   Columns2,
   FolderOpen,
   Plus,
+  RotateCw,
   Search,
   Server,
   Settings,
@@ -115,6 +116,7 @@ export function App() {
   const [errorToast, setErrorToast] = useState<string | null>(null);
 
   const controllersRef = useRef<Map<string, TerminalController>>(new Map());
+  const connectReqsRef = useRef<Map<string, ConnectRequest>>(new Map());
   const [pendingChunks, setPendingChunks] = useState<Record<string, string[]>>({});
   const toastTimerRef = useRef<number | null>(null);
 
@@ -181,10 +183,12 @@ export function App() {
         if (ctrl) {
           ctrl.writeBase64(chunk.data_b64);
         } else {
-          setPendingChunks((prev) => ({
-            ...prev,
-            [chunk.session_id]: [...(prev[chunk.session_id] ?? []), chunk.data_b64],
-          }));
+          setPendingChunks((prev) => {
+            const cur = prev[chunk.session_id] ?? [];
+            const nextList =
+              cur.length >= 256 ? [...cur.slice(cur.length - 255), chunk.data_b64] : [...cur, chunk.data_b64];
+            return { ...prev, [chunk.session_id]: nextList };
+          });
         }
       },
       (evt) => {
@@ -232,6 +236,7 @@ export function App() {
     }
     let cancelled = false;
     const poll = async () => {
+      if (document.visibilityState === "hidden") return;
       try {
         const t = await pollServerTelemetry(activeSession.session_id);
         if (!cancelled) {
@@ -252,11 +257,35 @@ export function App() {
   }, [activeSession, exitedIds]);
 
   const executeConnect = useCallback(
-    async (req: ConnectRequest, openTool?: "sftp", savePasswordToKeychain = false) => {
-      setConnectingId(req.host_id ?? "__quick__");
+    async (
+      req: ConnectRequest,
+      openTool?: "sftp",
+      savePasswordToKeychain = false,
+      replaceSessionId?: string,
+    ) => {
+      setConnectingId(req.host_id ?? replaceSessionId ?? "__quick__");
       try {
         const summary = await connectSsh(req, savePasswordToKeychain);
-        setSessions((prev) => [...prev, summary]);
+        // Save sanitized reconnect blueprint (never retain raw password/passphrase in UI memory)
+        connectReqsRef.current.set(summary.session_id, {
+          ...req,
+          password: null,
+          passphrase: null,
+        });
+        if (replaceSessionId) {
+          connectReqsRef.current.delete(replaceSessionId);
+          setExitedIds((prev) => {
+            const next = new Set(prev);
+            next.delete(replaceSessionId);
+            return next;
+          });
+          setSessions((prev) =>
+            prev.map((s) => (s.session_id === replaceSessionId ? summary : s)),
+          );
+          if (splitSecondId === replaceSessionId) setSplitSecondId(summary.session_id);
+        } else {
+          setSessions((prev) => [...prev, summary]);
+        }
         setActiveTab(summary.session_id);
         setFocusedPaneId(summary.session_id);
         if (openTool === "sftp") setRightTool("sftp");
@@ -274,7 +303,7 @@ export function App() {
         setConnectingId(null);
       }
     },
-    [notify, refreshBootstrap],
+    [notify, refreshBootstrap, splitSecondId],
   );
 
   const handleConnectHost = useCallback(
@@ -334,6 +363,7 @@ export function App() {
       } catch {
         // Ignore already closed
       }
+      connectReqsRef.current.delete(sessionId);
       setSessions((prev) => {
         const next = prev.filter((s) => s.session_id !== sessionId);
         if (activeTab === sessionId) {
@@ -343,13 +373,40 @@ export function App() {
       });
       if (splitSecondId === sessionId) setSplitSecondId(null);
       setExitedIds((prev) => {
+        if (!prev.has(sessionId)) return prev;
         const next = new Set(prev);
         next.delete(sessionId);
+        return next;
+      });
+      setTelemetryBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      setPendingChunks((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
         return next;
       });
       await refreshBootstrap();
     },
     [activeTab, splitSecondId, refreshBootstrap],
+  );
+
+  const handleReconnectSession = useCallback(
+    async (sessionId: string) => {
+      const savedReq = connectReqsRef.current.get(sessionId);
+      if (!savedReq) return;
+      try {
+        await disconnectSession(sessionId);
+      } catch {
+        // Ignore
+      }
+      await executeConnect(savedReq, undefined, false, sessionId);
+    },
+    [executeConnect],
   );
 
   const handleRunSnippet = useCallback(
@@ -594,6 +651,18 @@ export function App() {
                     <Code2 size={13} />
                     命令片段
                   </Button>
+                  {activeSession.kind === "ssh" && exitedIds.has(activeSession.session_id) && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      data-testid="reconnect-session-btn"
+                      disabled={connectingId === activeSession.session_id}
+                      onClick={() => void handleReconnectSession(activeSession.session_id)}
+                    >
+                      <RotateCw size={13} />
+                      {connectingId === activeSession.session_id ? "连接中" : "重连"}
+                    </Button>
+                  )}
                   <Button
                     variant="ghost"
                     size="sm"
@@ -643,7 +712,7 @@ export function App() {
                         focusedSplit={Boolean(splitSecondId) && focusedPaneId === s.session_id}
                         onFocus={() => setFocusedPaneId(s.session_id)}
                         registerController={registerController}
-                        pendingChunks={pendingChunks[s.session_id] ?? []}
+                        pendingChunks={pendingChunks[s.session_id]}
                         onFlushedPending={flushPending}
                       />
                     </div>

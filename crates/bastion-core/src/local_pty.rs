@@ -6,27 +6,28 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, RwLock};
 
 struct ManagedLocalPty {
     summary: SessionSummary,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    write_tx: std_mpsc::SyncSender<Vec<u8>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
 }
 
-/// Manages real native local login shells (`$SHELL`) via `portable-pty` so Bastion works
-/// immediately as a fast native terminal even before connecting to remote SSH servers.
+/// Manages real native local login shells (`$SHELL`) via `portable-pty` with non-blocking
+/// FIFO writer channels and automatic cleanup on shell exit or app shutdown.
 #[derive(Default)]
 pub struct LocalPtyRegistry {
-    sessions: RwLock<HashMap<String, Arc<ManagedLocalPty>>>,
+    sessions: Arc<RwLock<HashMap<String, Arc<ManagedLocalPty>>>>,
 }
 
 impl LocalPtyRegistry {
     pub fn new() -> Self {
         Self {
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -87,7 +88,7 @@ impl LocalPtyRegistry {
             .master
             .try_clone_reader()
             .map_err(|e| BastionError::Ssh(format!("打开本地 PTY 读取端失败: {e}")))?;
-        let writer = pair
+        let mut writer = pair
             .master
             .take_writer()
             .map_err(|e| BastionError::Ssh(format!("打开本地 PTY 写入端失败: {e}")))?;
@@ -107,24 +108,40 @@ impl LocalPtyRegistry {
             kind: "local".into(),
         };
 
+        // Dedicated bounded FIFO writer thread prevents blocking Tokio worker threads during paste bursts
+        let (write_tx, write_rx) = std_mpsc::sync_channel::<Vec<u8>>(256);
+        let short_id = &session_id[..12.min(session_id.len())];
+        std::thread::Builder::new()
+            .name(format!("bastion-pty-w-{short_id}"))
+            .spawn(move || {
+                while let Ok(bytes) = write_rx.recv() {
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(BastionError::Io)?;
+
         let entry = Arc::new(ManagedLocalPty {
             summary: summary.clone(),
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            write_tx,
             killer: Mutex::new(killer),
         });
         self.sessions.write().await.insert(session_id.clone(), entry);
 
         let sid_reader = session_id.clone();
+        let sessions_weak = Arc::downgrade(&self.sessions);
         std::thread::Builder::new()
-            .name(format!("bastion-pty-{}", &sid_reader[..12.min(sid_reader.len())]))
+            .name(format!("bastion-pty-r-{short_id}"))
             .spawn(move || {
-                let mut buf = [0u8; 8192];
+                let mut buf = [0u8; 16 * 1024];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let encoded = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
+                            let encoded =
+                                base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
                             if output_tx
                                 .send(TerminalOutputChunk {
                                     session_id: sid_reader.clone(),
@@ -142,6 +159,11 @@ impl LocalPtyRegistry {
                     Ok(status) => format!("exit {}", status.exit_code()),
                     Err(_) => "closed".into(),
                 };
+                if let Some(map_arc) = sessions_weak.upgrade() {
+                    if let Ok(mut map) = map_arc.try_write() {
+                        map.remove(&sid_reader);
+                    }
+                }
                 let _ = exit_tx.send(TerminalExitEvent {
                     session_id: sid_reader,
                     reason,
@@ -173,13 +195,20 @@ impl LocalPtyRegistry {
             .get(session_id)
             .cloned()
             .ok_or_else(|| BastionError::NotFound(format!("本地终端不存在: {session_id}")))?;
-        let mut writer = entry
-            .writer
-            .lock()
-            .map_err(|_| BastionError::Ssh("本地终端写入锁异常".into()))?;
-        writer.write_all(bytes)?;
-        writer.flush()?;
-        Ok(())
+        let tx = entry.write_tx.clone();
+        let payload = bytes.to_vec();
+        match tx.try_send(payload) {
+            Ok(()) => Ok(()),
+            Err(std_mpsc::TrySendError::Full(buf)) => {
+                tokio::task::spawn_blocking(move || tx.send(buf))
+                    .await
+                    .map_err(|_| BastionError::Ssh("本地终端写入任务中断".into()))?
+                    .map_err(|_| BastionError::Ssh("本地终端已关闭".into()))
+            }
+            Err(std_mpsc::TrySendError::Disconnected(_)) => {
+                Err(BastionError::Ssh("本地终端已关闭".into()))
+            }
+        }
     }
 
     pub async fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<()> {
@@ -212,6 +241,16 @@ impl LocalPtyRegistry {
             }
         }
         Ok(())
+    }
+
+    pub async fn close_all(&self) {
+        let entries: Vec<Arc<ManagedLocalPty>> =
+            self.sessions.write().await.drain().map(|(_, v)| v).collect();
+        for entry in entries {
+            if let Ok(mut killer) = entry.killer.lock() {
+                let _ = killer.kill();
+            }
+        }
     }
 }
 

@@ -12,3 +12,4 @@ export {
 } from "./FormControls";
 export type { SegmentOption, TextInputProps } from "./FormControls";
 export { Badge, DrawerShell, EmptyState } from "./Surface";
+export { ErrorBoundary } from "./ErrorBoundary";

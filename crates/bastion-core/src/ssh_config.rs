@@ -899,8 +899,7 @@ pub fn scan_local_ssh_keys_in(ssh_dir: &Path) -> Vec<LocalSshKeyInfo> {
         if !first_line.contains("PRIVATE KEY") {
             continue;
         }
-        let encrypted =
-            raw.contains("ENCRYPTED") || russh::keys::load_secret_key(&path, None).is_err();
+        let encrypted = is_private_key_encrypted_fast(&raw);
 
         let pub_candidate = PathBuf::from(format!("{}.pub", path.display()));
         let (pub_path, key_type, fingerprint) = if pub_candidate.is_file() {
@@ -912,23 +911,16 @@ pub fn scan_local_ssh_keys_in(ssh_dir: &Path) -> Vec<LocalSshKeyInfo> {
             let fp = parsed.map(|pk| pk.fingerprint(russh::keys::HashAlg::Sha256).to_string());
             (Some(pub_candidate.display().to_string()), kt, fp)
         } else {
-            let parsed = russh::keys::load_secret_key(&path, None).ok();
-            let kt = parsed
-                .as_ref()
-                .map(|sk| sk.algorithm().to_string())
-                .unwrap_or_else(|| {
-                    if name.contains("ed25519") {
-                        "ssh-ed25519".into()
-                    } else if name.contains("rsa") {
-                        "ssh-rsa".into()
-                    } else if name.contains("ecdsa") {
-                        "ecdsa".into()
-                    } else {
-                        "private-key".into()
-                    }
-                });
-            let fp = parsed.map(|sk| sk.fingerprint(russh::keys::HashAlg::Sha256).to_string());
-            (None, kt, fp)
+            let kt = if name.contains("ed25519") {
+                "ssh-ed25519".into()
+            } else if name.contains("rsa") {
+                "ssh-rsa".into()
+            } else if name.contains("ecdsa") {
+                "ecdsa".into()
+            } else {
+                "private-key".into()
+            };
+            (None, kt, None)
         };
 
         #[cfg(unix)]
@@ -960,4 +952,45 @@ pub fn scan_local_ssh_keys() -> Vec<LocalSshKeyInfo> {
         return Vec::new();
     };
     scan_local_ssh_keys_in(&home.join(".ssh"))
+}
+
+/// Fast zero-KDF header inspection to determine if a PEM or OpenSSH private key is encrypted.
+fn is_private_key_encrypted_fast(raw: &str) -> bool {
+    if raw.contains("ENCRYPTED") {
+        return true;
+    }
+    if raw.contains("BEGIN OPENSSH PRIVATE KEY") {
+        use base64::Engine as _;
+        let mut body = String::with_capacity(128);
+        for line in raw.lines().skip(1) {
+            let t = line.trim();
+            if t.starts_with("-----END") {
+                break;
+            }
+            body.push_str(t);
+            if body.len() >= 120 {
+                break;
+            }
+        }
+        // Align base64 prefix to multiple of 4
+        let usable = (body.len() / 4) * 4;
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&body[..usable]) {
+            // OpenSSH key magic "openssh-key-v1\0" (15 bytes) + u32 ciphername len + ciphername
+            const MAGIC: &[u8] = b"openssh-key-v1\0";
+            if decoded.starts_with(MAGIC) && decoded.len() >= MAGIC.len() + 8 {
+                let off = MAGIC.len();
+                let len = u32::from_be_bytes([
+                    decoded[off],
+                    decoded[off + 1],
+                    decoded[off + 2],
+                    decoded[off + 3],
+                ]) as usize;
+                let end = off + 4 + len;
+                if end <= decoded.len() {
+                    return &decoded[off + 4..end] != b"none";
+                }
+            }
+        }
+    }
+    false
 }

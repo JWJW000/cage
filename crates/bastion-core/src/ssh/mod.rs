@@ -222,8 +222,18 @@ impl SshSessionRegistry {
     pub async fn disconnect(&self, session_id: &str) -> crate::Result<()> {
         self.tunnels.stop_for_session(session_id).await;
         if let Some(entry) = self.sessions.write().await.remove(session_id) {
+            if let Ok(shell) = entry.shell.try_lock() {
+                shell.close();
+            }
             let _ = entry.session.disconnect().await;
         }
         Ok(())
+    }
+
+    pub async fn disconnect_all(&self) {
+        let ids: Vec<String> = self.sessions.read().await.keys().cloned().collect();
+        for id in ids {
+            let _ = self.disconnect(&id).await;
+        }
     }
 }

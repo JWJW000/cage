@@ -191,7 +191,17 @@ export function TunnelsPanel({
                   </div>
                 </div>
                 <div className="item-card-row">
-                  <span className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 12.5,
+                      color: "var(--text-secondary)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      minWidth: 0,
+                    }}
+                  >
                     {spec.kind === "dynamic"
                       ? `socks5://${spec.bind_host}:${active?.bind_port ?? spec.bind_port}`
                       : `:${active?.bind_port ?? spec.bind_port} → ${spec.target_host}:${spec.target_port}`}

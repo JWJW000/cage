@@ -26,7 +26,7 @@
         "acceptFirstMouse": true,
         "trafficLightPosition": {
           "x": 16,
-          "y": 18
+          "y": 22
         },
         "backgroundColor": "#111215"
       }

@@ -54,6 +54,8 @@ elif [ "$OS" = "Darwin" ]; then
     echo "MEM_TOTAL_MB=$((MEM_BYTES / 1048576))"
   fi
   vm_stat 2>/dev/null | awk '/page size of/{gsub(/\./,"",$8); ps=$8} /Pages active:/{gsub(/\./,"",$3); a=$3} /Pages wired down:/{gsub(/\./,"",$4); w=$4} /Pages occupied by compressor:/{gsub(/\./,"",$5); c=$5} END{if(ps>0) printf "MEM_USED_MB=%d\n", (a+w+c)*ps/1048576}'
+  NCPUS=$(sysctl -n hw.ncpu 2>/dev/null || echo 1)
+  ps -A -o %cpu 2>/dev/null | awk -v c="$NCPUS" 'NR>1{s+=$1} END{if(c>0){v=s/c; if(v>100)v=100; printf "CPU_PCT=%.1f\n", v}}'
   df -P / 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print "DISK_PCT="$5}'
 fi
 "#;

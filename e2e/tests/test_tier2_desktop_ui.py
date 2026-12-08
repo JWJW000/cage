@@ -89,7 +89,9 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("telemetry-bar").wait_for(state="visible", timeout=5000)
             page.wait_for_timeout(300)
             self.assertTrue(page.locator(".xterm").first.is_visible())
-            telemetry_text = page.get_by_test_id("telemetry-bar").inner_text()
+            telemetry_text = page.get_by_test_id("telemetry-bar").inner_text().strip()
+            self.assertFalse(telemetry_text.startswith("·"), f"Orphan leading dot: {telemetry_text}")
+            self.assertFalse(telemetry_text.endswith("·"), f"Orphan trailing dot: {telemetry_text}")
             self.assertRegex(telemetry_text, r"CPU\s+\d+\.\d+%")
             self.assertIn("ms", telemetry_text)
 
@@ -116,9 +118,21 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.wait_for_timeout(150)
             self._snap(page, "04_terminal_tunnels_dark")
 
-            # 7. Open Snippets drawer & toggle Split Pane
+            # 7. Open Snippets drawer & assert zero horizontal scrollbar overlap inside snippet cards
             page.get_by_test_id("toggle-snippets-btn").click()
             page.get_by_test_id("snippets-drawer").wait_for(state="visible")
+            page.wait_for_timeout(120)
+            snippet_overflow = page.evaluate("""() => {
+                return Array.from(document.querySelectorAll('.snippet-cmd')).map(el => ({
+                    text: el.textContent,
+                    scrollW: el.scrollWidth,
+                    clientW: el.clientWidth,
+                    height: el.getBoundingClientRect().height,
+                })).filter(x => x.scrollW > x.clientW + 2 || x.height < 28);
+            }""")
+            self.assertEqual(snippet_overflow, [], f"Snippet command box clipped/overflowed: {snippet_overflow}")
+            self._snap(page, "04b_snippets_dark")
+
             page.get_by_test_id("toggle-split-btn").click()
             page.wait_for_timeout(200)
             self.assertGreaterEqual(page.locator(".xterm").count(), 2)
@@ -141,6 +155,11 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("tab-hosts").click()
             page.wait_for_timeout(150)
             self._snap(page, "06_hosts_light")
+
+            # 10. Narrow viewport (920x640 min window size) has zero horizontal overflow
+            page.set_viewport_size({"width": 920, "height": 640})
+            page.wait_for_timeout(150)
+            self.assertFalse(self.session.has_horizontal_overflow(page))
 
             self.assertEqual(self.session.console_errors, [])
             self.assertEqual(self.session.page_errors, [])

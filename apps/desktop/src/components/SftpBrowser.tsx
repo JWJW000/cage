@@ -253,7 +253,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
                 </span>
               ))}
             </div>
-            <div style={{ padding: "8px 12px 4px", display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="drawer-subheader">
               <TextInput
                 leadingIcon={<Search size={13} />}
                 value={filter}

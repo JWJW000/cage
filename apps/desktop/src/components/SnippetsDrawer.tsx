@@ -74,7 +74,7 @@ export function SnippetsDrawer({
         </Button>
       }
       subHeader={
-        <div style={{ padding: "8px 12px 6px", display: "flex", flexDirection: "column", gap: 8 }}>
+        <div className="drawer-subheader">
           <TextInput
             leadingIcon={<Search size={13} />}
             value={query}
@@ -156,7 +156,9 @@ export function SnippetsDrawer({
               </Button>
             </div>
           </div>
-          <div className="snippet-cmd mono">{snip.command}</div>
+          <div className="snippet-cmd mono" title={snip.command}>
+            {snip.command}
+          </div>
         </div>
       ))}
     </DrawerShell>

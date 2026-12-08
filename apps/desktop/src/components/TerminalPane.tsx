@@ -152,7 +152,7 @@ export const TerminalPane = memo(function TerminalPane({
     TERMINAL_THEMES[settings.terminal_theme] ??
     (settings.theme === "light" ? TERMINAL_THEMES.porcelain : TERMINAL_THEMES.graphite);
 
-  const scheduleFit = useRef<() => void>(() => {});
+  const scheduleFit = useRef<(forceSync?: boolean) => void>(() => {});
 
   useEffect(() => {
     const el = containerRef.current;
@@ -184,13 +184,13 @@ export const TerminalPane = memo(function TerminalPane({
     fitRef.current = fit;
     searchRef.current = search;
 
-    const doFit = () => {
+    const doFit = (forceSync = false) => {
       rafFitRef.current = null;
       if (!el.offsetWidth || !el.offsetHeight) return;
       try {
         fit.fit();
         const { cols, rows } = term;
-        if (cols === lastSizeRef.current.cols && rows === lastSizeRef.current.rows) {
+        if (!forceSync && cols === lastSizeRef.current.cols && rows === lastSizeRef.current.rows) {
           return;
         }
         lastSizeRef.current = { cols, rows };
@@ -198,18 +198,28 @@ export const TerminalPane = memo(function TerminalPane({
         resizeTimerRef.current = window.setTimeout(() => {
           resizeTimerRef.current = null;
           void terminalResize(sessionId, cols, rows);
-        }, 60);
+        }, forceSync ? 0 : 40);
       } catch {
         // Ignore transient layout measurements
       }
     };
 
-    const requestFit = () => {
-      if (rafFitRef.current !== null) return;
-      rafFitRef.current = requestAnimationFrame(doFit);
+    const requestFit = (forceSync = false) => {
+      if (rafFitRef.current !== null) {
+        if (!forceSync) return;
+        cancelAnimationFrame(rafFitRef.current);
+      }
+      rafFitRef.current = requestAnimationFrame(() => doFit(forceSync));
     };
     scheduleFit.current = requestFit;
-    requestFit();
+    requestFit(true);
+
+    let fontsDisposed = false;
+    if (document.fonts && typeof document.fonts.ready?.then === "function") {
+      void document.fonts.ready.then(() => {
+        if (!fontsDisposed) requestFit(true);
+      });
+    }
 
     const dataDisp = term.onData((data) => {
       void terminalWrite(sessionId, data);
@@ -251,6 +261,7 @@ export const TerminalPane = memo(function TerminalPane({
     });
 
     return () => {
+      fontsDisposed = true;
       registerController(sessionId, null);
       if (rafFitRef.current !== null) cancelAnimationFrame(rafFitRef.current);
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
@@ -292,7 +303,7 @@ export const TerminalPane = memo(function TerminalPane({
           // Automatic fallback to standard DOM/Canvas renderer
         }
       }
-      scheduleFit.current();
+      scheduleFit.current(true);
       requestAnimationFrame(() => termRef.current?.focus());
     } else if (webglRef.current) {
       try {

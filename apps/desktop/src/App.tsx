@@ -73,6 +73,25 @@ const DEFAULT_SETTINGS: BastionSettings = {
   default_keepalive_secs: 20,
 };
 
+function estimateTerminalSize(drawerOpen: boolean): { cols: number; rows: number } {
+  const usableW = Math.max(320, window.innerWidth - (drawerOpen ? 388 : 0) - 36);
+  const usableH = Math.max(200, window.innerHeight - 130);
+  return {
+    cols: Math.max(40, Math.min(240, Math.floor(usableW / 8.2))),
+    rows: Math.max(12, Math.min(100, Math.floor(usableH / 18))),
+  };
+}
+
+function formatTelemetryLeft(t: ServerTelemetry): string {
+  const parts: string[] = [];
+  if (t.cpu_percent != null) parts.push(`CPU ${t.cpu_percent.toFixed(1)}%`);
+  if (t.mem_used_mb != null && t.mem_total_mb != null) {
+    parts.push(`内存 ${(t.mem_used_mb / 1024).toFixed(1)} / ${(t.mem_total_mb / 1024).toFixed(0)} GB`);
+  }
+  if (t.disk_used_pct != null) parts.push(`磁盘 ${t.disk_used_pct}%`);
+  return parts.join(" · ");
+}
+
 function parseQuickSpec(
   raw: string,
   defaultUser: string,
@@ -165,7 +184,8 @@ export function App() {
 
   const handleOpenLocalShell = useCallback(async () => {
     try {
-      const summary = await openLocalShell(120, 32);
+      const { cols, rows } = estimateTerminalSize(rightTool !== "none");
+      const summary = await openLocalShell(cols, rows);
       setSessions((prev) => [...prev, summary]);
       setActiveTab(summary.session_id);
       setFocusedPaneId(summary.session_id);
@@ -310,6 +330,7 @@ export function App() {
     async (host: HostProfile, openTool?: "sftp") => {
       const policy: HostKeyPolicy =
         boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
+      const { cols, rows } = estimateTerminalSize(openTool === "sftp" || rightTool !== "none");
       const req: ConnectRequest = {
         host_id: host.source === "vault" ? host.id : null,
         name: host.name,
@@ -320,14 +341,14 @@ export function App() {
         identity_file: host.identity_file ?? null,
         proxy_jump: host.proxy_jump ?? null,
         keepalive_secs: host.keepalive_secs || boot?.settings.default_keepalive_secs || 20,
-        cols: 120,
-        rows: 32,
+        cols,
+        rows,
         startup_command: host.startup_command ?? null,
         host_key_policy: policy,
       };
       await executeConnect(req, openTool);
     },
-    [boot?.settings, executeConnect],
+    [boot?.settings, executeConnect, rightTool],
   );
 
   const handleQuickConnect = useCallback(
@@ -341,19 +362,20 @@ export function App() {
       const parsed = parseQuickSpec(spec, boot?.default_user ?? "root");
       const policy: HostKeyPolicy =
         boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
+      const { cols, rows } = estimateTerminalSize(rightTool !== "none");
       const req: ConnectRequest = {
         hostname: parsed.hostname,
         port: parsed.port,
         username: parsed.username,
         auth_kind: "auto",
         keepalive_secs: boot?.settings.default_keepalive_secs || 20,
-        cols: 120,
-        rows: 32,
+        cols,
+        rows,
         host_key_policy: policy,
       };
       await executeConnect(req);
     },
-    [boot, executeConnect, handleConnectHost],
+    [boot, executeConnect, handleConnectHost, rightTool],
   );
 
   const handleCloseSession = useCallback(
@@ -523,6 +545,7 @@ export function App() {
           >
             <Plus size={14} />
           </Button>
+          <div className="titlebar-drag-spacer" data-tauri-drag-region />
         </div>
 
         <div className="titlebar-actions">
@@ -755,15 +778,7 @@ export function App() {
 
             {activeSession && activeSession.kind === "ssh" && currentTelemetry?.available && (
               <footer className="telemetry-bar mono" data-testid="telemetry-bar">
-                <span>
-                  {currentTelemetry.cpu_percent != null &&
-                    `CPU ${currentTelemetry.cpu_percent.toFixed(1)}%`}
-                  {currentTelemetry.mem_used_mb != null &&
-                    currentTelemetry.mem_total_mb != null &&
-                    ` · 内存 ${(currentTelemetry.mem_used_mb / 1024).toFixed(1)} / ${(currentTelemetry.mem_total_mb / 1024).toFixed(0)} GB`}
-                  {currentTelemetry.disk_used_pct != null &&
-                    ` · 磁盘 ${currentTelemetry.disk_used_pct}%`}
-                </span>
+                <span>{formatTelemetryLeft(currentTelemetry)}</span>
                 <span>
                   {currentTelemetry.rtt_ms} ms
                   {sessionTunnelCount > 0 ? ` · ${sessionTunnelCount} 隧道` : ""}

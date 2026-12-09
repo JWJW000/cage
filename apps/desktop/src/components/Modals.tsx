@@ -1297,11 +1297,11 @@ export function SettingsModal({
     customFontMode || (monoFonts.length > 0 && Boolean(draft.terminal_font_family) && !matchedFontOption);
 
   const lineHeightBucket =
-    (draft.terminal_line_height ?? 1.38) <= 1.25
+    (draft.terminal_line_height ?? 1.32) <= 1.25
       ? "1.2"
-      : (draft.terminal_line_height ?? 1.38) >= 1.5
+      : (draft.terminal_line_height ?? 1.32) >= 1.48
         ? "1.55"
-        : "1.38";
+        : "1.32";
 
   const updatePct =
     updateProgress && updateProgress.total_bytes && updateProgress.total_bytes > 0
@@ -1412,10 +1412,11 @@ export function SettingsModal({
                   value={draft.theme === "light" ? "light" : "dark"}
                   onChange={(theme) => {
                     const terminal_theme =
-                      theme === "light" && draft.terminal_theme === "graphite"
+                      theme === "light" &&
+                      (draft.terminal_theme === "tokyo-night" || draft.terminal_theme === "graphite")
                         ? "porcelain"
                         : theme === "dark" && draft.terminal_theme === "porcelain"
-                          ? "graphite"
+                          ? "tokyo-night"
                           : draft.terminal_theme;
                     apply({ theme, terminal_theme });
                   }}
@@ -1430,9 +1431,17 @@ export function SettingsModal({
                 <div className="theme-swatch-grid">
                   {[
                     {
+                      value: "tokyo-night",
+                      label: "Tokyo Night",
+                      bg: "#1a1b26",
+                      fg: "#c0caf5",
+                      accent: "#9ece6a",
+                      blue: "#7aa2f7",
+                    },
+                    {
                       value: "graphite",
                       label: "Graphite",
-                      bg: "#0c0c0e",
+                      bg: "#0a0b0e",
                       fg: "#eceef2",
                       accent: "#30d158",
                       blue: "#409cff",
@@ -1444,14 +1453,6 @@ export function SettingsModal({
                       fg: "#141416",
                       accent: "#15803d",
                       blue: "#2563eb",
-                    },
-                    {
-                      value: "tokyo-night",
-                      label: "Tokyo Night",
-                      bg: "#131622",
-                      fg: "#c0caf5",
-                      accent: "#9ece6a",
-                      blue: "#7aa2f7",
                     },
                     {
                       value: "nord",
@@ -1531,7 +1532,7 @@ export function SettingsModal({
                     onChange={(v) => apply({ terminal_line_height: Number(v) })}
                     options={[
                       { value: "1.2", label: "紧凑" },
-                      { value: "1.38", label: "标准" },
+                      { value: "1.32", label: "标准" },
                       { value: "1.55", label: "宽松" },
                     ]}
                   />

@@ -1,33 +1,35 @@
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg-canvas: #0a0b0e;
-  --bg-chrome: #13141a;
-  --bg-sidebar: #101116;
-  --bg-surface: #17181f;
-  --bg-elevated: #21232c;
-  --bg-input: #0c0d11;
-  --bg-hover: rgba(255, 255, 255, 0.052);
-  --bg-active: rgba(255, 255, 255, 0.095);
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --inset-well: inset 0 1px 2px rgba(0, 0, 0, 0.28);
-  --text-primary: #f0f2f6;
-  --text-secondary: #959ba8;
-  --text-muted: #636978;
-  --accent: #0a84ff;
-  --accent-hover: #2d95ff;
-  --accent-soft: rgba(10, 132, 255, 0.15);
-  --ring: rgba(10, 132, 255, 0.36);
-  --green: #30d158;
-  --green-soft: rgba(48, 209, 88, 0.14);
-  --amber: #ff9f0a;
-  --red: #ff453a;
-  --red-hover: #ff6259;
-  --red-soft: rgba(255, 69, 58, 0.14);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.34);
-  --shadow-modal: 0 28px 72px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --bg-canvas: #1a1b26;
+  --bg-chrome: #16161e;
+  --bg-sidebar: #16161e;
+  --bg-surface: #1f2335;
+  --bg-elevated: #24283b;
+  --bg-input: #15161e;
+  --bg-hover: rgba(192, 202, 245, 0.06);
+  --bg-active: rgba(122, 162, 247, 0.14);
+  --border: rgba(192, 202, 245, 0.085);
+  --border-strong: rgba(192, 202, 245, 0.16);
+  --specular: inset 0 1px 0 rgba(192, 202, 245, 0.075);
+  --inset-well: inset 0 1px 2px rgba(0, 0, 0, 0.32);
+  --text-primary: #c0caf5;
+  --text-secondary: #a9b1d6;
+  --text-muted: #565f89;
+  --accent: #7aa2f7;
+  --accent-hover: #89b4fa;
+  --accent-fg: #15161e;
+  --accent-soft: rgba(122, 162, 247, 0.16);
+  --ring: rgba(122, 162, 247, 0.36);
+  --green: #9ece6a;
+  --green-soft: rgba(158, 206, 106, 0.15);
+  --amber: #e0af68;
+  --red: #f7768e;
+  --red-hover: #ff899d;
+  --red-fg: #15161e;
+  --red-soft: rgba(247, 118, 142, 0.16);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.36);
+  --shadow-modal: 0 28px 72px rgba(10, 11, 18, 0.72), 0 0 0 1px rgba(192, 202, 245, 0.1);
 }
 
 [data-theme="light"] {
@@ -49,6 +51,7 @@
   --text-muted: #8a8e99;
   --accent: #007aff;
   --accent-hover: #0066d6;
+  --accent-fg: #ffffff;
   --accent-soft: rgba(0, 122, 255, 0.1);
   --ring: rgba(0, 122, 255, 0.28);
   --green: #28a745;
@@ -56,6 +59,7 @@
   --amber: #d97706;
   --red: #dc2626;
   --red-hover: #b91c1c;
+  --red-fg: #ffffff;
   --red-soft: rgba(220, 38, 38, 0.1);
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
   --shadow-modal: 0 24px 62px rgba(0, 0, 0, 0.17), 0 0 0 1px rgba(0, 0, 0, 0.065);
@@ -102,8 +106,8 @@ svg.lucide {
 }
 
 .mono {
-  font-family: ui-monospace, "SF Mono", "JetBrainsMono Nerd Font", "JetBrains Mono", Menlo,
-    monospace;
+  font-family: "JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", "JetBrains Mono",
+    ui-monospace, "SF Mono", Menlo, monospace;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
 }
@@ -186,8 +190,9 @@ svg.lucide {
 
 .ui-btn-primary {
   background: var(--accent);
-  color: #ffffff;
-  border-color: rgba(255, 255, 255, 0.08);
+  color: var(--accent-fg);
+  font-weight: 600;
+  border-color: rgba(255, 255, 255, 0.1);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), var(--shadow-sm);
 }
 
@@ -227,7 +232,8 @@ svg.lucide {
 
 .ui-btn-danger {
   background: var(--red);
-  color: #ffffff;
+  color: var(--red-fg);
+  font-weight: 600;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), var(--shadow-sm);
 }
 
@@ -1539,9 +1545,9 @@ svg.lucide {
 }
 
 .broadcast-strip {
-  background: rgba(255, 159, 10, 0.11);
-  border-bottom-color: rgba(255, 159, 10, 0.24);
-  color: #f59e0b;
+  background: rgba(224, 175, 104, 0.12);
+  border-bottom-color: rgba(224, 175, 104, 0.28);
+  color: var(--amber);
 }
 
 :root[data-theme="light"] .broadcast-strip {
@@ -1852,7 +1858,7 @@ svg.lucide {
 }
 
 .item-card.is-running {
-  border-color: rgba(48, 209, 88, 0.28);
+  border-color: rgba(158, 206, 106, 0.32);
 }
 
 .card-hover-action {
@@ -2292,7 +2298,7 @@ svg.lucide {
 
 .ctx-menu-item:hover:not(:disabled) {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--accent-fg);
 }
 
 .ctx-menu-item.danger {
@@ -2301,11 +2307,12 @@ svg.lucide {
 
 .ctx-menu-item.danger:hover:not(:disabled) {
   background: var(--red);
-  color: #ffffff;
+  color: var(--red-fg);
 }
 
 .ctx-menu-item:hover:not(:disabled) .ctx-menu-kbd {
-  color: rgba(255, 255, 255, 0.8);
+  color: var(--accent-fg);
+  opacity: 0.78;
 }
 
 .ctx-menu-item:disabled {

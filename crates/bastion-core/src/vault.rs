@@ -117,7 +117,7 @@ impl Default for CommandSnippet {
 }
 
 fn default_line_height() -> f32 {
-    1.38
+    1.32
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,12 +150,12 @@ impl Default for BastionSettings {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
-            terminal_theme: "graphite".into(),
-            font_family: "\"JetBrainsMono Nerd Font\", \"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, monospace".into(),
+            terminal_theme: "tokyo-night".into(),
+            font_family: "\"JetBrainsMono Nerd Font Mono\", \"JetBrainsMono Nerd Font\", \"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, monospace".into(),
             font_size: 14,
-            terminal_line_height: 1.38,
-            cursor_style: "bar".into(),
-            cursor_blink: true,
+            terminal_line_height: 1.32,
+            cursor_style: "block".into(),
+            cursor_blink: false,
             scrollback_lines: 10_000,
             default_shell: std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()),
             keepalive_secs: 20,

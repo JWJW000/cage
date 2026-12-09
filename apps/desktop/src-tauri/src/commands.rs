@@ -645,6 +645,11 @@ pub async fn list_mono_fonts() -> Result<Vec<MonoFontOption>, String> {
 
         let candidates: &[(&str, &str, &str)] = &[
             (
+                "jetbrainsmononerdfontmono",
+                "JetBrainsMono Nerd Font Mono",
+                "\"JetBrainsMono Nerd Font Mono\", \"JetBrainsMono Nerd Font\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
                 "jetbrainsmononerdfont",
                 "JetBrainsMono Nerd Font",
                 "\"JetBrainsMono Nerd Font\", ui-monospace, \"SF Mono\", Menlo, monospace",

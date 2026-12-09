@@ -90,11 +90,13 @@ function isCleanExitReason(reason: string): boolean {
 
 const DEFAULT_SETTINGS: BastionSettings = {
   theme: "dark",
-  terminal_theme: "graphite",
+  terminal_theme: "tokyo-night",
   terminal_font_size: 14,
   terminal_font_family:
-    '"JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace',
-  cursor_style: "bar",
+    '"JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace',
+  terminal_line_height: 1.32,
+  cursor_style: "block",
+  cursor_blink: false,
   strict_host_key: true,
   default_keepalive_secs: 20,
 };

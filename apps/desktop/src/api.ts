@@ -408,6 +408,11 @@ export async function listMonoFonts(): Promise<MonoFontOption[]> {
   if (!isTauriRuntime()) {
     return [
       {
+        label: "JetBrainsMono Nerd Font Mono",
+        value:
+          '"JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", ui-monospace, "SF Mono", Menlo, monospace',
+      },
+      {
         label: "JetBrainsMono Nerd Font",
         value: '"JetBrainsMono Nerd Font", ui-monospace, "SF Mono", Menlo, monospace',
       },

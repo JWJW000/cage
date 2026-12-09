@@ -11,14 +11,15 @@ import type { BastionSettings } from "../types";
 import { Button } from "./ui";
 
 const DEFAULT_MONO_STACK =
-  '"JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace';
+  '"JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace';
 
 function resolveTerminalFontFamily(raw?: string | null): string {
   const trimmed = (raw ?? "").trim();
   if (
     !trimmed ||
     trimmed === "SF Mono, Menlo, Monaco, monospace" ||
-    trimmed === "JetBrains Mono, SF Mono, Menlo, monospace"
+    trimmed === "JetBrains Mono, SF Mono, Menlo, monospace" ||
+    trimmed === '"JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace'
   ) {
     return DEFAULT_MONO_STACK;
   }
@@ -76,11 +77,12 @@ export const TERMINAL_THEMES: Record<string, ITheme> = {
     brightWhite: "#ffffff",
   },
   "tokyo-night": {
-    background: "#131622",
+    background: "#1a1b26",
     foreground: "#c0caf5",
-    cursor: "#7aa2f7",
-    cursorAccent: "#131622",
-    selectionBackground: "rgba(122, 162, 247, 0.28)",
+    cursor: "#c0caf5",
+    cursorAccent: "#1a1b26",
+    selectionBackground: "#283464",
+    selectionForeground: "#c0caf5",
     black: "#15161e",
     red: "#f7768e",
     green: "#9ece6a",
@@ -187,7 +189,7 @@ export const TerminalPane = memo(function TerminalPane({
 
   const termTheme =
     TERMINAL_THEMES[settings.terminal_theme] ??
-    (settings.theme === "light" ? TERMINAL_THEMES.porcelain : TERMINAL_THEMES.graphite);
+    (settings.theme === "light" ? TERMINAL_THEMES.porcelain : TERMINAL_THEMES["tokyo-night"]);
 
   const scheduleFit = useRef<(forceSync?: boolean) => void>(() => {});
 
@@ -200,13 +202,13 @@ export const TerminalPane = memo(function TerminalPane({
       fontFamily: resolveTerminalFontFamily(settings.terminal_font_family),
       fontWeight: "400",
       fontWeightBold: "600",
-      lineHeight: settings.terminal_line_height || 1.38,
+      lineHeight: settings.terminal_line_height || 1.32,
       letterSpacing: 0,
       cursorStyle:
         settings.cursor_style === "block" || settings.cursor_style === "underline"
           ? settings.cursor_style
           : "bar",
-      cursorBlink: true,
+      cursorBlink: settings.cursor_blink ?? false,
       scrollback: 6000,
       smoothScrollDuration: 0,
       scrollOnUserInput: true,
@@ -469,11 +471,12 @@ export const TerminalPane = memo(function TerminalPane({
     term.options.theme = termTheme;
     term.options.fontSize = settings.terminal_font_size || 14;
     term.options.fontFamily = resolveTerminalFontFamily(settings.terminal_font_family);
-    term.options.lineHeight = settings.terminal_line_height || 1.38;
+    term.options.lineHeight = settings.terminal_line_height || 1.32;
     term.options.cursorStyle =
       settings.cursor_style === "block" || settings.cursor_style === "underline"
         ? settings.cursor_style
         : "bar";
+    term.options.cursorBlink = settings.cursor_blink ?? false;
     scheduleFit.current();
   }, [
     sessionId,
@@ -481,6 +484,7 @@ export const TerminalPane = memo(function TerminalPane({
     settings.terminal_font_family,
     settings.terminal_line_height,
     settings.cursor_style,
+    settings.cursor_blink,
     termTheme,
   ]);
 

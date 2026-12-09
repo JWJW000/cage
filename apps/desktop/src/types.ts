@@ -91,6 +91,7 @@ export interface BastionSettings {
   terminal_font_family: string;
   terminal_line_height?: number;
   cursor_style: "bar" | "block" | "underline" | string;
+  cursor_blink?: boolean;
   strict_host_key: boolean;
   default_keepalive_secs: number;
   auto_check_updates?: boolean;

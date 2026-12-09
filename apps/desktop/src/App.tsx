@@ -1,8 +1,10 @@
 import {
+  AlertCircle,
   ArrowLeftRight,
   Code2,
   Columns2,
   FolderOpen,
+  Loader2,
   Plus,
   Radio,
   RotateCw,
@@ -23,6 +25,7 @@ import {
   getAppVersion,
   getBootstrap,
   installPendingUpdate,
+  isTauriRuntime,
   listActiveTunnels,
   openLocalShell,
   pollServerTelemetry,
@@ -68,9 +71,26 @@ type RightTool = "none" | "sftp" | "tunnels" | "snippets";
 
 interface PendingConnectFlow {
   req: ConnectRequest;
+  hostKey?: string;
+  pendingId?: string;
   openTool?: "sftp";
   replaceSessionId?: string;
   error: StructuredIpcError;
+}
+
+interface PendingConnection {
+  id: string;
+  hostKey: string;
+  label: string;
+  username: string;
+  hostname: string;
+  port: number;
+  proxyJump?: string | null;
+  startedAt: number;
+  req: ConnectRequest;
+  openTool?: "sftp";
+  status: "connecting" | "error";
+  errorMessage?: string;
 }
 
 interface ReconnectState {
@@ -160,6 +180,8 @@ export function App() {
   const [telemetryBySession, setTelemetryBySession] = useState<Record<string, ServerTelemetry>>({});
   const [sftpProgress, setSftpProgress] = useState<SftpTransferProgress | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
+  const [pendingConnects, setPendingConnects] = useState<PendingConnection[]>([]);
+  const [connectClock, setConnectClock] = useState(() => Date.now());
 
   const [hostModalOpen, setHostModalOpen] = useState(false);
   const [hostModalTarget, setHostModalTarget] = useState<"vault" | "ssh_config">("vault");
@@ -181,6 +203,9 @@ export function App() {
 
   const controllersRef = useRef<Map<string, TerminalController>>(new Map());
   const connectReqsRef = useRef<Map<string, ConnectRequest>>(new Map());
+  const pendingConnectsRef = useRef<PendingConnection[]>([]);
+  pendingConnectsRef.current = pendingConnects;
+  const cancelledPendingIdsRef = useRef<Set<string>>(new Set());
   const closingIdsRef = useRef<Set<string>>(new Set());
   const reconnectRef = useRef<Record<string, ReconnectState>>({});
   reconnectRef.current = reconnectBySession;
@@ -370,6 +395,23 @@ export function App() {
     [sessions, activeTab],
   );
 
+  const activePending = useMemo(
+    () => pendingConnects.find((p) => p.id === activeTab) ?? null,
+    [pendingConnects, activeTab],
+  );
+
+  const hasConnectingPending = useMemo(
+    () => pendingConnects.some((p) => p.status === "connecting"),
+    [pendingConnects],
+  );
+
+  useEffect(() => {
+    if (!hasConnectingPending) return;
+    setConnectClock(Date.now());
+    const timer = window.setInterval(() => setConnectClock(Date.now()), 200);
+    return () => window.clearInterval(timer);
+  }, [hasConnectingPending]);
+
   useEffect(() => {
     if (!activeSession || activeSession.kind !== "ssh" || exitedIds.has(activeSession.session_id)) {
       return;
@@ -378,7 +420,7 @@ export function App() {
     const poll = async (force = false) => {
       if (document.visibilityState === "hidden") return;
       // Avoid running background SSH exec telemetry probes right while the user is typing or Tab-completing
-      if (!force && Date.now() - lastUserInputAtRef.current < 1500) return;
+      if (!force && Date.now() - lastUserInputAtRef.current < 2500) return;
       try {
         const t = await pollServerTelemetry(activeSession.session_id);
         if (!cancelled) {
@@ -390,13 +432,38 @@ export function App() {
         // Ignore transient probe errors
       }
     };
-    void poll(true);
-    const timer = window.setInterval(() => void poll(false), 6000);
+    const initialDelayMs = isTauriRuntime() ? 900 : 120;
+    const firstTimer = window.setTimeout(() => void poll(true), initialDelayMs);
+    const timer = window.setInterval(() => void poll(false), 10_000);
     return () => {
       cancelled = true;
+      window.clearTimeout(firstTimer);
       window.clearInterval(timer);
     };
   }, [activeSession, exitedIds]);
+
+  const removePendingConnect = useCallback(
+    (pendingId: string, fallbackTab?: string) => {
+      const next = pendingConnectsRef.current.filter((p) => p.id !== pendingId);
+      pendingConnectsRef.current = next;
+      setPendingConnects(next);
+      setActiveTab((cur) => {
+        if (cur !== pendingId) return cur;
+        if (fallbackTab) return fallbackTab;
+        if (next.length > 0) return next[next.length - 1].id;
+        return sessions.length > 0 ? sessions[sessions.length - 1].session_id : "hosts";
+      });
+    },
+    [sessions],
+  );
+
+  const handleCancelPendingConnect = useCallback(
+    (pendingId: string) => {
+      cancelledPendingIdsRef.current.add(pendingId);
+      removePendingConnect(pendingId, "hosts");
+    },
+    [removePendingConnect],
+  );
 
   const executeConnect = useCallback(
     async (
@@ -404,16 +471,74 @@ export function App() {
       openTool?: "sftp",
       savePasswordToKeychain = false,
       replaceSessionId?: string,
+      hostKeyOverride?: string,
+      reusePendingId?: string,
     ) => {
-      setConnectingId(req.host_id ?? replaceSessionId ?? "__quick__");
+      const hostKey =
+        hostKeyOverride ??
+        req.host_id ??
+        (req.name ? `sshcfg:${req.name}` : `quick:${req.username}@${req.hostname}:${req.port}`);
+
+      let pendingId: string | undefined;
+      if (!replaceSessionId) {
+        if (!reusePendingId) {
+          const dup = pendingConnectsRef.current.find(
+            (p) => p.hostKey === hostKey && p.status === "connecting",
+          );
+          if (dup) {
+            setActiveTab(dup.id);
+            return;
+          }
+        }
+        pendingId = reusePendingId ?? `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        cancelledPendingIdsRef.current.delete(pendingId);
+        const item: PendingConnection = {
+          id: pendingId,
+          hostKey,
+          label: req.name?.trim() || `${req.username}@${req.hostname}`,
+          username: req.username,
+          hostname: req.hostname,
+          port: req.port,
+          proxyJump: req.proxy_jump ?? null,
+          startedAt: Date.now(),
+          req: { ...req, password: null, passphrase: null },
+          openTool,
+          status: "connecting",
+        };
+        const nextList = reusePendingId
+          ? pendingConnectsRef.current.some((p) => p.id === reusePendingId)
+            ? pendingConnectsRef.current.map((p) => (p.id === reusePendingId ? item : p))
+            : [...pendingConnectsRef.current, item]
+          : [...pendingConnectsRef.current, item];
+        pendingConnectsRef.current = nextList;
+        setPendingConnects(nextList);
+        setActiveTab(pendingId);
+      } else {
+        setConnectingId(replaceSessionId);
+      }
+
       try {
         const summary = await connectSsh(req, savePasswordToKeychain);
+
+        if (pendingId && cancelledPendingIdsRef.current.has(pendingId)) {
+          cancelledPendingIdsRef.current.delete(pendingId);
+          void disconnectSession(summary.session_id).catch(() => {});
+          return;
+        }
+
         // Save sanitized reconnect blueprint (never retain raw password/passphrase in UI memory)
         connectReqsRef.current.set(summary.session_id, {
           ...req,
           password: null,
           passphrase: null,
         });
+
+        if (pendingId) {
+          const remaining = pendingConnectsRef.current.filter((p) => p.id !== pendingId);
+          pendingConnectsRef.current = remaining;
+          setPendingConnects(remaining);
+        }
+
         if (replaceSessionId) {
           connectReqsRef.current.delete(replaceSessionId);
           setReconnectBySession((prev) => {
@@ -435,22 +560,34 @@ export function App() {
           setSplitSecondId((cur) => (cur === replaceSessionId ? summary.session_id : cur));
         } else {
           setSessions((prev) => [...prev, summary]);
-          setActiveTab(summary.session_id);
+          setActiveTab((cur) => (cur === pendingId || cur === "hosts" ? summary.session_id : cur));
           setFocusedPaneId(summary.session_id);
         }
         if (openTool === "sftp") setRightTool("sftp");
-        await refreshBootstrap();
+        void refreshBootstrap();
       } catch (rawErr) {
+        if (pendingId && cancelledPendingIdsRef.current.has(pendingId)) {
+          cancelledPendingIdsRef.current.delete(pendingId);
+          return;
+        }
         const err = parseIpcError(rawErr);
         if (err.code === "HOST_KEY_UNKNOWN" || err.code === "HOST_KEY_MISMATCH") {
-          setHostKeyFlow({ req, openTool, replaceSessionId, error: err });
+          setHostKeyFlow({ req, hostKey, pendingId, openTool, replaceSessionId, error: err });
         } else if (err.code === "AUTH_FAILED") {
-          setAuthFlow({ req, openTool, replaceSessionId, error: err });
+          setAuthFlow({ req, hostKey, pendingId, openTool, replaceSessionId, error: err });
+        } else if (pendingId) {
+          const updated = pendingConnectsRef.current.map((p) =>
+            p.id === pendingId ? { ...p, status: "error" as const, errorMessage: err.message } : p,
+          );
+          pendingConnectsRef.current = updated;
+          setPendingConnects(updated);
         } else {
           notify(err.message, true);
         }
       } finally {
-        setConnectingId(null);
+        if (replaceSessionId) {
+          setConnectingId(null);
+        }
       }
     },
     [notify, refreshBootstrap],
@@ -487,12 +624,13 @@ export function App() {
       if (host.auth_kind === "password" && !host.has_saved_password && !transientPassword) {
         setAuthFlow({
           req,
+          hostKey: host.id,
           openTool,
           error: { code: "AUTH_FAILED", message: "请输入登录密码" },
         });
         return;
       }
-      await executeConnect(req, openTool);
+      await executeConnect(req, openTool, false, undefined, host.id);
     },
     [boot?.settings, executeConnect, rightTool],
   );
@@ -519,7 +657,7 @@ export function App() {
         rows,
         host_key_policy: policy,
       };
-      await executeConnect(req);
+      await executeConnect(req, undefined, false, undefined, `__quick__:${parsed.username}@${parsed.hostname}:${parsed.port}`);
     },
     [boot, executeConnect, handleConnectHost, rightTool],
   );
@@ -789,7 +927,11 @@ export function App() {
         void handleOpenLocalShell();
       } else if (k === "w" && activeTab !== "hosts") {
         ev.preventDefault();
-        void handleCloseSession(activeTab);
+        if (activeTab.startsWith("pending-")) {
+          handleCancelPendingConnect(activeTab);
+        } else {
+          void handleCloseSession(activeTab);
+        }
       } else if (k === "d" && activeTab !== "hosts") {
         ev.preventDefault();
         void handleToggleSplit();
@@ -835,6 +977,7 @@ export function App() {
     boot?.settings,
     deletingHost,
     focusActiveTerminal,
+    handleCancelPendingConnect,
     handleCloseSession,
     handleOpenLocalShell,
     handleSaveSettings,
@@ -853,7 +996,9 @@ export function App() {
       onOpenSettings: () => setSettingsOpen(true),
       onOpenPalette: () => setPaletteOpen(true),
       onCloseActiveTab: () => {
-        if (activeTab !== "hosts") void handleCloseSession(activeTab);
+        if (activeTab === "hosts") return;
+        if (activeTab.startsWith("pending-")) handleCancelPendingConnect(activeTab);
+        else void handleCloseSession(activeTab);
       },
       onCheckUpdates: () => {
         setSettingsOpen(true);
@@ -873,7 +1018,14 @@ export function App() {
     return () => {
       cleanup?.();
     };
-  }, [activeTab, boot?.settings, handleCheckUpdates, handleCloseSession, handleSaveSettings]);
+  }, [
+    activeTab,
+    boot?.settings,
+    handleCancelPendingConnect,
+    handleCheckUpdates,
+    handleCloseSession,
+    handleSaveSettings,
+  ]);
 
   const handleConfirmDeleteHost = useCallback(async () => {
     if (!deletingHost) return;
@@ -903,6 +1055,19 @@ export function App() {
     }
     return ids;
   }, [sessions, exitedIds]);
+
+  const connectingHostIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const p of pendingConnects) {
+      if (p.status === "connecting") ids.add(p.hostKey);
+    }
+    return ids;
+  }, [pendingConnects]);
+
+  const quickConnecting = useMemo(
+    () => pendingConnects.some((p) => p.status === "connecting" && p.hostKey.startsWith("__quick__:")),
+    [pendingConnects],
+  );
 
   const startDrawerResize = useCallback(
     (ev: React.MouseEvent) => {
@@ -1000,6 +1165,40 @@ export function App() {
             );
           })}
 
+          {pendingConnects.map((p) => {
+            const isActive = activeTab === p.id;
+            return (
+              <div
+                key={p.id}
+                role="tab"
+                tabIndex={0}
+                className={`tab-btn${isActive ? " active" : ""}`}
+                data-testid={`tab-pending-${p.id}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setActiveTab(p.id)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") setActiveTab(p.id);
+                }}
+              >
+                <span
+                  className={`tab-dot ${p.status === "error" ? "error" : "connecting"}`}
+                />
+                <span className="tab-label">{p.label}</span>
+                <button
+                  type="button"
+                  className="tab-close"
+                  title={p.status === "connecting" ? "取消连接" : "关闭"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCancelPendingConnect(p.id);
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            );
+          })}
+
           <Button
             variant="ghost"
             size="icon"
@@ -1046,7 +1245,8 @@ export function App() {
             vaultHosts={boot?.vault_hosts ?? []}
             sshConfigHosts={boot?.ssh_config_hosts ?? []}
             activeHostIds={activeHostIds}
-            connectingId={connectingId}
+            connectingHostIds={connectingHostIds}
+            quickConnecting={quickConnecting}
             onQuickConnect={handleQuickConnect}
             onConnectHost={handleConnectHost}
             onOpenLocalShell={handleOpenLocalShell}
@@ -1065,10 +1265,94 @@ export function App() {
           />
         )}
 
+        {activePending && (
+          <div className="connect-stage" data-testid="connect-stage">
+            <div className="connect-card">
+              <div className={`connect-icon-ring${activePending.status === "error" ? " is-error" : ""}`}>
+                {activePending.status === "error" ? (
+                  <AlertCircle size={22} />
+                ) : (
+                  <Loader2 size={22} className="ui-spin" />
+                )}
+              </div>
+
+              <div className="connect-card-title">{activePending.label}</div>
+              {(() => {
+                const endpoint = `${activePending.username}@${activePending.hostname}${
+                  activePending.port !== 22 ? `:${activePending.port}` : ""
+                }`;
+                if (endpoint === activePending.label && !activePending.proxyJump) return null;
+                return (
+                  <div className="connect-card-endpoint mono">
+                    {endpoint !== activePending.label ? endpoint : ""}
+                    {activePending.proxyJump
+                      ? `${endpoint !== activePending.label ? " · " : ""}↳ ${activePending.proxyJump}`
+                      : ""}
+                  </div>
+                );
+              })()}
+
+              {activePending.status === "connecting" ? (
+                <>
+                  <div className="connect-progress-track">
+                    <div className="connect-progress-bar" />
+                  </div>
+                  <div className="connect-card-status mono">
+                    正在连接
+                    {connectClock - activePending.startedAt >= 800
+                      ? ` · ${((connectClock - activePending.startedAt) / 1000).toFixed(1)}s`
+                      : ""}
+                  </div>
+                  <div className="connect-card-actions">
+                    <Button
+                      variant="secondary"
+                      data-testid="cancel-connect-btn"
+                      onClick={() => handleCancelPendingConnect(activePending.id)}
+                    >
+                      取消
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="connect-error-text" data-testid="connect-error-text">
+                    {activePending.errorMessage || "连接失败"}
+                  </div>
+                  <div className="connect-card-actions">
+                    <Button
+                      variant="secondary"
+                      onClick={() => handleCancelPendingConnect(activePending.id)}
+                    >
+                      返回
+                    </Button>
+                    <Button
+                      variant="primary"
+                      data-testid="retry-connect-btn"
+                      onClick={() =>
+                        void executeConnect(
+                          activePending.req,
+                          activePending.openTool,
+                          false,
+                          undefined,
+                          activePending.hostKey,
+                          activePending.id,
+                        )
+                      }
+                    >
+                      <RotateCw size={13} />
+                      重试
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
         {sessions.length > 0 && (
           <div
             className="workspace-pane"
-            style={{ display: activeTab === "hosts" ? "none" : "flex" }}
+            style={{ display: activeTab === "hosts" || Boolean(activePending) ? "none" : "flex" }}
           >
             {activeSession && (
               <div className="session-toolbar">
@@ -1586,6 +1870,8 @@ export function App() {
               flow.openTool,
               false,
               flow.replaceSessionId,
+              flow.hostKey,
+              flow.pendingId,
             );
           }}
           onAcceptOnce={() => {
@@ -1596,9 +1882,15 @@ export function App() {
               flow.openTool,
               false,
               flow.replaceSessionId,
+              flow.hostKey,
+              flow.pendingId,
             );
           }}
-          onCancel={() => setHostKeyFlow(null)}
+          onCancel={() => {
+            const pid = hostKeyFlow.pendingId;
+            setHostKeyFlow(null);
+            if (pid) removePendingConnect(pid, "hosts");
+          }}
         />
       )}
 
@@ -1627,9 +1919,15 @@ export function App() {
               flow.openTool,
               payload.saveToKeychain,
               flow.replaceSessionId,
+              flow.hostKey,
+              flow.pendingId,
             );
           }}
-          onCancel={() => setAuthFlow(null)}
+          onCancel={() => {
+            const pid = authFlow.pendingId;
+            setAuthFlow(null);
+            if (pid) removePendingConnect(pid, "hosts");
+          }}
         />
       )}
 

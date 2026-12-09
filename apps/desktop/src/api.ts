@@ -211,6 +211,9 @@ export async function connectSsh(
   savePasswordToKeychain = false,
 ): Promise<SessionSummary> {
   if (!isTauriRuntime()) {
+    if (req.hostname === "slow.demo") {
+      await new Promise((r) => setTimeout(r, 850));
+    }
     return demoBackend.connectSsh(req);
   }
   return invoke<SessionSummary>("connect_ssh", { req, savePasswordToKeychain });

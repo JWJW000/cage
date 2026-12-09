@@ -32,9 +32,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = 0
+opt-level = 3
 
 [profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
+opt-level = 3
+lto = "thin"
+codegen-units = 4
 strip = true

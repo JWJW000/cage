@@ -43,6 +43,16 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.keyboard.press("Escape")
             page.get_by_test_id("host-context-menu").wait_for(state="detached")
 
+            # 1c. Slow connection shows instant 0ms connecting tab & cancelable progress stage
+            page.get_by_test_id("quick-connect-input").fill("ops@slow.demo")
+            page.get_by_test_id("quick-connect-input").press("Enter")
+            page.get_by_test_id("connect-stage").wait_for(state="visible", timeout=2000)
+            self._snap(page, "01c_connecting_stage_dark")
+            page.get_by_test_id("cancel-connect-btn").click()
+            page.get_by_test_id("connect-stage").wait_for(state="detached", timeout=2000)
+            page.get_by_test_id("hosts-dashboard").wait_for(state="visible", timeout=2000)
+            page.get_by_test_id("quick-connect-input").fill("")
+
             # Clean UI copy check: no Chinese/English parenthetical explanations in buttons/headings
             bad_ui_copy = page.evaluate("""() => {
                 const els = Array.from(document.querySelectorAll('button, label, h1, h2, h3, .ui-drawer-title'));

@@ -224,6 +224,76 @@ pub struct ConnectedSshSession {
     forward_agent: bool,
     _jump_guard: Option<Box<ConnectedSshSession>>,
     sftp_cache: Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
+    pub(crate) prev_cpu_sample: StdMutex<Option<(u64, u64)>>,
+}
+
+/// Fast Happy-Eyeballs-style TCP dialer with explicit TCP_NODELAY:
+/// avoids multi-second stalls when a hostname advertises an unreachable IPv6 AAAA record before IPv4.
+async fn connect_tcp_fast(host: &str, port: u16, timeout_dur: Duration) -> Result<TcpStream> {
+    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+        timeout_dur,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| BastionError::Ssh(format!("解析主机 {host} 超时")))?
+    .map_err(|e| BastionError::Ssh(format!("无法解析主机 {host}: {e}")))?
+    .collect();
+
+    if addrs.is_empty() {
+        return Err(BastionError::Ssh(format!("无法解析主机 {host}")));
+    }
+
+    // Interleave IPv4 first on LAN/mixed networks where IPv6 often blackholes, falling back fast
+    let mut ordered = Vec::with_capacity(addrs.len());
+    for a in &addrs {
+        if a.is_ipv4() {
+            ordered.push(*a);
+        }
+    }
+    for a in &addrs {
+        if a.is_ipv6() {
+            ordered.push(*a);
+        }
+    }
+
+    if ordered.len() == 1 {
+        let stream = tokio::time::timeout(timeout_dur, TcpStream::connect(ordered[0]))
+            .await
+            .map_err(|_| BastionError::Ssh(format!("连接 {host}:{port} 超时")))?
+            .map_err(|e| BastionError::Ssh(format!("连接 {host}:{port} 失败: {e}")))?;
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut last_err: Option<std::io::Error> = None;
+
+    for (idx, addr) in ordered.into_iter().take(6).enumerate() {
+        join_set.spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis((idx as u64) * 150)).await;
+            }
+            TcpStream::connect(addr).await
+        });
+    }
+
+    while let Ok(Some(res)) = tokio::time::timeout_at(deadline, join_set.join_next()).await {
+        match res {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                join_set.abort_all();
+                return Ok(stream);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {}
+        }
+    }
+    join_set.abort_all();
+    match last_err {
+        Some(e) => Err(BastionError::Ssh(format!("连接 {host}:{port} 失败: {e}"))),
+        None => Err(BastionError::Ssh(format!("连接 {host}:{port} 超时"))),
+    }
 }
 
 fn parse_jump_spec(spec: &str, default_user: &str) -> (String, u16, String, Option<String>) {
@@ -261,7 +331,51 @@ async fn authenticate_handle(
         .flatten()
         .flatten();
 
-    // 1. SSH Agent (when auth_kind is "agent" or "auto")
+    // 1. If an explicit private key file is configured under "auto" or "key", try it first
+    //    so we never burn multiple RTTs offering unrelated ssh-agent keys before the host's own key.
+    let explicit_key_path = req
+        .identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_tilde);
+
+    if matches!(auth_kind.as_str(), "auto" | "key") {
+        if let Some(ref key_path) = explicit_key_path {
+            if !key_path.is_file() {
+                attempts.push(format!("私钥不存在: {}", key_path.display()));
+            } else {
+                match load_secret_key(key_path, req.passphrase.as_deref()) {
+                    Ok(key_pair) => {
+                        let hash_alg = if key_pair.algorithm().is_rsa() {
+                            best_rsa
+                        } else {
+                            None
+                        };
+                        match session
+                            .authenticate_publickey(
+                                req.username.clone(),
+                                PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash_alg),
+                            )
+                            .await
+                        {
+                            Ok(res) if res.success() => return Ok(()),
+                            Ok(_) => attempts.push(format!("私钥被拒绝: {}", key_path.display())),
+                            Err(e) => attempts.push(format!("私钥认证异常: {e}")),
+                        }
+                    }
+                    Err(e) => {
+                        attempts.push(format!(
+                            "无法解密私钥 {}: {e}",
+                            key_path.file_name().and_then(|n| n.to_str()).unwrap_or("key")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. SSH Agent (when auth_kind is "agent" or "auto")
     if matches!(auth_kind.as_str(), "auto" | "agent") {
         #[cfg(unix)]
         if let Ok(mut agent) = AgentClient::connect_env().await {
@@ -290,14 +404,10 @@ async fn authenticate_handle(
         }
     }
 
-    // 2. Explicit or standard private key files (when "auto" or "key")
-    if matches!(auth_kind.as_str(), "auto" | "key") {
+    // 3. Standard ~/.ssh default private key files (when "auto" or "key" and no explicit key was set)
+    if matches!(auth_kind.as_str(), "auto" | "key") && explicit_key_path.is_none() {
         let mut candidate_keys: Vec<PathBuf> = Vec::new();
-        if let Some(ref explicit) = req.identity_file {
-            if !explicit.trim().is_empty() {
-                candidate_keys.push(expand_tilde(explicit));
-            }
-        } else if let Some(home) = dirs::home_dir() {
+        if let Some(home) = dirs::home_dir() {
             for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
                 let p = home.join(".ssh").join(name);
                 if p.is_file() {
@@ -307,10 +417,6 @@ async fn authenticate_handle(
         }
 
         for key_path in candidate_keys {
-            if !key_path.is_file() {
-                attempts.push(format!("私钥不存在: {}", key_path.display()));
-                continue;
-            }
             match load_secret_key(&key_path, req.passphrase.as_deref()) {
                 Ok(key_pair) => {
                     let hash_alg = if key_pair.algorithm().is_rsa() {
@@ -528,9 +634,10 @@ impl ConnectedSshSession {
                 .map_err(|_| BastionError::Ssh("连接目标主机超时".into()))?;
                 (res, Some(Box::new(jump)))
             } else {
+                let tcp = connect_tcp_fast(host, port, Duration::from_secs(12)).await?;
                 let res = tokio::time::timeout(
                     Duration::from_secs(15),
-                    client::connect(cfg, (host, port), handler),
+                    client::connect_stream(cfg, tcp, handler),
                 )
                 .await
                 .map_err(|_| BastionError::Ssh(format!("连接 {host}:{port} 超时")))?;
@@ -557,6 +664,7 @@ impl ConnectedSshSession {
                 forward_agent: req.forward_agent,
                 _jump_guard: jump_guard,
                 sftp_cache: Mutex::new(None),
+                prev_cpu_sample: StdMutex::new(None),
             })
         })
     }
@@ -577,8 +685,9 @@ impl ConnectedSshSession {
         .await
         .map_err(|_| BastionError::Ssh("打开 SSH 会话通道超时".into()))?
         .map_err(|e| BastionError::Ssh(format!("打开 SSH 会话通道失败: {e}")))?;
+        // Pipeline pty-req (want_reply=false) and agent-forward with shell request to shave a full RTT
         channel
-            .request_pty(true, "xterm-256color", cols, rows, 0, 0, STANDARD_PTY_MODES)
+            .request_pty(false, "xterm-256color", cols, rows, 0, 0, STANDARD_PTY_MODES)
             .await
             .map_err(|e| BastionError::Ssh(format!("请求 PTY 失败: {e}")))?;
         #[cfg(unix)]
@@ -687,11 +796,24 @@ impl ConnectedSshSession {
     }
 
     pub async fn exec_command(&self, command: &str, timeout_secs: u64) -> Result<(u32, String, String)> {
+        let (code, stdout, stderr, _rtt_ms) = self.exec_command_with_rtt(command, timeout_secs).await?;
+        Ok((code, stdout, stderr))
+    }
+
+    /// Execute a remote command while measuring true SSH channel-open round-trip latency
+    /// (excludes remote shell fork and script execution duration).
+    pub async fn exec_command_with_rtt(
+        &self,
+        command: &str,
+        timeout_secs: u64,
+    ) -> Result<(u32, String, String, u64)> {
         let dur = Duration::from_secs(timeout_secs.max(1));
+        let open_started = std::time::Instant::now();
         let mut channel = tokio::time::timeout(dur, self.handle.channel_open_session())
             .await
             .map_err(|_| BastionError::Ssh("打开 exec 通道超时".into()))?
             .map_err(|e| BastionError::Ssh(format!("打开 exec 通道失败: {e}")))?;
+        let rtt_ms = open_started.elapsed().as_millis() as u64;
         channel
             .exec(true, command)
             .await
@@ -733,6 +855,7 @@ impl ConnectedSshSession {
             code,
             String::from_utf8_lossy(&stdout).into_owned(),
             String::from_utf8_lossy(&stderr).into_owned(),
+            rtt_ms,
         ))
     }
 

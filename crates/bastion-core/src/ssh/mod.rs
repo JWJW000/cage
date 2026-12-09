@@ -180,8 +180,8 @@ impl SshSessionRegistry {
             kind: "ssh".into(),
         };
 
-        if let Some(ref hid) = req.host_id {
-            crate::vault::touch_host_connected(hid);
+        if let Some(hid) = req.host_id.clone() {
+            tokio::task::spawn_blocking(move || crate::vault::touch_host_connected(&hid));
         }
 
         let entry = Arc::new(ManagedSshEntry {

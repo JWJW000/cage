@@ -4,6 +4,7 @@ import {
   FolderOpen,
   KeyRound,
   Layers,
+  Loader2,
   Pencil,
   Plus,
   Search,
@@ -42,7 +43,8 @@ interface HostsDashboardProps {
   vaultHosts: HostProfile[];
   sshConfigHosts: HostProfile[];
   activeHostIds?: Set<string>;
-  connectingId: string | null;
+  connectingHostIds: Set<string>;
+  quickConnecting?: boolean;
   onQuickConnect: (spec: string) => Promise<void>;
   onConnectHost: (host: HostProfile, openTool?: "sftp") => Promise<void>;
   onOpenLocalShell: () => Promise<void>;
@@ -56,7 +58,8 @@ export function HostsDashboard({
   vaultHosts,
   sshConfigHosts,
   activeHostIds,
-  connectingId,
+  connectingHostIds,
+  quickConnecting = false,
   onQuickConnect,
   onConnectHost,
   onOpenLocalShell,
@@ -207,10 +210,17 @@ export function HostsDashboard({
             <Button
               variant={quickSpec.trim() ? "primary" : "ghost"}
               size="sm"
-              disabled={!quickSpec.trim() || connectingId === "__quick__"}
+              disabled={!quickSpec.trim() || quickConnecting}
               onClick={submitQuick}
             >
-              {connectingId === "__quick__" ? "连接中" : "连接"}
+              {quickConnecting ? (
+                <>
+                  <Loader2 size={13} className="ui-spin" />
+                  连接中
+                </>
+              ) : (
+                "连接"
+              )}
             </Button>
           </div>
 
@@ -267,16 +277,18 @@ export function HostsDashboard({
           ) : (
             <div className="host-list">
               {filtered.map((host) => {
-                const isBusy = connectingId === host.id;
+                const isBusy = connectingHostIds.has(host.id);
                 const accentHex = ACCENT_COLORS[host.color] ?? ACCENT_COLORS.blue;
                 const isLive = Boolean(activeHostIds?.has(host.id));
                 const relTime = formatRelativeTime(host.last_connected_at);
                 return (
                   <div
                     key={host.id}
-                    className="host-row"
+                    className={`host-row${isBusy ? " is-connecting" : ""}`}
                     data-testid={`host-card-${host.name}`}
-                    onDoubleClick={() => void onConnectHost(host)}
+                    onDoubleClick={() => {
+                      if (!isBusy) void onConnectHost(host);
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       const menuW = 176;
@@ -372,14 +384,21 @@ export function HostsDashboard({
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="host-connect-btn"
+                        className={`host-connect-btn${isBusy ? " is-connecting" : ""}`}
                         disabled={isBusy}
                         onClick={(e) => {
                           e.stopPropagation();
                           void onConnectHost(host);
                         }}
                       >
-                        {isBusy ? "连接中" : "连接"}
+                        {isBusy ? (
+                          <>
+                            <Loader2 size={13} className="ui-spin" />
+                            连接中
+                          </>
+                        ) : (
+                          "连接"
+                        )}
                       </Button>
                     </div>
                   </div>

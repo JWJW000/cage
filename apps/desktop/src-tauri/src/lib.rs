@@ -71,35 +71,53 @@ async fn run_coalesced_output_forwarder(
                     break;
                 };
 
-                // Drain any sibling packets already sitting in the channel so multi-chunk
-                // backspace / zsh syntax highlight / Tab completion sequences merge atomically.
-                let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(4);
-                let append_chunk = |chunk: TerminalOutputChunk, batch: &mut Vec<(String, Vec<u8>)>| {
-                    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&chunk.data_b64) else {
-                        return;
-                    };
-                    if let Some((last_sid, last_bytes)) = batch.last_mut() {
-                        if *last_sid == chunk.session_id {
-                            last_bytes.extend_from_slice(&decoded);
-                            return;
-                        }
-                    }
-                    batch.push((chunk.session_id, decoded));
-                };
-
-                append_chunk(first, &mut batch);
-                let mut drained = 0usize;
-                while drained < 64 {
+                // Fast-path for single interactive keystroke/echo chunk: avoid redundant base64 decode+re-encode!
+                let mut raw_chunks: Vec<TerminalOutputChunk> = Vec::with_capacity(4);
+                raw_chunks.push(first);
+                while raw_chunks.len() < 64 {
                     match rx.try_recv() {
-                        Ok(more) => {
-                            append_chunk(more, &mut batch);
-                            drained += 1;
-                        }
+                        Ok(more) => raw_chunks.push(more),
                         Err(_) => break,
                     }
                 }
 
                 let now = Instant::now();
+                if raw_chunks.len() == 1 {
+                    let chunk = raw_chunks.pop().unwrap();
+                    let approx_bytes = (chunk.data_b64.len() * 3) / 4;
+                    let stat = traffic.entry(chunk.session_id.clone()).or_insert(SessionTraffic {
+                        window_start: now,
+                        bytes_in_window: 0,
+                    });
+                    if now.duration_since(stat.window_start) >= FLOOD_WINDOW {
+                        stat.window_start = now;
+                        stat.bytes_in_window = 0;
+                    }
+                    stat.bytes_in_window = stat.bytes_in_window.saturating_add(approx_bytes);
+                    let is_flood = pending.contains_key(&chunk.session_id)
+                        || stat.bytes_in_window >= FLOOD_BYTE_THRESHOLD;
+                    if !is_flood {
+                        let _ = handle.emit("bastion://term-data", &chunk);
+                        continue;
+                    }
+                    raw_chunks.push(chunk);
+                }
+
+                // Multi-chunk or flood path: merge contiguous frames for the same session atomically
+                let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(raw_chunks.len());
+                for chunk in raw_chunks {
+                    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&chunk.data_b64) else {
+                        continue;
+                    };
+                    if let Some((last_sid, last_bytes)) = batch.last_mut() {
+                        if *last_sid == chunk.session_id {
+                            last_bytes.extend_from_slice(&decoded);
+                            continue;
+                        }
+                    }
+                    batch.push((chunk.session_id, decoded));
+                }
+
                 for (sid, decoded) in batch {
                     let stat = traffic.entry(sid.clone()).or_insert(SessionTraffic {
                         window_start: now,

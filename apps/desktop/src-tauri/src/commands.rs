@@ -225,16 +225,23 @@ pub async fn connect_ssh(
                 .filter(|s| !s.is_empty())
                 .map(|n| format!("ssh-config::{n}"))
         });
-    if req.password.as_deref().unwrap_or("").is_empty() {
+    let auth_lower = req.auth_kind.trim().to_ascii_lowercase();
+    let needs_keychain_lookup =
+        req.password.as_deref().unwrap_or("").is_empty() && !matches!(auth_lower.as_str(), "key" | "agent");
+    if needs_keychain_lookup {
         if let Some(kid) = keychain_key.clone() {
             req.password = tokio::task::spawn_blocking(move || keychain::get_host_password(&kid))
                 .await
                 .ok()
                 .flatten();
         }
-    } else if save_password_to_keychain.unwrap_or(false) {
+    } else if !req.password.as_deref().unwrap_or("").is_empty()
+        && save_password_to_keychain.unwrap_or(false)
+    {
         if let (Some(kid), Some(pw)) = (keychain_key, req.password.clone()) {
-            let _ = tokio::task::spawn_blocking(move || keychain::save_host_password(&kid, &pw)).await;
+            tokio::task::spawn_blocking(move || {
+                let _ = keychain::save_host_password(&kid, &pw);
+            });
         }
     }
 
@@ -244,29 +251,32 @@ pub async fn connect_ssh(
         .await
         .map_err(err_to_ipc)?;
 
-    // Auto-start any saved tunnels bound to this host_id with auto_start == true
+    // Auto-start any saved tunnels bound to this host_id in the background so terminal opens immediately
     if let Some(hid) = summary.host_id.clone() {
-        let auto_tunnels = tokio::task::spawn_blocking(move || {
-            vault::load_vault()
-                .tunnels
-                .into_iter()
-                .filter(|t| t.host_id == hid && t.auto_start)
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default();
+        let ssh_reg = Arc::clone(&state.ssh);
+        let sid = summary.session_id.clone();
+        tokio::spawn(async move {
+            let auto_tunnels = tokio::task::spawn_blocking(move || {
+                vault::load_vault()
+                    .tunnels
+                    .into_iter()
+                    .filter(|t| t.host_id == hid && t.auto_start)
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
 
-        if !auto_tunnels.is_empty() {
-            if let Ok(entry) = state.ssh.get(&summary.session_id).await {
-                for t in auto_tunnels {
-                    let _ = state
-                        .ssh
-                        .tunnels
-                        .start_tunnel(summary.session_id.clone(), Arc::clone(&entry.session), t)
-                        .await;
+            if !auto_tunnels.is_empty() {
+                if let Ok(entry) = ssh_reg.get(&sid).await {
+                    for t in auto_tunnels {
+                        let _ = ssh_reg
+                            .tunnels
+                            .start_tunnel(sid.clone(), Arc::clone(&entry.session), t)
+                            .await;
+                    }
                 }
             }
-        }
+        });
     }
 
     Ok(summary)

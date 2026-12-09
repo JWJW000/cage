@@ -1,7 +1,6 @@
 use super::ConnectedSshSession;
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerTelemetry {
@@ -18,37 +17,27 @@ pub struct ServerTelemetry {
 }
 
 /// Zero-agent POSIX one-liner probing Linux (/proc + df) or macOS (sysctl + vm_stat + df).
-/// Uses standard POSIX sh constructs so it runs silently over a multiplexed exec channel.
+/// Zero sleep: emits raw /proc/stat counters so Bastion computes delta CPU% in Rust across polls.
 const PROBE_SCRIPT: &str = r#"OS=$(uname -s 2>/dev/null || echo unknown)
 HOST=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)
 echo "OS=$OS"
 echo "HOST=$HOST"
 if [ "$OS" = "Linux" ]; then
   if [ -r /proc/loadavg ]; then
-    awk '{print "LOAD="$1}' /proc/loadavg 2>/dev/null
+    read -r l1 _ < /proc/loadavg && echo "LOAD=$l1"
   fi
   if [ -r /proc/uptime ]; then
-    awk '{print "UPTIME_SECS="int($1)}' /proc/uptime 2>/dev/null
+    read -r up _ < /proc/uptime && echo "UPTIME_SECS=${up%%.*}"
   fi
   if [ -r /proc/meminfo ]; then
     awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^MemFree:/{f=$2} END{if(t>0){if(a==0)a=f; printf "MEM_TOTAL_MB=%d\nMEM_USED_MB=%d\n", t/1024, (t-a)/1024}}' /proc/meminfo 2>/dev/null
   fi
   if [ -r /proc/stat ]; then
-    read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat
-    sleep 0.15 2>/dev/null || sleep 1
-    read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat
-    awk -v u1="$u1" -v n1="$n1" -v s1="$s1" -v i1="$i1" -v w1="$w1" -v q1="$q1" -v sq1="$sq1" \
-        -v u2="$u2" -v n2="$n2" -v s2="$s2" -v i2="$i2" -v w2="$w2" -v q2="$q2" -v sq2="$sq2" \
-        'BEGIN{t1=u1+n1+s1+i1+w1+q1+sq1; t2=u2+n2+s2+i2+w2+q2+sq2; dt=t2-t1; di=(i2+w2)-(i1+w1); if(dt>0) printf "CPU_PCT=%.1f\n", (dt-di)*100/dt}'
+    read -r _ u n s i w q sq _ < /proc/stat && echo "CPU_STAT=$u $n $s $i $w $q $sq"
   fi
   df -P / 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print "DISK_PCT="$5}'
 elif [ "$OS" = "Darwin" ]; then
   sysctl -n vm.loadavg 2>/dev/null | awk '{print "LOAD="$2}'
-  BOOT=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9]*\).*/\1/p')
-  NOW=$(date +%s 2>/dev/null)
-  if [ -n "$BOOT" ] && [ -n "$NOW" ]; then
-    echo "UPTIME_SECS=$((NOW - BOOT))"
-  fi
   MEM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
   if [ "$MEM_BYTES" -gt 0 ] 2>/dev/null; then
     echo "MEM_TOTAL_MB=$((MEM_BYTES / 1048576))"
@@ -61,18 +50,31 @@ fi
 "#;
 
 pub async fn poll_server_telemetry(session: &ConnectedSshSession) -> Result<ServerTelemetry> {
-    let started = Instant::now();
-    let (_code, stdout, _stderr) = session.exec_command(PROBE_SCRIPT, 5).await?;
-    let rtt_ms = started.elapsed().as_millis() as u64;
-    Ok(parse_telemetry_output(&stdout, rtt_ms))
+    let (_code, stdout, _stderr, rtt_ms) = session.exec_command_with_rtt(PROBE_SCRIPT, 5).await?;
+    let mut prev = session.prev_cpu_sample.lock().ok();
+    let prev_val = prev.as_deref().copied().flatten();
+    let (telemetry, next_sample) = parse_telemetry_with_delta(&stdout, rtt_ms, prev_val);
+    if let (Some(slot), Some(sample)) = (prev.as_deref_mut(), next_sample) {
+        *slot = Some(sample);
+    }
+    Ok(telemetry)
 }
 
 pub fn parse_telemetry_output(stdout: &str, rtt_ms: u64) -> ServerTelemetry {
+    parse_telemetry_with_delta(stdout, rtt_ms, None).0
+}
+
+fn parse_telemetry_with_delta(
+    stdout: &str,
+    rtt_ms: u64,
+    prev_cpu: Option<(u64, u64)>,
+) -> (ServerTelemetry, Option<(u64, u64)>) {
     let mut t = ServerTelemetry {
         rtt_ms,
         ..Default::default()
     };
     let mut uptime_secs: Option<u64> = None;
+    let mut next_cpu_sample: Option<(u64, u64)> = None;
 
     for line in stdout.lines() {
         let Some((k, v)) = line.trim().split_once('=') else {
@@ -89,6 +91,26 @@ pub fn parse_telemetry_output(stdout: &str, rtt_ms: u64) -> ServerTelemetry {
                 if let Ok(pct) = v.parse::<f64>() {
                     if pct.is_finite() {
                         t.cpu_percent = Some(pct.clamp(0.0, 100.0));
+                    }
+                }
+            }
+            "CPU_STAT" => {
+                let nums: Vec<u64> = v
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<u64>().ok())
+                    .collect();
+                if nums.len() >= 4 {
+                    let total: u64 = nums.iter().copied().sum();
+                    let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
+                    next_cpu_sample = Some((total, idle));
+                    if let Some((prev_total, prev_idle)) = prev_cpu {
+                        let dt = total.saturating_sub(prev_total);
+                        let di = idle.saturating_sub(prev_idle);
+                        if dt > 0 {
+                            let busy = dt.saturating_sub(di);
+                            let pct = ((busy as f64) * 100.0 / (dt as f64)).clamp(0.0, 100.0);
+                            t.cpu_percent = Some((pct * 10.0).round() / 10.0);
+                        }
                     }
                 }
             }
@@ -109,7 +131,7 @@ pub fn parse_telemetry_output(stdout: &str, rtt_ms: u64) -> ServerTelemetry {
         || t.mem_total_mb.is_some()
         || t.disk_used_pct.is_some()
         || t.load_1m.is_some();
-    t
+    (t, next_cpu_sample)
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -152,5 +174,22 @@ DISK_PCT=48
         assert_eq!(t.disk_used_pct, Some(48));
         assert_eq!(t.load_1m.as_deref(), Some("0.42"));
         assert_eq!(t.uptime_text.as_deref(), Some("14d 1h"));
+    }
+
+    #[test]
+    fn computes_linux_cpu_delta_without_remote_sleep() {
+        let s1 = "OS=Linux\nHOST=n1\nCPU_STAT=100 0 50 850 0 0 0\nMEM_TOTAL_MB=4096\nMEM_USED_MB=1024\n";
+        let (t1, sample1) = parse_telemetry_with_delta(s1, 3, None);
+        assert!(t1.available);
+        assert_eq!(t1.rtt_ms, 3);
+        assert_eq!(t1.cpu_percent, None);
+        assert_eq!(sample1, Some((1000, 850)));
+
+        let s2 = "OS=Linux\nHOST=n1\nCPU_STAT=130 0 70 900 0 0 0\nMEM_TOTAL_MB=4096\nMEM_USED_MB=1024\n";
+        let (t2, sample2) = parse_telemetry_with_delta(s2, 2, sample1);
+        assert_eq!(t2.rtt_ms, 2);
+        // dt = 100, di = 50 => busy = 50 => 50.0%
+        assert_eq!(t2.cpu_percent, Some(50.0));
+        assert_eq!(sample2, Some((1100, 900)));
     }
 }

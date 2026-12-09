@@ -939,6 +939,28 @@ svg.lucide {
   font-weight: 500;
 }
 
+@keyframes uiSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes connectSweep {
+  0% {
+    transform: translateX(-60%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+.ui-spin {
+  animation: uiSpin 0.85s linear infinite;
+}
+
 @keyframes pulseDot {
   0%, 100% {
     opacity: 1;
@@ -954,17 +976,28 @@ svg.lucide {
   border-radius: 50%;
   flex-shrink: 0;
   background: var(--green);
-  box-shadow: 0 0 0 2px rgba(48, 209, 88, 0.16);
+  box-shadow: 0 0 0 2px rgba(158, 206, 106, 0.18);
 }
 
 .tab-dot.local {
   background: var(--accent);
-  box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.16);
+  box-shadow: 0 0 0 2px rgba(122, 162, 247, 0.2);
+}
+
+.tab-dot.connecting {
+  background: var(--accent);
+  box-shadow: 0 0 0 2.5px rgba(122, 162, 247, 0.25);
+  animation: pulseDot 0.9s ease-in-out infinite;
+}
+
+.tab-dot.error {
+  background: var(--red);
+  box-shadow: 0 0 0 2px rgba(247, 118, 142, 0.22);
 }
 
 .tab-dot.reconnecting {
   background: var(--amber);
-  box-shadow: 0 0 0 2px rgba(255, 159, 10, 0.2);
+  box-shadow: 0 0 0 2px rgba(224, 175, 104, 0.22);
   animation: pulseDot 1.2s ease-in-out infinite;
 }
 
@@ -1205,6 +1238,7 @@ svg.lucide {
 }
 
 .host-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1213,7 +1247,8 @@ svg.lucide {
   padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   cursor: pointer;
-  transition: background 100ms ease;
+  overflow: hidden;
+  transition: background 100ms ease, transform 70ms ease;
 }
 
 .host-row:last-child {
@@ -1222,6 +1257,26 @@ svg.lucide {
 
 .host-row:hover {
   background: var(--bg-hover);
+}
+
+.host-row:active:not(.is-connecting) {
+  background: var(--bg-active);
+}
+
+.host-row.is-connecting {
+  background: var(--accent-soft);
+  cursor: progress;
+}
+
+.host-row.is-connecting::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: connectSweep 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 .host-identity {
@@ -1334,11 +1389,124 @@ svg.lucide {
 }
 
 .host-row:hover .host-connect-btn,
-.host-connect-btn:focus-visible {
+.host-connect-btn:focus-visible,
+.host-connect-btn.is-connecting {
   background: var(--bg-elevated);
   border-color: var(--border-strong);
   color: var(--text-primary);
   box-shadow: var(--specular), var(--shadow-sm);
+}
+
+.host-connect-btn.is-connecting {
+  opacity: 0.92;
+  color: var(--accent);
+  border-color: rgba(122, 162, 247, 0.32);
+}
+
+/* Instant 0ms Connecting Stage */
+.connect-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg-canvas);
+}
+
+.connect-card {
+  width: 340px;
+  max-width: 100%;
+  padding: 26px 24px 22px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--specular), var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  animation: dialogIn 130ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.connect-icon-ring {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  border: 1px solid rgba(122, 162, 247, 0.28);
+  color: var(--accent);
+  margin-bottom: 2px;
+}
+
+.connect-icon-ring.is-error {
+  background: var(--red-soft);
+  border-color: rgba(247, 118, 142, 0.3);
+  color: var(--red);
+}
+
+.connect-card-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.015em;
+}
+
+.connect-card-endpoint {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connect-progress-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 99px;
+  background: var(--bg-active);
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.connect-progress-bar {
+  width: 42%;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  animation: connectSweep 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.connect-card-status {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.connect-error-text {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--red-soft);
+  border: 1px solid rgba(247, 118, 142, 0.26);
+  color: var(--red);
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+  margin-top: 4px;
+}
+
+.connect-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
 }
 
 /* Session Workspace */

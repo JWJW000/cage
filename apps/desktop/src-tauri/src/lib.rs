@@ -169,6 +169,7 @@ pub fn run() {
         .manage(updater::PendingUpdateState::default())
         .setup(move |app| {
             let handle = app.handle().clone();
+            let _ = tray::setup_app_menu(&handle);
             let _ = tray::setup_tray(&handle);
 
             let out_handle = handle.clone();
@@ -225,8 +226,11 @@ pub fn run() {
             commands::import_ssh_key_content,
             commands::delete_managed_ssh_key,
             commands::pick_local_file,
+            commands::pick_local_files,
             commands::pick_local_save_path,
+            commands::list_mono_fonts,
             commands::open_local_url,
+            commands::open_external_url,
             commands::reveal_in_finder,
             updater::get_app_version,
             updater::check_for_updates,

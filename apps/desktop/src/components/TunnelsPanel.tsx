@@ -96,6 +96,23 @@ export function TunnelsPanel({
 
   const kindLabel = (k: string) => (k === "local" ? "-L" : k === "remote" ? "-R" : "-D");
 
+  const formatBytes = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  };
+
+  const formatTunnelMetrics = (active: ActiveTunnelInfo): string => {
+    const parts: string[] = [];
+    parts.push(`${active.active_connections} 连接`);
+    if (active.bytes_up > 0 || active.bytes_down > 0) {
+      parts.push(`↑${formatBytes(active.bytes_up)}`);
+      parts.push(`↓${formatBytes(active.bytes_down)}`);
+    }
+    return parts.join(" · ");
+  };
+
   return (
     <DrawerShell
       title="端口转发"
@@ -217,6 +234,11 @@ export function TunnelsPanel({
                     </Button>
                   )}
                 </div>
+                {active && (
+                  <div className="tunnel-metrics mono" data-testid={`tunnel-metrics-${spec.id}`}>
+                    {formatTunnelMetrics(active)}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -237,6 +259,7 @@ export function TunnelsPanel({
               <div className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
                 :{active.bind_port} → {active.target_host}:{active.target_port}
               </div>
+              <div className="tunnel-metrics mono">{formatTunnelMetrics(active)}</div>
             </div>
           ))}
         </>

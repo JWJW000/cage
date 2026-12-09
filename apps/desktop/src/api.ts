@@ -8,6 +8,7 @@ import type {
   ConnectRequest,
   HostProfile,
   LocalSshKeyInfo,
+  MonoFontOption,
   ServerTelemetry,
   SessionSummary,
   SftpDirListing,
@@ -398,6 +399,31 @@ export async function pickLocalFile(): Promise<string | null> {
   return invoke<string | null>("pick_local_file");
 }
 
+export async function pickLocalFiles(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("pick_local_files");
+}
+
+export async function listMonoFonts(): Promise<MonoFontOption[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        label: "JetBrainsMono Nerd Font",
+        value: '"JetBrainsMono Nerd Font", ui-monospace, "SF Mono", Menlo, monospace',
+      },
+      {
+        label: "SF Mono",
+        value: 'ui-monospace, "SF Mono", Menlo, monospace',
+      },
+      {
+        label: "Menlo",
+        value: "Menlo, Monaco, monospace",
+      },
+    ];
+  }
+  return invoke<MonoFontOption[]>("list_mono_fonts");
+}
+
 export async function pickLocalSavePath(defaultName: string): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   return invoke<string | null>("pick_local_save_path", { defaultName });
@@ -409,6 +435,38 @@ export async function openLocalUrl(port: number): Promise<void> {
     return;
   }
   return invoke("open_local_url", { port });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const clean = url.trim();
+  if (!clean.startsWith("https://") && !clean.startsWith("http://")) return;
+  if (!isTauriRuntime()) {
+    window.open(clean, "_blank", "noopener,noreferrer");
+    return;
+  }
+  return invoke("open_external_url", { url: clean });
+}
+
+export async function subscribeMenuEvents(handlers: {
+  onOpenSettings: () => void;
+  onOpenPalette: () => void;
+  onCloseActiveTab: () => void;
+  onCheckUpdates: () => void;
+  onZoom: (delta: number) => void;
+}): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const un1 = await listen("bastion://open-settings", () => handlers.onOpenSettings());
+  const un2 = await listen("bastion://open-palette", () => handlers.onOpenPalette());
+  const un3 = await listen("bastion://close-active-tab", () => handlers.onCloseActiveTab());
+  const un4 = await listen("bastion://check-updates", () => handlers.onCheckUpdates());
+  const un5 = await listen<number>("bastion://zoom", (e) => handlers.onZoom(e.payload));
+  return () => {
+    un1();
+    un2();
+    un3();
+    un4();
+    un5();
+  };
 }
 
 export async function getAppVersion(): Promise<string> {

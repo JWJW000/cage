@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import { Button } from "./Button";
 
 export function Badge({
@@ -25,6 +25,8 @@ export function DrawerShell({
   footer,
   onClose,
   testId,
+  className = "",
+  containerRef,
   children,
 }: {
   title: ReactNode;
@@ -33,10 +35,16 @@ export function DrawerShell({
   footer?: ReactNode;
   onClose: () => void;
   testId?: string;
+  className?: string;
+  containerRef?: RefObject<HTMLElement | null>;
   children: ReactNode;
 }) {
   return (
-    <aside className="ui-drawer" data-testid={testId}>
+    <aside
+      ref={containerRef}
+      className={`ui-drawer${className ? ` ${className}` : ""}`}
+      data-testid={testId}
+    >
       <div className="ui-drawer-header">
         <span className="ui-drawer-title">{title}</span>
         <div className="ui-drawer-actions">

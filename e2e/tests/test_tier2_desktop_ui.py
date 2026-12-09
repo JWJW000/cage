@@ -159,10 +159,27 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("toggle-snippets-btn").click()
             page.get_by_test_id("snippets-drawer").wait_for(state="detached")
 
-            # 5. Open SFTP browser -> edit remote file -> save with inline feedback
+            # 4c. Verify terminal right-click context menu opens & dismisses cleanly
+            page.locator(".xterm").first.click(button="right")
+            page.get_by_test_id("terminal-context-menu").wait_for(state="visible")
+            page.keyboard.press("Escape")
+            page.get_by_test_id("terminal-context-menu").wait_for(state="detached")
+
+            # 5. Open SFTP browser -> chmod, confirm-delete guard, edit remote file
             page.get_by_test_id("toggle-sftp-btn").click()
             page.get_by_test_id("sftp-drawer").wait_for(state="visible")
             page.get_by_test_id("sftp-row-docker-compose.yml").wait_for(state="visible")
+            page.get_by_test_id("sftp-row-deploy.sh").hover()
+            page.get_by_test_id("sftp-chmod-deploy.sh").click()
+            page.get_by_test_id("sftp-chmod-bar").wait_for(state="visible")
+            page.get_by_test_id("sftp-chmod-apply").click()
+            page.get_by_test_id("sftp-chmod-bar").wait_for(state="detached")
+            page.get_by_test_id("sftp-row-deploy.sh").hover()
+            page.get_by_test_id("sftp-delete-deploy.sh").click()
+            page.get_by_test_id("confirm-dialog").wait_for(state="visible")
+            page.keyboard.press("Escape")
+            page.get_by_test_id("confirm-dialog").wait_for(state="detached")
+            self.assertTrue(page.get_by_test_id("sftp-row-deploy.sh").is_visible())
             self._snap(page, "03_terminal_sftp_dark")
 
             page.get_by_test_id("sftp-row-docker-compose.yml").click()
@@ -174,10 +191,11 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("remote-editor-modal").get_by_role("button", name="已保存").wait_for(state="visible")
             page.keyboard.press("Escape")
 
-            # 6. Open Port Forwarding drawer -> toggle Grafana tunnel switch
+            # 6. Open Port Forwarding drawer -> verify live metrics & toggle Grafana tunnel switch
             page.get_by_test_id("toggle-tunnels-btn").click()
             page.get_by_test_id("tunnels-drawer").wait_for(state="visible")
             self.assertTrue(page.get_by_test_id("tunnel-card-demo-tun-pg").is_visible())
+            self.assertIn("连接", page.get_by_test_id("tunnel-metrics-demo-tun-pg").inner_text())
             page.get_by_test_id("tunnel-card-demo-tun-grafana").locator('button[role="switch"]').click()
             page.wait_for_timeout(150)
             self._snap(page, "04_terminal_tunnels_dark")
@@ -216,6 +234,9 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.wait_for_timeout(160)
             self._snap(page, "05_settings_updates_dark")
             page.get_by_test_id("settings-tab-appearance").click()
+            page.get_by_test_id("settings-font-select").wait_for(state="visible")
+            page.wait_for_timeout(120)
+            self._snap(page, "05b_settings_appearance_dark")
             page.get_by_test_id("settings-theme-segment").get_by_role("tab", name="浅色").click()
             page.get_by_test_id("settings-modal").get_by_role("button", name="完成").click()
             page.wait_for_timeout(200)

@@ -608,6 +608,182 @@ pub async fn delete_managed_ssh_key(path: String) -> Result<bool, String> {
         .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MonoFontOption {
+    pub label: String,
+    pub value: String,
+}
+
+#[tauri::command]
+pub async fn list_mono_fonts() -> Result<Vec<MonoFontOption>, String> {
+    tokio::task::spawn_blocking(|| {
+        let mut dirs_to_scan: Vec<PathBuf> = vec![
+            PathBuf::from("/System/Library/Fonts"),
+            PathBuf::from("/Library/Fonts"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            dirs_to_scan.push(home.join("Library/Fonts"));
+        }
+
+        let mut filenames = Vec::new();
+        for dir in dirs_to_scan {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        filenames.push(name.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+
+        let has_font = |needle: &str| filenames.iter().any(|f| f.contains(needle));
+
+        let mut out = vec![MonoFontOption {
+            label: "SF Mono".into(),
+            value: "ui-monospace, \"SF Mono\", Menlo, monospace".into(),
+        }];
+
+        let candidates: &[(&str, &str, &str)] = &[
+            (
+                "jetbrainsmononerdfont",
+                "JetBrainsMono Nerd Font",
+                "\"JetBrainsMono Nerd Font\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
+                "jetbrainsmono",
+                "JetBrains Mono",
+                "\"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
+                "firacodenerdfont",
+                "FiraCode Nerd Font",
+                "\"FiraCode Nerd Font\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
+                "firacode",
+                "Fira Code",
+                "\"Fira Code\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
+                "meslolgs",
+                "MesloLGS NF",
+                "\"MesloLGS NF\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
+                "maplemono",
+                "Maple Mono",
+                "\"Maple Mono\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
+                "cascadia",
+                "Cascadia Code",
+                "\"Cascadia Code\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
+                "hack",
+                "Hack",
+                "\"Hack\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
+                "iosevka",
+                "Iosevka",
+                "\"Iosevka\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
+                "sourcecodepro",
+                "Source Code Pro",
+                "\"Source Code Pro\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+            (
+                "ibmplexmono",
+                "IBM Plex Mono",
+                "\"IBM Plex Mono\", ui-monospace, \"SF Mono\", Menlo, monospace",
+            ),
+        ];
+
+        for (needle, label, value) in candidates {
+            if has_font(needle) {
+                out.push(MonoFontOption {
+                    label: (*label).into(),
+                    value: (*value).into(),
+                });
+            }
+        }
+
+        out.push(MonoFontOption {
+            label: "Menlo".into(),
+            value: "Menlo, Monaco, monospace".into(),
+        });
+        out
+    })
+    .await
+    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))
+}
+
+#[tauri::command]
+pub async fn pick_local_files() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = tokio::task::spawn_blocking(|| {
+            Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    r#"set chosenFiles to choose file with prompt "选择上传文件" with multiple selections allowed"#,
+                    "-e",
+                    r#"set outText to """#,
+                    "-e",
+                    "repeat with f in chosenFiles",
+                    "-e",
+                    r#"set outText to outText & POSIX path of f & linefeed"#,
+                    "-e",
+                    "end repeat",
+                    "-e",
+                    "return outText",
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let paths = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        Ok(paths)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let clean = url.trim();
+    if clean.len() > 2048
+        || clean.chars().any(char::is_control)
+        || !(clean.starts_with("https://") || clean.starts_with("http://"))
+    {
+        return Err(err_to_ipc(BastionError::SafetyBlocked(
+            "仅允许打开 http:// 或 https:// 链接".into(),
+        )));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg("--")
+            .arg(clean)
+            .spawn()
+            .map_err(|e| err_to_ipc(BastionError::Io(e)))?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn pick_local_file() -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
@@ -736,5 +912,13 @@ mod tests {
     #[test]
     fn reveal_in_finder_rejects_missing_path() {
         assert!(reveal_in_finder("/nonexistent/bastion-test-path-xyz".into()).is_err());
+    }
+
+    #[test]
+    fn open_external_url_blocks_non_http_schemes() {
+        assert!(open_external_url("file:///etc/passwd".into()).is_err());
+        assert!(open_external_url("javascript:alert(1)".into()).is_err());
+        assert!(open_external_url("ssh://root@1.2.3.4".into()).is_err());
+        assert!(open_external_url("https://example.com\nfoo".into()).is_err());
     }
 }

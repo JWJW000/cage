@@ -4,9 +4,9 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal, type ITheme } from "@xterm/xterm";
-import { ChevronDown, ChevronUp, X } from "lucide-react";
+import { ChevronDown, ChevronUp, ClipboardPaste, Copy, Eraser, FolderOpen, Search, X } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
-import { decodeBase64Bytes, terminalResize, terminalWrite } from "../api";
+import { decodeBase64Bytes, openExternalUrl, terminalResize, terminalWrite } from "../api";
 import type { BastionSettings } from "../types";
 import { Button } from "./ui";
 
@@ -137,6 +137,7 @@ interface TerminalPaneProps {
   focusedSplit?: boolean;
   onFocus?: () => void;
   onUserInput?: () => void;
+  onOpenSftp?: () => void;
   registerController: (sessionId: string, ctrl: TerminalController | null) => void;
   pendingChunks?: string[];
   onFlushedPending: (sessionId: string) => void;
@@ -151,6 +152,7 @@ export const TerminalPane = memo(function TerminalPane({
   focusedSplit,
   onFocus,
   onUserInput,
+  onOpenSftp,
   registerController,
   pendingChunks = EMPTY_CHUNKS,
   onFlushedPending,
@@ -166,11 +168,15 @@ export const TerminalPane = memo(function TerminalPane({
   const rafFitRef = useRef<number | null>(null);
   const writeQueueRef = useRef<string>("");
   const writeInFlightRef = useRef<boolean>(false);
+  const enqueueWriteRef = useRef<(data: string) => void>(() => {});
   const onUserInputRef = useRef(onUserInput);
   onUserInputRef.current = onUserInput;
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(
+    null,
+  );
 
   const termTheme =
     TERMINAL_THEMES[settings.terminal_theme] ??
@@ -187,7 +193,7 @@ export const TerminalPane = memo(function TerminalPane({
       fontFamily: resolveTerminalFontFamily(settings.terminal_font_family),
       fontWeight: "400",
       fontWeightBold: "600",
-      lineHeight: 1.38,
+      lineHeight: settings.terminal_line_height || 1.38,
       letterSpacing: 0,
       cursorStyle:
         settings.cursor_style === "block" || settings.cursor_style === "underline"
@@ -205,7 +211,9 @@ export const TerminalPane = memo(function TerminalPane({
 
     const fit = new FitAddon();
     const search = new SearchAddon();
-    const links = new WebLinksAddon();
+    const links = new WebLinksAddon((_ev, uri) => {
+      void openExternalUrl(uri);
+    });
     term.loadAddon(fit);
     term.loadAddon(search);
     term.loadAddon(links);
@@ -275,6 +283,7 @@ export const TerminalPane = memo(function TerminalPane({
       writeQueueRef.current += data;
       flushWriteQueue();
     };
+    enqueueWriteRef.current = enqueueWrite;
 
     const dataDisp = term.onData((data) => {
       enqueueWrite(data);
@@ -290,8 +299,23 @@ export const TerminalPane = memo(function TerminalPane({
         setTimeout(() => searchInputRef.current?.focus(), 20);
         return false;
       }
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
-        return false;
+      // Let global macOS app shortcuts bubble to window handler instead of being swallowed by xterm
+      if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        const k = ev.key.toLowerCase();
+        if (
+          k === "k" ||
+          k === "t" ||
+          k === "w" ||
+          k === "d" ||
+          k === "," ||
+          k === "=" ||
+          k === "+" ||
+          k === "-" ||
+          k === "0" ||
+          (k >= "1" && k <= "9")
+        ) {
+          return false;
+        }
       }
 
       // Keep Tab & Shift+Tab strictly inside xterm for shell completion (never leak to DOM focus)
@@ -434,7 +458,7 @@ export const TerminalPane = memo(function TerminalPane({
     term.options.theme = termTheme;
     term.options.fontSize = settings.terminal_font_size || 13;
     term.options.fontFamily = resolveTerminalFontFamily(settings.terminal_font_family);
-    term.options.lineHeight = 1.38;
+    term.options.lineHeight = settings.terminal_line_height || 1.38;
     term.options.cursorStyle =
       settings.cursor_style === "block" || settings.cursor_style === "underline"
         ? settings.cursor_style
@@ -444,9 +468,51 @@ export const TerminalPane = memo(function TerminalPane({
     sessionId,
     settings.terminal_font_size,
     settings.terminal_font_family,
+    settings.terminal_line_height,
     settings.cursor_style,
     termTheme,
   ]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const dismiss = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setCtxMenu(null);
+      }
+    };
+    window.addEventListener("mousedown", dismiss);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", dismiss);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [ctxMenu]);
+
+  const handleCopySelection = () => {
+    const term = termRef.current;
+    if (!term) return;
+    const sel = term.getSelection();
+    if (sel) {
+      void navigator.clipboard?.writeText(sel).catch(() => {});
+      term.clearSelection();
+    }
+    setCtxMenu(null);
+    term.focus();
+  };
+
+  const handlePasteClipboard = async () => {
+    setCtxMenu(null);
+    try {
+      const text = await navigator.clipboard?.readText();
+      if (text) enqueueWriteRef.current(text);
+    } catch {
+      // Clipboard read may be unavailable in non-secure contexts
+    }
+    termRef.current?.focus();
+  };
 
   const runSearch = (dir: "next" | "prev") => {
     if (!searchQuery.trim()) return;
@@ -461,9 +527,24 @@ export const TerminalPane = memo(function TerminalPane({
       onMouseDown={(e) => {
         onFocus?.();
         const target = e.target as HTMLElement | null;
-        if (!target?.closest(".term-search-bar")) {
+        if (!target?.closest(".term-search-bar") && !target?.closest(".ctx-menu")) {
+          setCtxMenu(null);
           requestAnimationFrame(() => termRef.current?.focus());
         }
+      }}
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest(".term-search-bar")) return;
+        e.preventDefault();
+        const menuW = 168;
+        const menuH = onOpenSftp ? 184 : 150;
+        const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
+        const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
+        setCtxMenu({
+          x: Math.max(8, x),
+          y: Math.max(8, y),
+          hasSelection: Boolean(termRef.current?.hasSelection()),
+        });
       }}
       data-testid={`terminal-pane-${sessionId}`}
     >
@@ -506,6 +587,86 @@ export const TerminalPane = memo(function TerminalPane({
         </div>
       )}
       <div ref={containerRef} className="xterm-mount" />
+      {ctxMenu && (
+        <div
+          className="ctx-menu"
+          data-testid="terminal-context-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="ctx-menu-item"
+            disabled={!ctxMenu.hasSelection}
+            onClick={handleCopySelection}
+          >
+            <span className="ctx-menu-label">
+              <Copy size={13} />
+              <span>拷贝</span>
+            </span>
+            <span className="ctx-menu-kbd mono">⌘C</span>
+          </button>
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => void handlePasteClipboard()}
+          >
+            <span className="ctx-menu-label">
+              <ClipboardPaste size={13} />
+              <span>粘贴</span>
+            </span>
+            <span className="ctx-menu-kbd mono">⌘V</span>
+          </button>
+          <div className="ctx-menu-sep" />
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              setCtxMenu(null);
+              setSearchOpen(true);
+              setTimeout(() => searchInputRef.current?.focus(), 20);
+            }}
+          >
+            <span className="ctx-menu-label">
+              <Search size={13} />
+              <span>查找</span>
+            </span>
+            <span className="ctx-menu-kbd mono">⌘F</span>
+          </button>
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              setCtxMenu(null);
+              termRef.current?.clear();
+              termRef.current?.focus();
+            }}
+          >
+            <span className="ctx-menu-label">
+              <Eraser size={13} />
+              <span>清屏</span>
+            </span>
+          </button>
+          {onOpenSftp && (
+            <>
+              <div className="ctx-menu-sep" />
+              <button
+                type="button"
+                className="ctx-menu-item"
+                onClick={() => {
+                  setCtxMenu(null);
+                  onOpenSftp();
+                }}
+              >
+                <span className="ctx-menu-label">
+                  <FolderOpen size={13} />
+                  <span>打开 SFTP</span>
+                </span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 });

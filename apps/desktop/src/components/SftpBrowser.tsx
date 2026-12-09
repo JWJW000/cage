@@ -1,3 +1,4 @@
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ArrowUp,
   Download,
@@ -10,13 +11,18 @@ import {
   RefreshCw,
   Save,
   Search,
+  Shield,
+  Terminal,
   Trash2,
   Upload,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  isTauriRuntime,
   pickLocalFile,
+  pickLocalFiles,
   pickLocalSavePath,
+  sftpChmod,
   sftpDelete,
   sftpDownload,
   sftpListDir,
@@ -26,12 +32,13 @@ import {
   sftpUpload,
   sftpWriteText,
 } from "../api";
-import type { SftpEntry, SftpTransferProgress } from "../types";
-import { Button, Dialog, DrawerShell, TextInput } from "./ui";
+import { parseIpcError, type SftpEntry, type SftpTransferProgress } from "../types";
+import { Button, ConfirmDialog, Dialog, DrawerShell, TextInput } from "./ui";
 
 interface SftpBrowserProps {
   sessionId: string;
   progress: SftpTransferProgress | null;
+  onCdInTerminal?: (remoteDir: string) => void;
   onNotify: (msg: string, isError?: boolean) => void;
   onClose: () => void;
 }
@@ -41,6 +48,22 @@ function formatSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatEntryModeOctal(entry: SftpEntry): string {
+  if (typeof entry.permissions === "number") {
+    return (entry.permissions & 0o777).toString(8).padStart(3, "0");
+  }
+  if (entry.mode_octal) {
+    return entry.mode_octal.replace(/^0+/, "").padStart(3, "0").slice(-3);
+  }
+  return "644";
+}
+
+function formatEntryModeText(entry: SftpEntry): string {
+  if (entry.permissions_text) return entry.permissions_text;
+  if (typeof entry.permissions === "string") return entry.permissions;
+  return formatEntryModeOctal(entry);
 }
 
 function joinRemote(base: string, name: string): string {
@@ -55,7 +78,15 @@ function parentRemote(cwd: string): string {
   return idx <= 0 ? "/" : clean.slice(0, idx);
 }
 
-export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrowserProps) {
+export function SftpBrowser({
+  sessionId,
+  progress,
+  onCdInTerminal,
+  onNotify,
+  onClose,
+}: SftpBrowserProps) {
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const cwdRef = useRef(".");
   const [cwd, setCwd] = useState(".");
   const [entries, setEntries] = useState<SftpEntry[]>([]);
   const [loading, setLoading] = useState(false);
@@ -65,11 +96,17 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
   const [newFolderName, setNewFolderName] = useState("");
   const [renaming, setRenaming] = useState<SftpEntry | null>(null);
   const [renameTarget, setRenameTarget] = useState("");
+  const [chmodEntry, setChmodEntry] = useState<SftpEntry | null>(null);
+  const [chmodValue, setChmodValue] = useState("644");
+  const [deletingEntry, setDeletingEntry] = useState<SftpEntry | null>(null);
+  const [dragActive, setDragActive] = useState(false);
   const [editorFile, setEditorFile] = useState<{ path: string; name: string; content: string } | null>(
     null,
   );
   const [savingEditor, setSavingEditor] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
+
+  cwdRef.current = cwd;
 
   const loadDir = useCallback(
     async (targetPath: string) => {
@@ -79,7 +116,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
         setCwd(res.cwd);
         setEntries(res.entries);
       } catch (err) {
-        onNotify(String(err), true);
+        onNotify(parseIpcError(err).message, true);
       } finally {
         setLoading(false);
       }
@@ -90,6 +127,71 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
   useEffect(() => {
     void loadDir(".");
   }, [loadDir]);
+
+  const uploadLocalPaths = useCallback(
+    async (localPaths: string[]) => {
+      if (localPaths.length === 0) return;
+      const targetDir = cwdRef.current;
+      let uploaded = 0;
+      for (const localPath of localPaths) {
+        const baseName = localPath.replace(/\\/g, "/").split("/").pop() || "upload.bin";
+        try {
+          await sftpUpload(sessionId, localPath, joinRemote(targetDir, baseName));
+          uploaded += 1;
+        } catch (err) {
+          onNotify(`${baseName}: ${parseIpcError(err).message}`, true);
+        }
+      }
+      if (uploaded > 0) {
+        await loadDir(targetDir);
+      }
+    },
+    [sessionId, loadDir, onNotify],
+  );
+
+  // Native Finder multi-file drag-and-drop upload into the SFTP drawer
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+
+    const isInsideDrawer = (pos: { x: number; y: number }): boolean => {
+      const el = drawerRef.current;
+      if (!el) return false;
+      const dpr = window.devicePixelRatio || 1;
+      const x = pos.x / dpr;
+      const y = pos.y / dpr;
+      const rect = el.getBoundingClientRect();
+      return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    };
+
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (cancelled) return;
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setDragActive(isInsideDrawer(payload.position));
+        } else if (payload.type === "leave") {
+          setDragActive(false);
+        } else if (payload.type === "drop") {
+          const hit = isInsideDrawer(payload.position);
+          setDragActive(false);
+          if (hit && payload.paths.length > 0) {
+            void uploadLocalPaths(payload.paths);
+          }
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [uploadLocalPaths]);
 
   const visibleEntries = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -121,7 +223,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       const content = await sftpReadText(sessionId, entry.path);
       setEditorFile({ path: entry.path, name: entry.name, content });
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     }
   };
 
@@ -134,7 +236,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       window.setTimeout(() => setSavedFlag(false), 1200);
       await loadDir(cwd);
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     } finally {
       setSavingEditor(false);
     }
@@ -142,13 +244,15 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
 
   const handleUpload = async () => {
     try {
-      const localPath = await pickLocalFile();
-      if (!localPath) return;
-      const baseName = localPath.split("/").pop() || "upload.bin";
-      await sftpUpload(sessionId, localPath, joinRemote(cwd, baseName));
-      await loadDir(cwd);
+      const multi = await pickLocalFiles();
+      if (multi.length > 0) {
+        await uploadLocalPaths(multi);
+        return;
+      }
+      const single = await pickLocalFile();
+      if (single) await uploadLocalPaths([single]);
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     }
   };
 
@@ -158,7 +262,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       if (!savePath) return;
       await sftpDownload(sessionId, entry.path, savePath);
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     }
   };
 
@@ -171,7 +275,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       setNewFolderOpen(false);
       await loadDir(cwd);
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     }
   };
 
@@ -183,16 +287,35 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       setRenameTarget("");
       await loadDir(cwd);
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     }
   };
 
-  const handleDelete = async (entry: SftpEntry) => {
+  const handleChmodSubmit = async (explicitOctal?: string) => {
+    if (!chmodEntry) return;
+    const raw = (explicitOctal ?? chmodValue).trim();
+    if (!/^[0-7]{3,4}$/.test(raw)) {
+      onNotify("请输入 3 或 4 位八进制权限，如 644、755", true);
+      return;
+    }
+    const mode = Number.parseInt(raw, 8);
     try {
-      await sftpDelete(sessionId, entry.path, entry.is_dir);
+      await sftpChmod(sessionId, chmodEntry.path, mode);
+      setChmodEntry(null);
       await loadDir(cwd);
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deletingEntry) return;
+    const target = deletingEntry;
+    try {
+      await sftpDelete(sessionId, target.path, target.is_dir);
+      await loadDir(cwd);
+    } catch (err) {
+      onNotify(parseIpcError(err).message, true);
     }
   };
 
@@ -206,6 +329,8 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
       <DrawerShell
         title="SFTP"
         testId="sftp-drawer"
+        containerRef={drawerRef}
+        className={dragActive ? "sftp-drop-active" : ""}
         onClose={onClose}
         actions={
           <>
@@ -217,6 +342,17 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
             >
               <ArrowUp size={14} />
             </Button>
+            {onCdInTerminal && (
+              <Button
+                variant="ghost"
+                size="icon"
+                title="在终端 cd 到此目录"
+                data-testid="sftp-cd-terminal-btn"
+                onClick={() => onCdInTerminal(cwd)}
+              >
+                <Terminal size={13} />
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="icon"
@@ -225,7 +361,12 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
             >
               <FolderPlus size={14} />
             </Button>
-            <Button variant="ghost" size="icon" title="上传" onClick={() => void handleUpload()}>
+            <Button
+              variant="ghost"
+              size="icon"
+              title="上传文件（支持从 Finder 拖入）"
+              onClick={() => void handleUpload()}
+            >
               <Upload size={14} />
             </Button>
             <Button
@@ -293,6 +434,53 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
                   </Button>
                 </div>
               )}
+              {chmodEntry && (
+                <div className="sftp-chmod-bar" data-testid="sftp-chmod-bar">
+                  <div className="sftp-chmod-head">
+                    <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {chmodEntry.name}
+                    </span>
+                    <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      {formatEntryModeText(chmodEntry)}
+                    </span>
+                  </div>
+                  <div className="sftp-chmod-controls">
+                    {["644", "755", "600"].map((preset) => (
+                      <Button
+                        key={preset}
+                        variant={chmodValue === preset ? "secondary" : "ghost"}
+                        size="sm"
+                        className="mono"
+                        onClick={() => {
+                          setChmodValue(preset);
+                          void handleChmodSubmit(preset);
+                        }}
+                      >
+                        {preset}
+                      </Button>
+                    ))}
+                    <TextInput
+                      mono
+                      data-testid="sftp-chmod-input"
+                      value={chmodValue}
+                      onChange={(e) => setChmodValue(e.target.value)}
+                      style={{ width: 64, height: 24 }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void handleChmodSubmit();
+                        if (e.key === "Escape") setChmodEntry(null);
+                      }}
+                    />
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      data-testid="sftp-chmod-apply"
+                      onClick={() => void handleChmodSubmit()}
+                    >
+                      应用
+                    </Button>
+                  </div>
+                </div>
+              )}
             </div>
           </>
         }
@@ -326,6 +514,7 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
               <div
                 key={entry.path}
                 className="sftp-row"
+                title={`${entry.path} · ${formatEntryModeText(entry)}`}
                 data-testid={`sftp-row-${entry.name}`}
                 onClick={() => void handleOpenEntry(entry)}
               >
@@ -337,6 +526,16 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
                 <span className="sftp-name">{entry.name}</span>
                 {!entry.is_dir && <span className="sftp-meta mono">{formatSize(entry.size)}</span>}
                 <div className="sftp-row-actions" onClick={(e) => e.stopPropagation()}>
+                  {entry.is_dir && onCdInTerminal && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      title="在终端 cd 到此目录"
+                      onClick={() => onCdInTerminal(entry.path)}
+                    >
+                      <Terminal size={12} />
+                    </Button>
+                  )}
                   {!entry.is_dir && (
                     <Button
                       variant="ghost"
@@ -347,6 +546,18 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
                       <Download size={13} />
                     </Button>
                   )}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="权限"
+                    data-testid={`sftp-chmod-${entry.name}`}
+                    onClick={() => {
+                      setChmodEntry(entry);
+                      setChmodValue(formatEntryModeOctal(entry));
+                    }}
+                  >
+                    <Shield size={12} />
+                  </Button>
                   <Button
                     variant="ghost"
                     size="icon"
@@ -362,7 +573,8 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
                     variant="ghost"
                     size="icon"
                     title="删除"
-                    onClick={() => void handleDelete(entry)}
+                    data-testid={`sftp-delete-${entry.name}`}
+                    onClick={() => setDeletingEntry(entry)}
                   >
                     <Trash2 size={13} />
                   </Button>
@@ -372,6 +584,16 @@ export function SftpBrowser({ sessionId, progress, onNotify, onClose }: SftpBrow
           </div>
         )}
       </DrawerShell>
+
+      <ConfirmDialog
+        open={Boolean(deletingEntry)}
+        title={deletingEntry ? `删除 ${deletingEntry.name}` : "删除"}
+        detail={deletingEntry?.path}
+        confirmLabel="删除"
+        danger
+        onConfirm={handleConfirmDelete}
+        onClose={() => setDeletingEntry(null)}
+      />
 
       {editorFile && (
         <Dialog

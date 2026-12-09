@@ -22,6 +22,7 @@ import {
   importSshKeyContent,
   importSshKeyFile,
   isTauriRuntime,
+  listMonoFonts,
   pickPrivateKeyFile,
   readSshConfigRaw,
   writeSshConfigRaw,
@@ -32,6 +33,7 @@ import {
   type CommandSnippet,
   type HostProfile,
   type LocalSshKeyInfo,
+  type MonoFontOption,
   type SessionSummary,
   type SshConfigHostInput,
   type StructuredIpcError,
@@ -1249,7 +1251,42 @@ export function SettingsModal({
   const [section, setSection] = useState<"appearance" | "security" | "updates">(
     updateInfo?.available ? "updates" : "appearance",
   );
+  const [monoFonts, setMonoFonts] = useState<MonoFontOption[]>([]);
+  const [customFontMode, setCustomFontMode] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void listMonoFonts()
+      .then((list) => {
+        if (alive) setMonoFonts(list);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const matchedFontOption = useMemo(() => {
+    const cur = (draft.terminal_font_family || "").trim();
+    const exact = monoFonts.find((f) => f.value === cur);
+    if (exact) return exact.value;
+    const firstFamily = cur.split(",")[0]?.replace(/['"]/g, "").trim().toLowerCase() ?? "";
+    const byName = monoFonts.find(
+      (f) => f.label.toLowerCase() === firstFamily || (firstFamily === "ui-monospace" && f.label === "SF Mono"),
+    );
+    return byName ? byName.value : null;
+  }, [draft.terminal_font_family, monoFonts]);
+
+  const showCustomFontInput =
+    customFontMode || (monoFonts.length > 0 && Boolean(draft.terminal_font_family) && !matchedFontOption);
+
+  const lineHeightBucket =
+    (draft.terminal_line_height ?? 1.38) <= 1.25
+      ? "1.2"
+      : (draft.terminal_line_height ?? 1.38) >= 1.5
+        ? "1.55"
+        : "1.38";
 
   const updatePct =
     updateProgress && updateProgress.total_bytes && updateProgress.total_bytes > 0
@@ -1403,7 +1440,19 @@ export function SettingsModal({
                     }
                   />
                 </Field>
-                <Field label="光标">
+                <Field label="行高">
+                  <SegmentedControl
+                    fullWidth
+                    value={lineHeightBucket}
+                    onChange={(v) => apply({ terminal_line_height: Number(v) })}
+                    options={[
+                      { value: "1.2", label: "紧凑" },
+                      { value: "1.38", label: "标准" },
+                      { value: "1.55", label: "宽松" },
+                    ]}
+                  />
+                </Field>
+                <Field label="光标" full>
                   <SegmentedControl
                     fullWidth
                     value={draft.cursor_style}
@@ -1416,11 +1465,37 @@ export function SettingsModal({
                   />
                 </Field>
                 <Field label="字体" full>
-                  <TextInput
-                    mono
-                    value={draft.terminal_font_family}
-                    onChange={(e) => apply({ terminal_font_family: e.target.value })}
-                  />
+                  <div className="jump-row">
+                    <select
+                      className="ui-select"
+                      data-testid="settings-font-select"
+                      value={showCustomFontInput ? "__custom__" : (matchedFontOption ?? "")}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        if (v === "__custom__") {
+                          setCustomFontMode(true);
+                        } else {
+                          setCustomFontMode(false);
+                          apply({ terminal_font_family: v });
+                        }
+                      }}
+                    >
+                      {monoFonts.map((f) => (
+                        <option key={f.label} value={f.value}>
+                          {f.label}
+                        </option>
+                      ))}
+                      <option value="__custom__">自定义</option>
+                    </select>
+                    {showCustomFontInput && (
+                      <TextInput
+                        mono
+                        value={draft.terminal_font_family}
+                        onChange={(e) => apply({ terminal_font_family: e.target.value })}
+                        placeholder="JetBrainsMono Nerd Font, ui-monospace"
+                      />
+                    )}
+                  </div>
                 </Field>
               </div>
             </>

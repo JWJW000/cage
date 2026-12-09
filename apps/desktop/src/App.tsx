@@ -25,6 +25,7 @@ import {
   openLocalShell,
   pollServerTelemetry,
   saveSettings,
+  subscribeMenuEvents,
   subscribeTerminalEvents,
   subscribeUpdateProgress,
   terminalWrite,
@@ -312,23 +313,6 @@ export function App() {
     };
   }, [handleOpenLocalShell]);
 
-  useEffect(() => {
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
-        ev.preventDefault();
-        setPaletteOpen((v) => !v);
-      } else if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "t") {
-        ev.preventDefault();
-        void handleOpenLocalShell();
-      } else if ((ev.metaKey || ev.ctrlKey) && ev.key === ",") {
-        ev.preventDefault();
-        setSettingsOpen((v) => !v);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleOpenLocalShell]);
-
   const activeSession = useMemo(
     () => sessions.find((s) => s.session_id === activeTab) ?? null,
     [sessions, activeTab],
@@ -561,6 +545,116 @@ export function App() {
     const saved = await saveSettings(next);
     setBoot((prev) => (prev ? { ...prev, settings: saved } : prev));
   }, []);
+
+  useEffect(() => {
+    const anyModalOpen =
+      hostModalOpen ||
+      settingsOpen ||
+      paletteOpen ||
+      rawSshConfigOpen ||
+      Boolean(deletingHost || hostKeyFlow || authFlow);
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (!(ev.metaKey || ev.ctrlKey) || ev.altKey) return;
+      const k = ev.key.toLowerCase();
+      if (k === "k") {
+        ev.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (ev.key === ",") {
+        ev.preventDefault();
+        setSettingsOpen((v) => !v);
+      } else if (anyModalOpen) {
+        return;
+      } else if (k === "t") {
+        ev.preventDefault();
+        void handleOpenLocalShell();
+      } else if (k === "w" && activeTab !== "hosts") {
+        ev.preventDefault();
+        void handleCloseSession(activeTab);
+      } else if (k === "d" && activeTab !== "hosts") {
+        ev.preventDefault();
+        void handleToggleSplit();
+      } else if (ev.key === "=" || ev.key === "+") {
+        ev.preventDefault();
+        const base = boot?.settings ?? DEFAULT_SETTINGS;
+        void handleSaveSettings({
+          ...base,
+          terminal_font_size: Math.min(22, (base.terminal_font_size || 13) + 1),
+        });
+      } else if (ev.key === "-") {
+        ev.preventDefault();
+        const base = boot?.settings ?? DEFAULT_SETTINGS;
+        void handleSaveSettings({
+          ...base,
+          terminal_font_size: Math.max(10, (base.terminal_font_size || 13) - 1),
+        });
+      } else if (ev.key === "0") {
+        ev.preventDefault();
+        const base = boot?.settings ?? DEFAULT_SETTINGS;
+        void handleSaveSettings({ ...base, terminal_font_size: 13 });
+      } else if (ev.key >= "1" && ev.key <= "9") {
+        ev.preventDefault();
+        const num = Number.parseInt(ev.key, 10);
+        if (num === 1) {
+          setActiveTab("hosts");
+        } else if (sessions.length > 0) {
+          const idx = num === 9 ? sessions.length - 1 : Math.min(num - 2, sessions.length - 1);
+          const target = sessions[idx];
+          if (target) {
+            setActiveTab(target.session_id);
+            setFocusedPaneId(target.session_id);
+            focusActiveTerminal(target.session_id);
+          }
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activeTab,
+    authFlow,
+    boot?.settings,
+    deletingHost,
+    focusActiveTerminal,
+    handleCloseSession,
+    handleOpenLocalShell,
+    handleSaveSettings,
+    handleToggleSplit,
+    hostKeyFlow,
+    hostModalOpen,
+    paletteOpen,
+    rawSshConfigOpen,
+    sessions,
+    settingsOpen,
+  ]);
+
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    void subscribeMenuEvents({
+      onOpenSettings: () => setSettingsOpen(true),
+      onOpenPalette: () => setPaletteOpen(true),
+      onCloseActiveTab: () => {
+        if (activeTab !== "hosts") void handleCloseSession(activeTab);
+      },
+      onCheckUpdates: () => {
+        setSettingsOpen(true);
+        void handleCheckUpdates(false);
+      },
+      onZoom: (delta) => {
+        const base = boot?.settings ?? DEFAULT_SETTINGS;
+        const nextSize =
+          delta === 0
+            ? 13
+            : Math.max(10, Math.min(22, (base.terminal_font_size || 13) + delta));
+        void handleSaveSettings({ ...base, terminal_font_size: nextSize });
+      },
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => {
+      cleanup?.();
+    };
+  }, [activeTab, boot?.settings, handleCheckUpdates, handleCloseSession, handleSaveSettings]);
 
   const handleConfirmDeleteHost = useCallback(async () => {
     if (!deletingHost) return;
@@ -864,6 +958,11 @@ export function App() {
                         focusedSplit={Boolean(splitSecondId) && focusedPaneId === s.session_id}
                         onFocus={() => setFocusedPaneId(s.session_id)}
                         onUserInput={markUserInput}
+                        onOpenSftp={
+                          s.kind === "ssh"
+                            ? () => setRightTool("sftp")
+                            : undefined
+                        }
                         registerController={registerController}
                         pendingChunks={pendingChunks[s.session_id]}
                         onFlushedPending={flushPending}
@@ -878,6 +977,10 @@ export function App() {
                   key={activeSession.session_id}
                   sessionId={activeSession.session_id}
                   progress={sftpProgress}
+                  onCdInTerminal={(dir) => {
+                    const escaped = dir.replace(/'/g, "'\\''");
+                    handleRunSnippet(`cd '${escaped}'`, true);
+                  }}
                   onNotify={notify}
                   onClose={() => {
                     setRightTool("none");

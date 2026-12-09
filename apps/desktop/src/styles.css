@@ -1744,6 +1744,107 @@ svg.lucide {
   color: var(--red);
 }
 
+/* Native macOS Context Menu */
+.ctx-menu {
+  position: fixed;
+  z-index: 80;
+  min-width: 164px;
+  padding: 4px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--specular), 0 16px 40px rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(16px);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  user-select: none;
+}
+
+.ctx-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ctx-menu-item:hover:not(:disabled) {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.ctx-menu-item:hover:not(:disabled) .ctx-menu-kbd {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.ctx-menu-item:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.ctx-menu-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.ctx-menu-kbd {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ctx-menu-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 3px 6px;
+}
+
+/* SFTP Drop Zone & Chmod Bar */
+.sftp-drop-active {
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+  background: var(--accent-soft);
+}
+
+.sftp-chmod-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+
+.sftp-chmod-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.sftp-chmod-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tunnel-metrics {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 /* Error Toast */
 .toast {
   position: fixed;

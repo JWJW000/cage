@@ -113,6 +113,10 @@ impl Default for CommandSnippet {
     }
 }
 
+fn default_line_height() -> f32 {
+    1.38
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BastionSettings {
@@ -124,6 +128,8 @@ pub struct BastionSettings {
     pub font_family: String,
     #[serde(rename = "terminal_font_size", alias = "font_size")]
     pub font_size: u16,
+    #[serde(default = "default_line_height")]
+    pub terminal_line_height: f32,
     /// "bar" | "block" | "underline"
     pub cursor_style: String,
     pub cursor_blink: bool,
@@ -144,6 +150,7 @@ impl Default for BastionSettings {
             terminal_theme: "graphite".into(),
             font_family: "\"JetBrainsMono Nerd Font\", \"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, monospace".into(),
             font_size: 13,
+            terminal_line_height: 1.38,
             cursor_style: "bar".into(),
             cursor_blink: true,
             scrollback_lines: 10_000,
@@ -476,6 +483,10 @@ pub fn delete_snippet(snippet_id: &str) -> Result<bool> {
 
 pub fn save_settings(mut settings: BastionSettings) -> Result<BastionSettings> {
     settings.font_size = settings.font_size.clamp(10, 24);
+    if !settings.terminal_line_height.is_finite() {
+        settings.terminal_line_height = 1.38;
+    }
+    settings.terminal_line_height = settings.terminal_line_height.clamp(1.0, 1.8);
     settings.scrollback_lines = settings.scrollback_lines.clamp(500, 100_000);
     settings.keepalive_secs = settings.keepalive_secs.clamp(5, 300);
     let mut vault = load_vault();

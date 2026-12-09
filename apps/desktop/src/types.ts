@@ -87,10 +87,16 @@ export interface BastionSettings {
   terminal_theme: "graphite" | "porcelain" | "tokyo-night" | "nord" | string;
   terminal_font_size: number;
   terminal_font_family: string;
+  terminal_line_height?: number;
   cursor_style: "bar" | "block" | "underline" | string;
   strict_host_key: boolean;
   default_keepalive_secs: number;
   auto_check_updates?: boolean;
+}
+
+export interface MonoFontOption {
+  label: string;
+  value: string;
 }
 
 export interface UpdateCheckResult {
@@ -166,9 +172,10 @@ export interface SftpEntry {
   is_dir: boolean;
   is_symlink: boolean;
   size: number;
-  permissions: string;
-  mode_octal: string;
-  modified_at?: string | null;
+  permissions: number | string;
+  permissions_text?: string;
+  mode_octal?: string;
+  modified_at?: number | string | null;
 }
 
 export interface SftpDirListing {

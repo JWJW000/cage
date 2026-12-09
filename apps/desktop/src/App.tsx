@@ -108,14 +108,20 @@ function estimateTerminalSize(drawerOpen: boolean): { cols: number; rows: number
   };
 }
 
-function formatTelemetryLeft(t: ServerTelemetry): string {
-  const parts: string[] = [];
-  if (t.cpu_percent != null) parts.push(`CPU ${t.cpu_percent.toFixed(1)}%`);
-  if (t.mem_used_mb != null && t.mem_total_mb != null) {
-    parts.push(`内存 ${(t.mem_used_mb / 1024).toFixed(1)} / ${(t.mem_total_mb / 1024).toFixed(0)} GB`);
+function loadSavedDrawerWidth(): number {
+  try {
+    const raw = Number.parseInt(window.localStorage.getItem("bastion.drawerWidth") || "", 10);
+    if (!Number.isNaN(raw) && raw >= 280 && raw <= 540) return raw;
+  } catch {
+    // Ignore storage errors
   }
-  if (t.disk_used_pct != null) parts.push(`磁盘 ${t.disk_used_pct}%`);
-  return parts.join(" · ");
+  return 352;
+}
+
+function metricLevelClass(pct: number): string {
+  if (pct >= 90) return " is-crit";
+  if (pct >= 75) return " is-warn";
+  return "";
 }
 
 function parseQuickSpec(
@@ -146,6 +152,8 @@ export function App() {
   const [focusedPaneId, setFocusedPaneId] = useState<string | null>(null);
   const [reconnectBySession, setReconnectBySession] = useState<Record<string, ReconnectState>>({});
   const [rightTool, setRightTool] = useState<RightTool>("none");
+  const [drawerWidth, setDrawerWidth] = useState<number>(loadSavedDrawerWidth);
+  const [resizingDrawer, setResizingDrawer] = useState(false);
   const [activeTunnels, setActiveTunnels] = useState<ActiveTunnelInfo[]>([]);
   const [telemetryBySession, setTelemetryBySession] = useState<Record<string, ServerTelemetry>>({});
   const [sftpProgress, setSftpProgress] = useState<SftpTransferProgress | null>(null);
@@ -884,6 +892,56 @@ export function App() {
     [boot],
   );
 
+  const activeHostIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const s of sessions) {
+      if (s.kind !== "ssh" || exitedIds.has(s.session_id)) continue;
+      if (s.host_id) ids.add(s.host_id);
+      if (s.label) ids.add(`sshcfg:${s.label}`);
+    }
+    return ids;
+  }, [sessions, exitedIds]);
+
+  const startDrawerResize = useCallback(
+    (ev: React.MouseEvent) => {
+      ev.preventDefault();
+      const startX = ev.clientX;
+      const startWidth = drawerWidth;
+      setResizingDrawer(true);
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+
+      let latestWidth = startWidth;
+      const onMove = (e: MouseEvent) => {
+        const maxW = Math.min(540, Math.floor(window.innerWidth * 0.52));
+        latestWidth = Math.max(280, Math.min(maxW, startWidth + (startX - e.clientX)));
+        setDrawerWidth(latestWidth);
+      };
+      const onUp = () => {
+        setResizingDrawer(false);
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        try {
+          window.localStorage.setItem("bastion.drawerWidth", String(latestWidth));
+        } catch {
+          // Ignore
+        }
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [drawerWidth],
+  );
+
+  const sessionDotClass = (s: SessionSummary): string => {
+    if (reconnectBySession[s.session_id]) return "tab-dot reconnecting";
+    if (exitedIds.has(s.session_id)) return "tab-dot exited";
+    if (s.kind === "local") return "tab-dot local";
+    return "tab-dot";
+  };
+
   const currentTelemetry = activeSession ? telemetryBySession[activeSession.session_id] : null;
   const sessionTunnelCount = activeSession
     ? activeTunnels.filter((t) => t.session_id === activeSession.session_id).length
@@ -904,7 +962,6 @@ export function App() {
           </button>
 
           {sessions.map((s) => {
-            const isExited = exitedIds.has(s.session_id);
             const isActive = activeTab === s.session_id;
             return (
               <div
@@ -924,9 +981,7 @@ export function App() {
                   if (e.key === "Enter" || e.key === " ") setActiveTab(s.session_id);
                 }}
               >
-                <span
-                  className={`tab-dot${isExited ? " exited" : s.kind === "local" ? " local" : ""}`}
-                />
+                <span className={sessionDotClass(s)} />
                 <span className="tab-label">{s.label}</span>
                 <button
                   type="button"
@@ -988,6 +1043,7 @@ export function App() {
           <HostsDashboard
             vaultHosts={boot?.vault_hosts ?? []}
             sshConfigHosts={boot?.ssh_config_hosts ?? []}
+            activeHostIds={activeHostIds}
             connectingId={connectingId}
             onQuickConnect={handleQuickConnect}
             onConnectHost={handleConnectHost}
@@ -1015,15 +1071,7 @@ export function App() {
             {activeSession && (
               <div className="session-toolbar">
                 <div className="session-toolbar-left">
-                  <span
-                    className={`tab-dot${
-                      exitedIds.has(activeSession.session_id)
-                        ? " exited"
-                        : activeSession.kind === "local"
-                          ? " local"
-                          : ""
-                    }`}
-                  />
+                  <span className={sessionDotClass(activeSession)} />
                   <span className="session-toolbar-title">{activeSession.label}</span>
                   {activeSession.kind === "ssh" && (
                     <span className="session-toolbar-endpoint mono">
@@ -1049,6 +1097,7 @@ export function App() {
                     size="sm"
                     active={Boolean(splitSecondId)}
                     data-testid="toggle-split-btn"
+                    title="分屏 (⌘D)"
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
                       void handleToggleSplit();
@@ -1075,52 +1124,60 @@ export function App() {
                       广播
                     </Button>
                   )}
-                  {activeSession.kind === "ssh" && (
-                    <>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        active={rightTool === "sftp"}
-                        data-testid="toggle-sftp-btn"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          setRightTool((t) => (t === "sftp" ? "none" : "sftp"));
-                          focusActiveTerminal(activeSession.session_id);
-                        }}
-                      >
-                        <FolderOpen size={13} />
-                        SFTP
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        active={rightTool === "tunnels"}
-                        data-testid="toggle-tunnels-btn"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          setRightTool((t) => (t === "tunnels" ? "none" : "tunnels"));
-                          focusActiveTerminal(activeSession.session_id);
-                        }}
-                      >
-                        <ArrowLeftRight size={13} />
-                        端口转发{sessionTunnelCount > 0 ? ` · ${sessionTunnelCount}` : ""}
-                      </Button>
-                    </>
-                  )}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    active={rightTool === "snippets"}
-                    data-testid="toggle-snippets-btn"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      setRightTool((t) => (t === "snippets" ? "none" : "snippets"));
-                      focusActiveTerminal(activeSession.session_id);
-                    }}
-                  >
-                    <Code2 size={13} />
-                    命令片段
-                  </Button>
+
+                  <span className="toolbar-sep" />
+
+                  <div className="toolbar-drawer-group">
+                    {activeSession.kind === "ssh" && (
+                      <>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          active={rightTool === "sftp"}
+                          data-testid="toggle-sftp-btn"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setRightTool((t) => (t === "sftp" ? "none" : "sftp"));
+                            focusActiveTerminal(activeSession.session_id);
+                          }}
+                        >
+                          <FolderOpen size={13} />
+                          SFTP
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          active={rightTool === "tunnels"}
+                          data-testid="toggle-tunnels-btn"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setRightTool((t) => (t === "tunnels" ? "none" : "tunnels"));
+                            focusActiveTerminal(activeSession.session_id);
+                          }}
+                        >
+                          <ArrowLeftRight size={13} />
+                          端口转发{sessionTunnelCount > 0 ? ` · ${sessionTunnelCount}` : ""}
+                        </Button>
+                      </>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      active={rightTool === "snippets"}
+                      data-testid="toggle-snippets-btn"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setRightTool((t) => (t === "snippets" ? "none" : "snippets"));
+                        focusActiveTerminal(activeSession.session_id);
+                      }}
+                    >
+                      <Code2 size={13} />
+                      命令片段
+                    </Button>
+                  </div>
+
+                  <span className="toolbar-sep" />
+
                   {activeSession.kind === "ssh" &&
                     exitedIds.has(activeSession.session_id) &&
                     !reconnectBySession[activeSession.session_id] && (
@@ -1139,6 +1196,7 @@ export function App() {
                   <Button
                     variant="ghost"
                     size="sm"
+                    className="toolbar-disconnect-btn"
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => void handleCloseSession(activeSession.session_id)}
                   >
@@ -1226,62 +1284,106 @@ export function App() {
                   const isPrimary = activeTab === s.session_id;
                   const isSecondary = splitSecondId === s.session_id && activeTab !== s.session_id;
                   const isVis = activeTab !== "hosts" && (isPrimary || isSecondary);
+                  const isSplitFocused = Boolean(splitSecondId) && focusedPaneId === s.session_id;
                   return (
                     <div
                       key={s.session_id}
+                      className="terminal-pane-slot"
                       style={{
                         display: isVis ? "flex" : "none",
-                        width: "100%",
-                        height: "100%",
-                        minWidth: 0,
-                        minHeight: 0,
                         order: isPrimary ? 1 : 2,
                       }}
                     >
-                      <TerminalPane
-                        sessionId={s.session_id}
-                        settings={boot?.settings ?? DEFAULT_SETTINGS}
-                        visible={isVis}
-                        focusedSplit={Boolean(splitSecondId) && focusedPaneId === s.session_id}
-                        broadcastActive={Boolean(broadcastMode && splitSecondId && isVis)}
-                        onFocus={() => setFocusedPaneId(s.session_id)}
-                        onUserInput={markUserInput}
-                        onBroadcastInput={
-                          broadcastMode && splitSecondId && activeSession && isVis
-                            ? (data) => {
-                                const siblingId =
-                                  s.session_id === activeSession.session_id
-                                    ? splitSecondId
-                                    : activeSession.session_id;
-                                if (
-                                  siblingId &&
-                                  siblingId !== s.session_id &&
-                                  !exitedIds.has(siblingId)
-                                ) {
-                                  controllersRef.current.get(siblingId)?.writeInput(data);
+                      {splitSecondId && isVis && (
+                        <div
+                          className={`split-pane-header${isSplitFocused ? " is-focused" : ""}${broadcastMode ? " is-broadcast" : ""}`}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setFocusedPaneId(s.session_id);
+                            focusActiveTerminal(s.session_id);
+                          }}
+                        >
+                          <span className="split-pane-meta">
+                            <span className={sessionDotClass(s)} />
+                            <span className="split-pane-title">{s.label}</span>
+                            {s.kind === "ssh" && (
+                              <span className="split-pane-endpoint mono">
+                                {s.username}@{s.hostname}
+                              </span>
+                            )}
+                          </span>
+                          {isSecondary && (
+                            <button
+                              type="button"
+                              className="split-pane-close"
+                              title="退出分屏"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSplitSecondId(null);
+                              }}
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      <div className="terminal-pane-body">
+                        <TerminalPane
+                          sessionId={s.session_id}
+                          settings={boot?.settings ?? DEFAULT_SETTINGS}
+                          visible={isVis}
+                          focusedSplit={isSplitFocused}
+                          broadcastActive={Boolean(broadcastMode && splitSecondId && isVis)}
+                          onFocus={() => setFocusedPaneId(s.session_id)}
+                          onUserInput={markUserInput}
+                          onBroadcastInput={
+                            broadcastMode && splitSecondId && activeSession && isVis
+                              ? (data) => {
+                                  const siblingId =
+                                    s.session_id === activeSession.session_id
+                                      ? splitSecondId
+                                      : activeSession.session_id;
+                                  if (
+                                    siblingId &&
+                                    siblingId !== s.session_id &&
+                                    !exitedIds.has(siblingId)
+                                  ) {
+                                    controllersRef.current.get(siblingId)?.writeInput(data);
+                                  }
                                 }
-                              }
-                            : undefined
-                        }
-                        onOpenSftp={
-                          s.kind === "ssh"
-                            ? () => setRightTool("sftp")
-                            : undefined
-                        }
-                        registerController={registerController}
-                        pendingChunks={pendingChunks[s.session_id]}
-                        onFlushedPending={flushPending}
-                      />
+                              : undefined
+                          }
+                          onOpenSftp={
+                            s.kind === "ssh"
+                              ? () => setRightTool("sftp")
+                              : undefined
+                          }
+                          registerController={registerController}
+                          pendingChunks={pendingChunks[s.session_id]}
+                          onFlushedPending={flushPending}
+                        />
+                      </div>
                     </div>
                   );
                 })}
               </div>
+
+              {activeSession &&
+                (rightTool === "snippets" ||
+                  (activeSession.kind === "ssh" &&
+                    (rightTool === "sftp" || rightTool === "tunnels"))) && (
+                  <div
+                    className={`drawer-resizer${resizingDrawer ? " is-dragging" : ""}`}
+                    onMouseDown={startDrawerResize}
+                  />
+                )}
 
               {activeSession && rightTool === "sftp" && activeSession.kind === "ssh" && (
                 <SftpBrowser
                   key={activeSession.session_id}
                   sessionId={activeSession.session_id}
                   progress={sftpProgress}
+                  width={drawerWidth}
                   onCdInTerminal={(dir) => {
                     const escaped = dir.replace(/'/g, "'\\''");
                     handleRunSnippet(`cd '${escaped}'`, true);
@@ -1300,6 +1402,7 @@ export function App() {
                   hostId={activeSession.host_id}
                   savedTunnels={boot?.tunnels ?? []}
                   activeTunnels={activeTunnels}
+                  width={drawerWidth}
                   onRefresh={refreshBootstrap}
                   onNotify={notify}
                   onClose={() => {
@@ -1312,6 +1415,7 @@ export function App() {
               {activeSession && rightTool === "snippets" && (
                 <SnippetsDrawer
                   snippets={boot?.snippets ?? []}
+                  width={drawerWidth}
                   onRunSnippet={handleRunSnippet}
                   onRefresh={refreshBootstrap}
                   onNotify={notify}
@@ -1325,11 +1429,66 @@ export function App() {
 
             {activeSession && activeSession.kind === "ssh" && currentTelemetry?.available && (
               <footer className="telemetry-bar mono" data-testid="telemetry-bar">
-                <span>{formatTelemetryLeft(currentTelemetry)}</span>
-                <span>
-                  {currentTelemetry.rtt_ms} ms
-                  {sessionTunnelCount > 0 ? ` · ${sessionTunnelCount} 隧道` : ""}
-                </span>
+                <div className="telemetry-left">
+                  {currentTelemetry.cpu_percent != null && (
+                    <span className="telemetry-metric">
+                      <span>CPU {currentTelemetry.cpu_percent.toFixed(1)}%</span>
+                      <span className="telemetry-meter">
+                        <span
+                          className={`telemetry-meter-fill${metricLevelClass(currentTelemetry.cpu_percent)}`}
+                          style={{
+                            width: `${Math.min(100, Math.max(4, currentTelemetry.cpu_percent))}%`,
+                          }}
+                        />
+                      </span>
+                    </span>
+                  )}
+                  {currentTelemetry.mem_used_mb != null && currentTelemetry.mem_total_mb != null && (
+                    <>
+                      {currentTelemetry.cpu_percent != null && (
+                        <span className="telemetry-sep"> · </span>
+                      )}
+                      <span className="telemetry-metric">
+                        内存 {(currentTelemetry.mem_used_mb / 1024).toFixed(1)} /{" "}
+                        {(currentTelemetry.mem_total_mb / 1024).toFixed(0)} GB
+                      </span>
+                    </>
+                  )}
+                  {currentTelemetry.disk_used_pct != null && (
+                    <>
+                      {(currentTelemetry.cpu_percent != null ||
+                        currentTelemetry.mem_used_mb != null) && (
+                        <span className="telemetry-sep"> · </span>
+                      )}
+                      <span className="telemetry-metric">
+                        <span>磁盘 {currentTelemetry.disk_used_pct}%</span>
+                        <span className="telemetry-meter">
+                          <span
+                            className={`telemetry-meter-fill${metricLevelClass(currentTelemetry.disk_used_pct)}`}
+                            style={{
+                              width: `${Math.min(100, Math.max(4, currentTelemetry.disk_used_pct))}%`,
+                            }}
+                          />
+                        </span>
+                      </span>
+                    </>
+                  )}
+                </div>
+                <div className="telemetry-right">
+                  <span
+                    className={`telemetry-rtt-dot${
+                      currentTelemetry.rtt_ms >= 200
+                        ? " is-crit"
+                        : currentTelemetry.rtt_ms >= 80
+                          ? " is-warn"
+                          : ""
+                    }`}
+                  />
+                  <span>
+                    {currentTelemetry.rtt_ms} ms
+                    {sessionTunnelCount > 0 ? ` · ${sessionTunnelCount} 隧道` : ""}
+                  </span>
+                </div>
               </footer>
             )}
           </div>

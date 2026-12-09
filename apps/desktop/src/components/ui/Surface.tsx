@@ -26,6 +26,7 @@ export function DrawerShell({
   onClose,
   testId,
   className = "",
+  width,
   containerRef,
   children,
 }: {
@@ -36,6 +37,7 @@ export function DrawerShell({
   onClose: () => void;
   testId?: string;
   className?: string;
+  width?: number;
   containerRef?: RefObject<HTMLElement | null>;
   children: ReactNode;
 }) {
@@ -43,6 +45,7 @@ export function DrawerShell({
     <aside
       ref={containerRef}
       className={`ui-drawer${className ? ` ${className}` : ""}`}
+      style={width ? { width } : undefined}
       data-testid={testId}
     >
       <div className="ui-drawer-header">

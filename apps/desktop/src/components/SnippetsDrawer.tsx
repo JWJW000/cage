@@ -6,6 +6,7 @@ import { Button, DrawerShell, Field, TextInput } from "./ui";
 
 interface SnippetsDrawerProps {
   snippets: CommandSnippet[];
+  width?: number;
   onRunSnippet: (command: string, execute: boolean) => void;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -14,6 +15,7 @@ interface SnippetsDrawerProps {
 
 export function SnippetsDrawer({
   snippets,
+  width,
   onRunSnippet,
   onRefresh,
   onNotify,
@@ -66,6 +68,7 @@ export function SnippetsDrawer({
     <DrawerShell
       title="命令片段"
       testId="snippets-drawer"
+      width={width}
       onClose={onClose}
       actions={
         <Button variant="secondary" size="sm" onClick={() => setCreating((v) => !v)}>
@@ -149,8 +152,9 @@ export function SnippetsDrawer({
                   <CornerDownLeft size={12} />
                 </Button>
                 <Button
-                  variant="secondary"
+                  variant="ghost"
                   size="sm"
+                  className="snippet-run-btn"
                   onClick={() => onRunSnippet(snip.command, true)}
                 >
                   <Play size={11} />

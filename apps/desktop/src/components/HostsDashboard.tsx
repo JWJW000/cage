@@ -2,6 +2,7 @@ import {
   Copy,
   FileCode2,
   FolderOpen,
+  KeyRound,
   Layers,
   Pencil,
   Plus,
@@ -9,11 +10,23 @@ import {
   Server,
   Terminal,
   Trash2,
-  Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { HostProfile } from "../types";
 import { ACCENT_COLORS, Button, EmptyState, TextInput } from "./ui";
+
+function formatRelativeTime(iso?: string | null): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return null;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  const days = Math.floor(diffSec / 86400);
+  if (days < 30) return `${days} 天前`;
+  return `${Math.floor(days / 30)} 个月前`;
+}
 
 function buildSshCommand(host: HostProfile): string {
   const parts = ["ssh"];
@@ -28,6 +41,7 @@ function buildSshCommand(host: HostProfile): string {
 interface HostsDashboardProps {
   vaultHosts: HostProfile[];
   sshConfigHosts: HostProfile[];
+  activeHostIds?: Set<string>;
   connectingId: string | null;
   onQuickConnect: (spec: string) => Promise<void>;
   onConnectHost: (host: HostProfile, openTool?: "sftp") => Promise<void>;
@@ -41,6 +55,7 @@ interface HostsDashboardProps {
 export function HostsDashboard({
   vaultHosts,
   sshConfigHosts,
+  activeHostIds,
   connectingId,
   onQuickConnect,
   onConnectHost,
@@ -177,7 +192,7 @@ export function HostsDashboard({
       <div className="hosts-main">
         <div className="hosts-main-inner">
           <div className="quick-connect-bar">
-            <Zap size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+            <span className="quick-connect-prefix mono">ssh</span>
             <input
               className="quick-connect-input mono"
               data-testid="quick-connect-input"
@@ -188,8 +203,9 @@ export function HostsDashboard({
                 if (e.key === "Enter") submitQuick();
               }}
             />
+            {!quickSpec.trim() && <span className="kbd-hint mono">⌘K</span>}
             <Button
-              variant={quickSpec.trim() ? "primary" : "secondary"}
+              variant={quickSpec.trim() ? "primary" : "ghost"}
               size="sm"
               disabled={!quickSpec.trim() || connectingId === "__quick__"}
               onClick={submitQuick}
@@ -252,6 +268,9 @@ export function HostsDashboard({
             <div className="host-list">
               {filtered.map((host) => {
                 const isBusy = connectingId === host.id;
+                const accentHex = ACCENT_COLORS[host.color] ?? ACCENT_COLORS.blue;
+                const isLive = Boolean(activeHostIds?.has(host.id));
+                const relTime = formatRelativeTime(host.last_connected_at);
                 return (
                   <div
                     key={host.id}
@@ -267,17 +286,48 @@ export function HostsDashboard({
                       setCtxMenu({ x, y, host });
                     }}
                   >
-                    <div className="host-name-cell">
+                    <div className="host-identity">
                       <span
-                        className="host-dot"
-                        style={{ background: ACCENT_COLORS[host.color] ?? ACCENT_COLORS.blue }}
-                      />
-                      <span className="host-name">{host.name}</span>
-                    </div>
+                        className="host-avatar"
+                        style={{
+                          color: accentHex,
+                          background: `color-mix(in srgb, ${accentHex} 14%, transparent)`,
+                          borderColor: `color-mix(in srgb, ${accentHex} 26%, transparent)`,
+                        }}
+                      >
+                        {host.source === "ssh_config" ? (
+                          <FileCode2 size={13} />
+                        ) : (
+                          <Server size={13} />
+                        )}
+                        {isLive && <span className="host-live-dot" />}
+                      </span>
 
-                    <div className="host-endpoint mono">
-                      {host.username}@{host.hostname}
-                      {host.port !== 22 ? `:${host.port}` : ""}
+                      <div className="host-title-stack">
+                        <div className="host-name-line">
+                          <span className="host-name">{host.name}</span>
+                          {host.proxy_jump && (
+                            <span className="host-meta-pill mono" title={`跳板机 ${host.proxy_jump}`}>
+                              ↳ {host.proxy_jump}
+                            </span>
+                          )}
+                          {host.forward_agent && (
+                            <span className="host-meta-pill" title="已启用 Agent 转发">
+                              <KeyRound size={10} />
+                            </span>
+                          )}
+                          {selectedGroup === "全部" && host.source === "ssh_config" && (
+                            <span className="host-meta-pill">SSH Config</span>
+                          )}
+                        </div>
+                        <div className="host-endpoint mono">
+                          <span>
+                            {host.username}@{host.hostname}
+                            {host.port !== 22 ? `:${host.port}` : ""}
+                          </span>
+                          {relTime && <span className="host-rel-time"> · {relTime}</span>}
+                        </div>
+                      </div>
                     </div>
 
                     <div className="host-row-right">
@@ -320,7 +370,7 @@ export function HostsDashboard({
                         </Button>
                       </div>
                       <Button
-                        variant="secondary"
+                        variant="ghost"
                         size="sm"
                         className="host-connect-btn"
                         disabled={isBusy}

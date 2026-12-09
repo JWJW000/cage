@@ -4,6 +4,8 @@ import {
   FileCode2,
   KeyRound,
   Lock,
+  Minus,
+  Plus,
   RefreshCw,
   Save,
   Search,
@@ -1425,33 +1427,102 @@ export function SettingsModal({
               </Field>
 
               <Field label="终端配色">
-                <SegmentedControl
-                  fullWidth
-                  value={draft.terminal_theme}
-                  onChange={(terminal_theme) => apply({ terminal_theme })}
-                  options={[
-                    { value: "graphite", label: "Graphite" },
-                    { value: "porcelain", label: "Porcelain" },
-                    { value: "tokyo-night", label: "Tokyo Night" },
-                    { value: "nord", label: "Nord" },
-                  ]}
-                />
+                <div className="theme-swatch-grid">
+                  {[
+                    {
+                      value: "graphite",
+                      label: "Graphite",
+                      bg: "#0c0c0e",
+                      fg: "#eceef2",
+                      accent: "#30d158",
+                      blue: "#409cff",
+                    },
+                    {
+                      value: "porcelain",
+                      label: "Porcelain",
+                      bg: "#ffffff",
+                      fg: "#141416",
+                      accent: "#15803d",
+                      blue: "#2563eb",
+                    },
+                    {
+                      value: "tokyo-night",
+                      label: "Tokyo Night",
+                      bg: "#131622",
+                      fg: "#c0caf5",
+                      accent: "#9ece6a",
+                      blue: "#7aa2f7",
+                    },
+                    {
+                      value: "nord",
+                      label: "Nord",
+                      bg: "#242933",
+                      fg: "#e5e9f0",
+                      accent: "#a3be8c",
+                      blue: "#88c0d0",
+                    },
+                  ].map((t) => {
+                    const active = draft.terminal_theme === t.value;
+                    return (
+                      <button
+                        key={t.value}
+                        type="button"
+                        className={`theme-swatch-card${active ? " is-active" : ""}`}
+                        onClick={() => apply({ terminal_theme: t.value })}
+                      >
+                        <span
+                          className="theme-swatch-preview"
+                          style={{ background: t.bg, color: t.fg }}
+                        >
+                          <span className="theme-swatch-line">
+                            <span className="theme-swatch-bar" style={{ background: t.accent, width: "36%" }} />
+                            <span className="theme-swatch-bar" style={{ background: t.blue, width: "28%" }} />
+                          </span>
+                          <span className="theme-swatch-line">
+                            <span
+                              className="theme-swatch-bar"
+                              style={{ background: t.fg, opacity: 0.45, width: "68%" }}
+                            />
+                          </span>
+                        </span>
+                        <span className="theme-swatch-name">{t.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </Field>
 
               <div className="form-grid">
                 <Field label="字号">
-                  <TextInput
-                    type="number"
-                    min={10}
-                    max={22}
-                    mono
-                    value={draft.terminal_font_size}
-                    onChange={(e) =>
-                      apply({
-                        terminal_font_size: Math.max(10, Math.min(22, Number(e.target.value) || 13)),
-                      })
-                    }
-                  />
+                  <div className="ui-stepper">
+                    <button
+                      type="button"
+                      className="ui-stepper-btn"
+                      title="减小字号"
+                      disabled={(draft.terminal_font_size || 13) <= 10}
+                      onClick={() =>
+                        apply({
+                          terminal_font_size: Math.max(10, (draft.terminal_font_size || 13) - 1),
+                        })
+                      }
+                    >
+                      <Minus size={12} />
+                    </button>
+                    <span className="ui-stepper-val mono">{draft.terminal_font_size || 13} px</span>
+                    <button
+                      type="button"
+                      className="ui-stepper-btn"
+                      title="增大字号"
+                      disabled={(draft.terminal_font_size || 13) >= 22}
+                      onClick={() =>
+                        apply({
+                          terminal_font_size: Math.min(22, (draft.terminal_font_size || 13) + 1),
+                        })
+                      }
+                    >
+                      <Plus size={12} />
+                    </button>
+                  </div>
                 </Field>
                 <Field label="行高">
                   <SegmentedControl

@@ -9,6 +9,7 @@ interface TunnelsPanelProps {
   hostId?: string | null;
   savedTunnels: TunnelSpec[];
   activeTunnels: ActiveTunnelInfo[];
+  width?: number;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
   onClose: () => void;
@@ -19,6 +20,7 @@ export function TunnelsPanel({
   hostId,
   savedTunnels,
   activeTunnels,
+  width,
   onRefresh,
   onNotify,
   onClose,
@@ -117,6 +119,7 @@ export function TunnelsPanel({
     <DrawerShell
       title="端口转发"
       testId="tunnels-drawer"
+      width={width}
       onClose={onClose}
       actions={
         <Button variant="secondary" size="sm" onClick={() => setCreating((v) => !v)}>
@@ -180,7 +183,11 @@ export function TunnelsPanel({
             const active = activeById.get(spec.id);
             const isRunning = Boolean(active);
             return (
-              <div key={spec.id} className="item-card" data-testid={`tunnel-card-${spec.id}`}>
+              <div
+                key={spec.id}
+                className={`item-card${isRunning ? " is-running" : ""}`}
+                data-testid={`tunnel-card-${spec.id}`}
+              >
                 <div className="item-card-row">
                   <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                     <Badge mono tone={isRunning ? "success" : "neutral"}>
@@ -190,21 +197,22 @@ export function TunnelsPanel({
                       {spec.name}
                     </span>
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="card-hover-action"
+                      title="删除"
+                      onClick={() => void handleDelete(spec)}
+                    >
+                      <Trash2 size={13} />
+                    </Button>
                     <Switch
                       checked={isRunning}
                       disabled={busyId === spec.id}
                       onChange={() => void handleToggle(spec)}
                       ariaLabel={spec.name}
                     />
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      title="删除"
-                      onClick={() => void handleDelete(spec)}
-                    >
-                      <Trash2 size={13} />
-                    </Button>
                   </div>
                 </div>
                 <div className="item-card-row">

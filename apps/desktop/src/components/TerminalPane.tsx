@@ -30,10 +30,10 @@ function resolveTerminalFontFamily(raw?: string | null): string {
 
 export const TERMINAL_THEMES: Record<string, ITheme> = {
   graphite: {
-    background: "#0c0c0e",
+    background: "#0a0b0e",
     foreground: "#eceef2",
     cursor: "#0a84ff",
-    cursorAccent: "#0c0c0e",
+    cursorAccent: "#0a0b0e",
     selectionBackground: "rgba(10, 132, 255, 0.28)",
     black: "#18181b",
     red: "#ff5f57",

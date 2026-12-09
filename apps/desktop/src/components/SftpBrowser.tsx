@@ -38,9 +38,29 @@ import { Button, ConfirmDialog, Dialog, DrawerShell, TextInput } from "./ui";
 interface SftpBrowserProps {
   sessionId: string;
   progress: SftpTransferProgress | null;
+  width?: number;
   onCdInTerminal?: (remoteDir: string) => void;
   onNotify: (msg: string, isError?: boolean) => void;
   onClose: () => void;
+}
+
+function fileAccentColor(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".sh") || lower.endsWith(".bash") || lower.endsWith(".zsh")) {
+    return "var(--green)";
+  }
+  if (
+    lower.endsWith(".yml") ||
+    lower.endsWith(".yaml") ||
+    lower.endsWith(".json") ||
+    lower.endsWith(".toml") ||
+    lower.endsWith(".conf") ||
+    lower.endsWith(".env") ||
+    lower.includes(".env.")
+  ) {
+    return "var(--amber)";
+  }
+  return "var(--text-secondary)";
 }
 
 function formatSize(bytes: number): string {
@@ -81,6 +101,7 @@ function parentRemote(cwd: string): string {
 export function SftpBrowser({
   sessionId,
   progress,
+  width,
   onCdInTerminal,
   onNotify,
   onClose,
@@ -343,6 +364,7 @@ export function SftpBrowser({
       <DrawerShell
         title="SFTP"
         testId="sftp-drawer"
+        width={width}
         containerRef={drawerRef}
         className={dragActive ? "sftp-drop-active" : ""}
         onClose={onClose}
@@ -582,7 +604,10 @@ export function SftpBrowser({
                 {entry.is_dir ? (
                   <Folder size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
                 ) : (
-                  <FileCode2 size={15} style={{ color: "var(--text-secondary)", flexShrink: 0 }} />
+                  <FileCode2
+                    size={15}
+                    style={{ color: fileAccentColor(entry.name), flexShrink: 0 }}
+                  />
                 )}
                 <span className="sftp-name">{entry.name}</span>
                 {!entry.is_dir && <span className="sftp-meta mono">{formatSize(entry.size)}</span>}

@@ -125,6 +125,7 @@ export const TERMINAL_THEMES: Record<string, ITheme> = {
 
 export interface TerminalController {
   writeBase64: (b64: string) => void;
+  writeInput: (data: string) => void;
   focus: () => void;
   openSearch: () => void;
   clear: () => void;
@@ -135,8 +136,10 @@ interface TerminalPaneProps {
   settings: BastionSettings;
   visible: boolean;
   focusedSplit?: boolean;
+  broadcastActive?: boolean;
   onFocus?: () => void;
   onUserInput?: () => void;
+  onBroadcastInput?: (data: string) => void;
   onOpenSftp?: () => void;
   registerController: (sessionId: string, ctrl: TerminalController | null) => void;
   pendingChunks?: string[];
@@ -150,8 +153,10 @@ export const TerminalPane = memo(function TerminalPane({
   settings,
   visible,
   focusedSplit,
+  broadcastActive,
   onFocus,
   onUserInput,
+  onBroadcastInput,
   onOpenSftp,
   registerController,
   pendingChunks = EMPTY_CHUNKS,
@@ -168,9 +173,11 @@ export const TerminalPane = memo(function TerminalPane({
   const rafFitRef = useRef<number | null>(null);
   const writeQueueRef = useRef<string>("");
   const writeInFlightRef = useRef<boolean>(false);
-  const enqueueWriteRef = useRef<(data: string) => void>(() => {});
+  const enqueueWriteRef = useRef<(data: string, mirror?: boolean) => void>(() => {});
   const onUserInputRef = useRef(onUserInput);
   onUserInputRef.current = onUserInput;
+  const onBroadcastInputRef = useRef(onBroadcastInput);
+  onBroadcastInputRef.current = onBroadcastInput;
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -277,11 +284,12 @@ export const TerminalPane = memo(function TerminalPane({
       });
     };
 
-    const enqueueWrite = (data: string) => {
+    const enqueueWrite = (data: string, mirror = true) => {
       if (!data || disposed) return;
       onUserInputRef.current?.();
       writeQueueRef.current += data;
       flushWriteQueue();
+      if (mirror) onBroadcastInputRef.current?.(data);
     };
     enqueueWriteRef.current = enqueueWrite;
 
@@ -372,6 +380,9 @@ export const TerminalPane = memo(function TerminalPane({
         } catch {
           // Ignore malformed chunk
         }
+      },
+      writeInput: (data: string) => {
+        enqueueWrite(data, false);
       },
       focus: () => term.focus(),
       openSearch: () => {
@@ -522,7 +533,7 @@ export const TerminalPane = memo(function TerminalPane({
 
   return (
     <div
-      className={`terminal-host${focusedSplit ? " focused-split" : ""}`}
+      className={`terminal-host${focusedSplit ? " focused-split" : ""}${broadcastActive ? " broadcast-active" : ""}`}
       style={{ background: termTheme.background }}
       onMouseDown={(e) => {
         onFocus?.();

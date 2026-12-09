@@ -429,6 +429,9 @@ export class DemoBackend {
         } else if (cmd === "exit") {
           this.emitText(sessionId, `\r\nlogout\r\n`);
           this.onTermExit?.(sessionId, "exit 0");
+        } else if (cmd === "simulate-drop") {
+          this.emitText(sessionId, `\r\nConnection reset by peer\r\n`);
+          this.onTermExit?.(sessionId, "连接意外断开");
         } else if (cmd === "whoami") {
           this.emitText(sessionId, `\r\n${sess.username}\r\n${prompt}`);
         } else if (cmd.startsWith("ls")) {
@@ -636,6 +639,8 @@ export class DemoBackend {
       color: "blue",
       startup_command: null,
       keepalive_secs: input.keepalive_secs || 20,
+      forward_agent:
+        input.forward_agent ?? (idx >= 0 ? Boolean(this.sshConfigHosts[idx].forward_agent) : false),
       source: "ssh_config",
       config_file: input.config_file || "~/.ssh/config",
       last_connected_at: null,
@@ -661,6 +666,7 @@ export class DemoBackend {
       if (h.port !== 22) lines.push(`    Port ${h.port}`);
       if (h.identity_file) lines.push(`    IdentityFile ${h.identity_file}`);
       if (h.proxy_jump) lines.push(`    ProxyJump ${h.proxy_jump}`);
+      if (h.forward_agent) lines.push("    ForwardAgent yes");
       return lines.join("\n");
     });
     return {
@@ -699,6 +705,7 @@ export class DemoBackend {
             color: "blue",
             startup_command: null,
             keepalive_secs: 20,
+            forward_agent: false,
             source: "ssh_config",
             config_file: "~/.ssh/config",
             last_connected_at: null,
@@ -713,6 +720,9 @@ export class DemoBackend {
           cur.identity_file = val;
           cur.auth_kind = "key";
         } else if (key === "proxyjump") cur.proxy_jump = val;
+        else if (key === "forwardagent") {
+          cur.forward_agent = val.toLowerCase() === "yes" || val.toLowerCase() === "true";
+        }
       }
     }
     if (cur) parsed.push(cur);

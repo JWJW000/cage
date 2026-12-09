@@ -12,6 +12,7 @@ export interface HostProfile {
   color: string;
   startup_command?: string | null;
   keepalive_secs: number;
+  forward_agent?: boolean;
   source: "vault" | "ssh_config" | string;
   config_file?: string | null;
   last_connected_at?: string | null;
@@ -28,6 +29,7 @@ export interface SshConfigHostInput {
   identity_file?: string | null;
   proxy_jump?: string | null;
   keepalive_secs?: number | null;
+  forward_agent?: boolean | null;
 }
 
 export interface SshConfigRawDoc {
@@ -139,6 +141,7 @@ export interface ConnectRequest {
   passphrase?: string | null;
   proxy_jump?: string | null;
   keepalive_secs: number;
+  forward_agent?: boolean;
   cols: number;
   rows: number;
   startup_command?: string | null;

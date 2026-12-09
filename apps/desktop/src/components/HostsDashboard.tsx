@@ -1,4 +1,5 @@
 import {
+  Copy,
   FileCode2,
   FolderOpen,
   Layers,
@@ -10,9 +11,19 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { HostProfile } from "../types";
 import { ACCENT_COLORS, Button, EmptyState, TextInput } from "./ui";
+
+function buildSshCommand(host: HostProfile): string {
+  const parts = ["ssh"];
+  if (host.forward_agent) parts.push("-A");
+  if (host.port && host.port !== 22) parts.push("-p", String(host.port));
+  if (host.proxy_jump) parts.push("-J", host.proxy_jump);
+  if (host.identity_file) parts.push("-i", host.identity_file);
+  parts.push(`${host.username}@${host.hostname}`);
+  return parts.join(" ");
+}
 
 interface HostsDashboardProps {
   vaultHosts: HostProfile[];
@@ -42,6 +53,25 @@ export function HostsDashboard({
   const [quickSpec, setQuickSpec] = useState("");
   const [search, setSearch] = useState("");
   const [selectedGroup, setSelectedGroup] = useState("全部");
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; host: HostProfile } | null>(null);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const dismiss = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setCtxMenu(null);
+      }
+    };
+    window.addEventListener("mousedown", dismiss);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", dismiss);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [ctxMenu]);
 
   const allHosts = useMemo(
     () => [...vaultHosts, ...sshConfigHosts],
@@ -228,6 +258,14 @@ export function HostsDashboard({
                     className="host-row"
                     data-testid={`host-card-${host.name}`}
                     onDoubleClick={() => void onConnectHost(host)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      const menuW = 176;
+                      const menuH = 190;
+                      const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+                      const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+                      setCtxMenu({ x, y, host });
+                    }}
                   >
                     <div className="host-name-cell">
                       <span
@@ -301,6 +339,88 @@ export function HostsDashboard({
           )}
         </div>
       </div>
+
+      {ctxMenu && (
+        <div
+          className="ctx-menu"
+          data-testid="host-context-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              const target = ctxMenu.host;
+              setCtxMenu(null);
+              void onConnectHost(target);
+            }}
+          >
+            <span className="ctx-menu-label">
+              <Terminal size={13} />
+              <span>连接</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              const target = ctxMenu.host;
+              setCtxMenu(null);
+              void onConnectHost(target, "sftp");
+            }}
+          >
+            <span className="ctx-menu-label">
+              <FolderOpen size={13} />
+              <span>打开 SFTP</span>
+            </span>
+          </button>
+          <div className="ctx-menu-sep" />
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              const target = ctxMenu.host;
+              setCtxMenu(null);
+              onEditHost(target);
+            }}
+          >
+            <span className="ctx-menu-label">
+              <Pencil size={13} />
+              <span>编辑</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              const cmd = buildSshCommand(ctxMenu.host);
+              setCtxMenu(null);
+              void navigator.clipboard?.writeText(cmd).catch(() => {});
+            }}
+          >
+            <span className="ctx-menu-label">
+              <Copy size={13} />
+              <span>拷贝 SSH 命令</span>
+            </span>
+          </button>
+          <div className="ctx-menu-sep" />
+          <button
+            type="button"
+            className="ctx-menu-item danger"
+            onClick={() => {
+              const target = ctxMenu.host;
+              setCtxMenu(null);
+              onRequestDeleteHost(target);
+            }}
+          >
+            <span className="ctx-menu-label">
+              <Trash2 size={13} />
+              <span>删除</span>
+            </span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

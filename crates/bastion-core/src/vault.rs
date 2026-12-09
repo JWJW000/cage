@@ -26,6 +26,8 @@ pub struct HostProfile {
     pub color: String,
     pub startup_command: Option<String>,
     pub keepalive_secs: u64,
+    #[serde(default)]
+    pub forward_agent: bool,
     /// "vault" | "ssh_config"
     pub source: String,
     #[serde(default)]
@@ -51,6 +53,7 @@ impl Default for HostProfile {
             color: "blue".into(),
             startup_command: None,
             keepalive_secs: 20,
+            forward_agent: false,
             source: "vault".into(),
             config_file: None,
             last_connected_at: None,

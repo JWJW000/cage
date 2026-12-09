@@ -4,11 +4,13 @@ import {
   Columns2,
   FolderOpen,
   Plus,
+  Radio,
   RotateCw,
   Search,
   Server,
   Settings,
   Unplug,
+  WifiOff,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -67,7 +69,23 @@ type RightTool = "none" | "sftp" | "tunnels" | "snippets";
 interface PendingConnectFlow {
   req: ConnectRequest;
   openTool?: "sftp";
+  replaceSessionId?: string;
   error: StructuredIpcError;
+}
+
+interface ReconnectState {
+  attempt: number;
+  maxAttempts: number;
+  secondsLeft: number;
+  retrying: boolean;
+  exhausted: boolean;
+}
+
+const RECONNECT_BACKOFF_SECS = [2, 4, 8, 15, 30] as const;
+
+function isCleanExitReason(reason: string): boolean {
+  const r = reason.trim();
+  return r === "用户主动断开" || r === "exit 0" || r === "远端 Shell 退出 (code 0)";
 }
 
 const DEFAULT_SETTINGS: BastionSettings = {
@@ -124,7 +142,9 @@ export function App() {
   const [exitedIds, setExitedIds] = useState<Set<string>>(new Set());
   const [activeTab, setActiveTab] = useState<string>("hosts");
   const [splitSecondId, setSplitSecondId] = useState<string | null>(null);
+  const [broadcastMode, setBroadcastMode] = useState(false);
   const [focusedPaneId, setFocusedPaneId] = useState<string | null>(null);
+  const [reconnectBySession, setReconnectBySession] = useState<Record<string, ReconnectState>>({});
   const [rightTool, setRightTool] = useState<RightTool>("none");
   const [activeTunnels, setActiveTunnels] = useState<ActiveTunnelInfo[]>([]);
   const [telemetryBySession, setTelemetryBySession] = useState<Record<string, ServerTelemetry>>({});
@@ -151,6 +171,9 @@ export function App() {
 
   const controllersRef = useRef<Map<string, TerminalController>>(new Map());
   const connectReqsRef = useRef<Map<string, ConnectRequest>>(new Map());
+  const closingIdsRef = useRef<Set<string>>(new Set());
+  const reconnectRef = useRef<Record<string, ReconnectState>>({});
+  reconnectRef.current = reconnectBySession;
   const lastUserInputAtRef = useRef<number>(0);
   const [pendingChunks, setPendingChunks] = useState<Record<string, string[]>>({});
   const toastTimerRef = useRef<number | null>(null);
@@ -298,6 +321,25 @@ export function App() {
       },
       (evt) => {
         setExitedIds((prev) => new Set(prev).add(evt.session_id));
+        if (closingIdsRef.current.has(evt.session_id)) {
+          closingIdsRef.current.delete(evt.session_id);
+          return;
+        }
+        if (isCleanExitReason(evt.reason)) return;
+        if (!connectReqsRef.current.has(evt.session_id)) return;
+        setReconnectBySession((prev) => {
+          if (prev[evt.session_id]) return prev;
+          return {
+            ...prev,
+            [evt.session_id]: {
+              attempt: 1,
+              maxAttempts: RECONNECT_BACKOFF_SECS.length,
+              secondsLeft: RECONNECT_BACKOFF_SECS[0],
+              retrying: false,
+              exhausted: false,
+            },
+          };
+        });
       },
       (p) => {
         setSftpProgress(p.done ? null : p);
@@ -364,6 +406,12 @@ export function App() {
         });
         if (replaceSessionId) {
           connectReqsRef.current.delete(replaceSessionId);
+          setReconnectBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
           setExitedIds((prev) => {
             const next = new Set(prev);
             next.delete(replaceSessionId);
@@ -372,20 +420,22 @@ export function App() {
           setSessions((prev) =>
             prev.map((s) => (s.session_id === replaceSessionId ? summary : s)),
           );
-          if (splitSecondId === replaceSessionId) setSplitSecondId(summary.session_id);
+          setActiveTab((cur) => (cur === replaceSessionId ? summary.session_id : cur));
+          setFocusedPaneId((cur) => (cur === replaceSessionId ? summary.session_id : cur));
+          setSplitSecondId((cur) => (cur === replaceSessionId ? summary.session_id : cur));
         } else {
           setSessions((prev) => [...prev, summary]);
+          setActiveTab(summary.session_id);
+          setFocusedPaneId(summary.session_id);
         }
-        setActiveTab(summary.session_id);
-        setFocusedPaneId(summary.session_id);
         if (openTool === "sftp") setRightTool("sftp");
         await refreshBootstrap();
       } catch (rawErr) {
         const err = parseIpcError(rawErr);
         if (err.code === "HOST_KEY_UNKNOWN" || err.code === "HOST_KEY_MISMATCH") {
-          setHostKeyFlow({ req, openTool, error: err });
+          setHostKeyFlow({ req, openTool, replaceSessionId, error: err });
         } else if (err.code === "AUTH_FAILED") {
-          setAuthFlow({ req, openTool, error: err });
+          setAuthFlow({ req, openTool, replaceSessionId, error: err });
         } else {
           notify(err.message, true);
         }
@@ -393,7 +443,7 @@ export function App() {
         setConnectingId(null);
       }
     },
-    [notify, refreshBootstrap, splitSecondId],
+    [notify, refreshBootstrap],
   );
 
   const handleConnectHost = useCallback(
@@ -418,6 +468,7 @@ export function App() {
         passphrase: transientPassphrase || null,
         proxy_jump: host.proxy_jump ?? null,
         keepalive_secs: host.keepalive_secs || boot?.settings.default_keepalive_secs || 20,
+        forward_agent: Boolean(host.forward_agent),
         cols,
         rows,
         startup_command: host.startup_command ?? null,
@@ -465,6 +516,13 @@ export function App() {
 
   const handleCloseSession = useCallback(
     async (sessionId: string) => {
+      closingIdsRef.current.add(sessionId);
+      setReconnectBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
       try {
         await disconnectSession(sessionId);
       } catch {
@@ -478,7 +536,10 @@ export function App() {
         }
         return next;
       });
-      if (splitSecondId === sessionId) setSplitSecondId(null);
+      if (splitSecondId === sessionId) {
+        setSplitSecondId(null);
+        setBroadcastMode(false);
+      }
       setExitedIds((prev) => {
         if (!prev.has(sessionId)) return prev;
         const next = new Set(prev);
@@ -502,10 +563,21 @@ export function App() {
     [activeTab, splitSecondId, refreshBootstrap],
   );
 
+  const cancelAutoReconnect = useCallback((sessionId: string) => {
+    setReconnectBySession((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  }, []);
+
   const handleReconnectSession = useCallback(
     async (sessionId: string) => {
       const savedReq = connectReqsRef.current.get(sessionId);
       if (!savedReq) return;
+      cancelAutoReconnect(sessionId);
+      closingIdsRef.current.add(sessionId);
       try {
         await disconnectSession(sessionId);
       } catch {
@@ -513,22 +585,159 @@ export function App() {
       }
       await executeConnect(savedReq, undefined, false, sessionId);
     },
-    [executeConnect],
+    [cancelAutoReconnect, executeConnect],
   );
+
+  const attemptAutoReconnect = useCallback(
+    async (sessionId: string, attempt: number) => {
+      const savedReq = connectReqsRef.current.get(sessionId);
+      if (!savedReq) {
+        cancelAutoReconnect(sessionId);
+        return;
+      }
+      setReconnectBySession((prev) => {
+        const cur = prev[sessionId];
+        if (!cur) return prev;
+        return { ...prev, [sessionId]: { ...cur, retrying: true, secondsLeft: 0 } };
+      });
+      try {
+        const summary = await connectSsh(savedReq, false);
+        connectReqsRef.current.delete(sessionId);
+        connectReqsRef.current.set(summary.session_id, {
+          ...savedReq,
+          password: null,
+          passphrase: null,
+        });
+        setReconnectBySession((prev) => {
+          if (!(sessionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+        setExitedIds((prev) => {
+          const next = new Set(prev);
+          next.delete(sessionId);
+          return next;
+        });
+        setSessions((prev) =>
+          prev.map((s) => (s.session_id === sessionId ? summary : s)),
+        );
+        setActiveTab((cur) => (cur === sessionId ? summary.session_id : cur));
+        setFocusedPaneId((cur) => (cur === sessionId ? summary.session_id : cur));
+        setSplitSecondId((cur) => (cur === sessionId ? summary.session_id : cur));
+        await refreshBootstrap();
+      } catch (rawErr) {
+        const err = parseIpcError(rawErr);
+        if (err.code === "HOST_KEY_UNKNOWN" || err.code === "HOST_KEY_MISMATCH") {
+          cancelAutoReconnect(sessionId);
+          setHostKeyFlow({ req: savedReq, replaceSessionId: sessionId, error: err });
+        } else if (err.code === "AUTH_FAILED") {
+          cancelAutoReconnect(sessionId);
+          setAuthFlow({ req: savedReq, replaceSessionId: sessionId, error: err });
+        } else if (attempt < RECONNECT_BACKOFF_SECS.length) {
+          const nextAttempt = attempt + 1;
+          setReconnectBySession((prev) => {
+            if (!prev[sessionId]) return prev;
+            return {
+              ...prev,
+              [sessionId]: {
+                attempt: nextAttempt,
+                maxAttempts: RECONNECT_BACKOFF_SECS.length,
+                secondsLeft: RECONNECT_BACKOFF_SECS[nextAttempt - 1],
+                retrying: false,
+                exhausted: false,
+              },
+            };
+          });
+        } else {
+          setReconnectBySession((prev) => {
+            const cur = prev[sessionId];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [sessionId]: { ...cur, retrying: false, exhausted: true, secondsLeft: 0 },
+            };
+          });
+        }
+      }
+    },
+    [cancelAutoReconnect, refreshBootstrap],
+  );
+
+  const attemptAutoReconnectRef = useRef(attemptAutoReconnect);
+  attemptAutoReconnectRef.current = attemptAutoReconnect;
+
+  const hasPendingReconnects = Object.keys(reconnectBySession).length > 0;
+
+  useEffect(() => {
+    if (!hasPendingReconnects) return;
+    const timer = window.setInterval(() => {
+      const current = reconnectRef.current;
+      const ready: Array<[string, number]> = [];
+      let changed = false;
+      const next: Record<string, ReconnectState> = { ...current };
+      for (const [sid, st] of Object.entries(current)) {
+        if (st.retrying || st.exhausted) continue;
+        changed = true;
+        if (st.secondsLeft <= 1) {
+          next[sid] = { ...st, secondsLeft: 0, retrying: true };
+          ready.push([sid, st.attempt]);
+        } else {
+          next[sid] = { ...st, secondsLeft: st.secondsLeft - 1 };
+        }
+      }
+      if (changed) {
+        reconnectRef.current = next;
+        setReconnectBySession(next);
+      }
+      for (const [sid, attempt] of ready) {
+        void attemptAutoReconnectRef.current(sid, attempt);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasPendingReconnects]);
+
+  useEffect(() => {
+    const onOnline = () => {
+      for (const [sid, st] of Object.entries(reconnectRef.current)) {
+        if (!st.retrying) {
+          void attemptAutoReconnectRef.current(sid, st.exhausted ? 1 : st.attempt);
+        }
+      }
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, []);
+
+  useEffect(() => {
+    if (!splitSecondId) setBroadcastMode(false);
+  }, [splitSecondId]);
 
   const handleRunSnippet = useCallback(
     (cmd: string, execute: boolean) => {
+      const payload = execute ? `${cmd}\r` : cmd;
+      if (broadcastMode && splitSecondId && activeSession) {
+        const targets = [activeSession.session_id, splitSecondId];
+        for (const tid of targets) {
+          if (!exitedIds.has(tid)) {
+            void terminalWrite(tid, payload);
+          }
+        }
+        controllersRef.current.get(focusedPaneId || activeSession.session_id)?.focus();
+        return;
+      }
       const targetId = focusedPaneId || activeSession?.session_id;
       if (!targetId) return;
-      void terminalWrite(targetId, execute ? `${cmd}\r` : cmd);
+      void terminalWrite(targetId, payload);
       controllersRef.current.get(targetId)?.focus();
     },
-    [focusedPaneId, activeSession],
+    [broadcastMode, splitSecondId, activeSession, exitedIds, focusedPaneId],
   );
 
   const handleToggleSplit = useCallback(async () => {
     if (splitSecondId) {
       setSplitSecondId(null);
+      setBroadcastMode(false);
       return;
     }
     const other = sessions.find((s) => s.session_id !== activeTab);
@@ -849,6 +1058,23 @@ export function App() {
                     <Columns2 size={13} />
                     分屏
                   </Button>
+                  {splitSecondId && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      active={broadcastMode}
+                      data-testid="toggle-broadcast-btn"
+                      title="向两个分屏同步输入"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setBroadcastMode((v) => !v);
+                        focusActiveTerminal(activeSession.session_id);
+                      }}
+                    >
+                      <Radio size={13} />
+                      广播
+                    </Button>
+                  )}
                   {activeSession.kind === "ssh" && (
                     <>
                       <Button
@@ -895,7 +1121,9 @@ export function App() {
                     <Code2 size={13} />
                     命令片段
                   </Button>
-                  {activeSession.kind === "ssh" && exitedIds.has(activeSession.session_id) && (
+                  {activeSession.kind === "ssh" &&
+                    exitedIds.has(activeSession.session_id) &&
+                    !reconnectBySession[activeSession.session_id] && (
                     <Button
                       variant="primary"
                       size="sm"
@@ -918,6 +1146,65 @@ export function App() {
                     断开
                   </Button>
                 </div>
+              </div>
+            )}
+
+            {activeSession && reconnectBySession[activeSession.session_id] && (
+              <div className="reconnect-strip" data-testid="reconnect-strip">
+                <span className="reconnect-strip-label">
+                  <WifiOff size={12} />
+                  <span>
+                    {reconnectBySession[activeSession.session_id].retrying
+                      ? `正在重连 · ${reconnectBySession[activeSession.session_id].attempt}/${reconnectBySession[activeSession.session_id].maxAttempts}`
+                      : reconnectBySession[activeSession.session_id].exhausted
+                        ? "连接已中断"
+                        : `连接已中断 · ${reconnectBySession[activeSession.session_id].secondsLeft}s 后重连 · ${reconnectBySession[activeSession.session_id].attempt}/${reconnectBySession[activeSession.session_id].maxAttempts}`}
+                  </span>
+                </span>
+                <div className="reconnect-strip-actions">
+                  {!reconnectBySession[activeSession.session_id].retrying && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      data-testid="reconnect-now-btn"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => void handleReconnectSession(activeSession.session_id)}
+                    >
+                      <RotateCw size={12} />
+                      立即重连
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    data-testid="reconnect-cancel-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => cancelAutoReconnect(activeSession.session_id)}
+                  >
+                    取消
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {broadcastMode && splitSecondId && (
+              <div className="broadcast-strip" data-testid="broadcast-strip">
+                <span className="broadcast-strip-label">
+                  <Radio size={12} />
+                  <span>广播输入 · 2 窗格</span>
+                </span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid="broadcast-close-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setBroadcastMode(false);
+                    focusActiveTerminal();
+                  }}
+                >
+                  关闭
+                </Button>
               </div>
             )}
 
@@ -956,8 +1243,26 @@ export function App() {
                         settings={boot?.settings ?? DEFAULT_SETTINGS}
                         visible={isVis}
                         focusedSplit={Boolean(splitSecondId) && focusedPaneId === s.session_id}
+                        broadcastActive={Boolean(broadcastMode && splitSecondId && isVis)}
                         onFocus={() => setFocusedPaneId(s.session_id)}
                         onUserInput={markUserInput}
+                        onBroadcastInput={
+                          broadcastMode && splitSecondId && activeSession && isVis
+                            ? (data) => {
+                                const siblingId =
+                                  s.session_id === activeSession.session_id
+                                    ? splitSecondId
+                                    : activeSession.session_id;
+                                if (
+                                  siblingId &&
+                                  siblingId !== s.session_id &&
+                                  !exitedIds.has(siblingId)
+                                ) {
+                                  controllersRef.current.get(siblingId)?.writeInput(data);
+                                }
+                              }
+                            : undefined
+                        }
                         onOpenSftp={
                           s.kind === "ssh"
                             ? () => setRightTool("sftp")
@@ -1067,6 +1372,7 @@ export function App() {
                 color: "blue",
                 startup_command: null,
                 keepalive_secs: input.keepalive_secs ?? 20,
+                forward_agent: Boolean(input.forward_agent),
                 source: "ssh_config",
                 config_file: input.config_file ?? null,
                 last_connected_at: null,
@@ -1117,6 +1423,8 @@ export function App() {
             void executeConnect(
               { ...flow.req, host_key_policy: "trust_and_save" },
               flow.openTool,
+              false,
+              flow.replaceSessionId,
             );
           }}
           onAcceptOnce={() => {
@@ -1125,6 +1433,8 @@ export function App() {
             void executeConnect(
               { ...flow.req, host_key_policy: "accept_once" },
               flow.openTool,
+              false,
+              flow.replaceSessionId,
             );
           }}
           onCancel={() => setHostKeyFlow(null)}
@@ -1155,6 +1465,7 @@ export function App() {
               },
               flow.openTool,
               payload.saveToKeychain,
+              flow.replaceSessionId,
             );
           }}
           onCancel={() => setAuthFlow(null)}

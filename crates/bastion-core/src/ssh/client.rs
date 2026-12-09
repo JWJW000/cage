@@ -30,6 +30,7 @@ pub struct BastionClientHandler {
     known_hosts_file: Option<PathBuf>,
     host_key_error: Arc<StdMutex<HostKeyDecisionSlot>>,
     remote_forwards: RemoteForwardMap,
+    allow_agent_forward: bool,
 }
 
 impl client::Handler for BastionClientHandler {
@@ -131,6 +132,62 @@ impl client::Handler for BastionClientHandler {
         });
         Ok(())
     }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        if !self.allow_agent_forward {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+
+        #[cfg(unix)]
+        {
+            let Ok(sock_path) = std::env::var("SSH_AUTH_SOCK") else {
+                reply
+                    .reject(russh::ChannelOpenFailure::ConnectFailed)
+                    .await;
+                return Ok(());
+            };
+            let trimmed = sock_path.trim();
+            if trimmed.is_empty() {
+                reply
+                    .reject(russh::ChannelOpenFailure::ConnectFailed)
+                    .await;
+                return Ok(());
+            }
+            match tokio::net::UnixStream::connect(trimmed).await {
+                Ok(mut agent_stream) => {
+                    reply.accept().await;
+                    tokio::spawn(async move {
+                        let mut ssh_stream = channel.into_stream();
+                        let _ =
+                            tokio::io::copy_bidirectional(&mut ssh_stream, &mut agent_stream).await;
+                    });
+                }
+                Err(_) => {
+                    reply
+                        .reject(russh::ChannelOpenFailure::ConnectFailed)
+                        .await;
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = channel;
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            Ok(())
+        }
+    }
 }
 
 pub enum ShellCommand {
@@ -164,6 +221,7 @@ impl SshShellSender {
 pub struct ConnectedSshSession {
     pub handle: Arc<Handle<BastionClientHandler>>,
     pub remote_forwards: RemoteForwardMap,
+    forward_agent: bool,
     _jump_guard: Option<Box<ConnectedSshSession>>,
     sftp_cache: Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
 }
@@ -412,6 +470,7 @@ impl ConnectedSshSession {
                 known_hosts_file: req.known_hosts_path.clone(),
                 host_key_error: Arc::clone(&host_key_error),
                 remote_forwards: Arc::clone(&remote_forwards),
+                allow_agent_forward: req.forward_agent,
             };
 
             let (connect_res, jump_guard) = if let Some(jump_spec) = req
@@ -495,6 +554,7 @@ impl ConnectedSshSession {
             Ok(Self {
                 handle: Arc::new(handle),
                 remote_forwards,
+                forward_agent: req.forward_agent,
                 _jump_guard: jump_guard,
                 sftp_cache: Mutex::new(None),
             })
@@ -521,6 +581,14 @@ impl ConnectedSshSession {
             .request_pty(true, "xterm-256color", cols, rows, 0, 0, STANDARD_PTY_MODES)
             .await
             .map_err(|e| BastionError::Ssh(format!("请求 PTY 失败: {e}")))?;
+        #[cfg(unix)]
+        if self.forward_agent
+            && std::env::var("SSH_AUTH_SOCK")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        {
+            let _ = channel.agent_forward(false).await;
+        }
         channel
             .request_shell(true)
             .await

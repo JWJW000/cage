@@ -116,11 +116,13 @@ export function Switch({
   onChange,
   disabled = false,
   ariaLabel,
+  testId,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   disabled?: boolean;
   ariaLabel?: string;
+  testId?: string;
 }) {
   return (
     <button
@@ -128,6 +130,7 @@ export function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={ariaLabel}
+      data-testid={testId}
       disabled={disabled}
       className={`ui-switch${checked ? " is-on" : ""}`}
       onClick={() => onChange(!checked)}

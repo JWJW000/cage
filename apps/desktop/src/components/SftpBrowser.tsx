@@ -88,6 +88,8 @@ export function SftpBrowser({
   const drawerRef = useRef<HTMLElement | null>(null);
   const cwdRef = useRef(".");
   const [cwd, setCwd] = useState(".");
+  const [editingPath, setEditingPath] = useState(false);
+  const [pathDraft, setPathDraft] = useState("");
   const [entries, setEntries] = useState<SftpEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
@@ -319,6 +321,18 @@ export function SftpBrowser({
     }
   };
 
+  const startPathEdit = () => {
+    setPathDraft(cwd === "." ? "/" : cwd);
+    setEditingPath(true);
+  };
+
+  const submitPathJump = () => {
+    const next = pathDraft.trim();
+    setEditingPath(false);
+    if (!next) return;
+    void loadDir(next);
+  };
+
   const pct =
     progress && progress.total_bytes > 0
       ? Math.min(100, Math.round((progress.transferred_bytes / progress.total_bytes) * 100))
@@ -384,15 +398,62 @@ export function SftpBrowser({
         }
         subHeader={
           <>
-            <div className="breadcrumb-bar mono">
-              {crumbs.map((c, idx) => (
-                <span key={c.path} style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
-                  {idx > 1 && <span style={{ color: "var(--text-muted)" }}>/</span>}
-                  <button type="button" className="crumb-btn" onClick={() => void loadDir(c.path)}>
-                    {c.label}
+            <div
+              className="breadcrumb-bar mono"
+              onClick={(e) => {
+                if (!editingPath && e.target === e.currentTarget) startPathEdit();
+              }}
+            >
+              {editingPath ? (
+                <input
+                  autoFocus
+                  className="breadcrumb-path-input mono"
+                  data-testid="sftp-path-input"
+                  value={pathDraft}
+                  placeholder="/etc/nginx"
+                  onFocus={(e) => e.currentTarget.select()}
+                  onChange={(e) => setPathDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      submitPathJump();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setEditingPath(false);
+                    }
+                  }}
+                  onBlur={() => setEditingPath(false)}
+                />
+              ) : (
+                <>
+                  <div className="breadcrumb-crumbs">
+                    {crumbs.map((c, idx) => (
+                      <span
+                        key={c.path}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 2 }}
+                      >
+                        {idx > 1 && <span style={{ color: "var(--text-muted)" }}>/</span>}
+                        <button
+                          type="button"
+                          className="crumb-btn"
+                          onClick={() => void loadDir(c.path)}
+                        >
+                          {c.label}
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="crumb-edit-btn"
+                    data-testid="sftp-edit-path-btn"
+                    title="输入路径跳转"
+                    onClick={startPathEdit}
+                  >
+                    <Pencil size={11} />
                   </button>
-                </span>
-              ))}
+                </>
+              )}
             </div>
             <div className="drawer-subheader">
               <TextInput

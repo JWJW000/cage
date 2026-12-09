@@ -36,6 +36,13 @@ class TestBastionDesktopUi(unittest.TestCase):
             self.assertTrue(page.get_by_test_id("host-card-prod-api-01").is_visible())
             self._snap(page, "01_hosts_dark")
 
+            # 1b. Hosts row right-click context menu opens & dismisses with Escape
+            page.get_by_test_id("host-card-prod-api-01").click(button="right")
+            page.get_by_test_id("host-context-menu").wait_for(state="visible")
+            self._snap(page, "01b_host_context_menu_dark")
+            page.keyboard.press("Escape")
+            page.get_by_test_id("host-context-menu").wait_for(state="detached")
+
             # Clean UI copy check: no Chinese/English parenthetical explanations in buttons/headings
             bad_ui_copy = page.evaluate("""() => {
                 const els = Array.from(document.querySelectorAll('button, label, h1, h2, h3, .ui-drawer-title'));
@@ -88,6 +95,14 @@ class TestBastionDesktopUi(unittest.TestCase):
             modal.get_by_test_id("host-key-paste-submit").click()
             modal.get_by_test_id("host-key-paste-panel").wait_for(state="detached")
             self.assertIn("pasted-deploy.pem", modal.get_by_test_id("host-key-chip").inner_text())
+
+            # Advanced tab: Agent Forwarding defaults to OFF and can be opted in
+            modal.get_by_test_id("host-tab-advanced").click()
+            fa_switch = modal.get_by_test_id("host-forward-agent-switch")
+            fa_switch.wait_for(state="visible")
+            self.assertEqual(fa_switch.get_attribute("aria-checked"), "false")
+            fa_switch.click()
+            self.assertEqual(fa_switch.get_attribute("aria-checked"), "true")
 
             modal.get_by_test_id("host-save-btn").click()
             page.get_by_test_id("host-card-edge-sg-01").wait_for(state="visible")
@@ -191,6 +206,14 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("remote-editor-modal").get_by_role("button", name="已保存").wait_for(state="visible")
             page.keyboard.press("Escape")
 
+            # 5b. SFTP direct path jump via inline path input
+            page.get_by_test_id("sftp-edit-path-btn").click()
+            path_input = page.get_by_test_id("sftp-path-input")
+            path_input.wait_for(state="visible")
+            path_input.fill("/etc/nginx")
+            path_input.press("Enter")
+            page.get_by_test_id("sftp-row-nginx.conf").wait_for(state="visible")
+
             # 6. Open Port Forwarding drawer -> verify live metrics & toggle Grafana tunnel switch
             page.get_by_test_id("toggle-tunnels-btn").click()
             page.get_by_test_id("tunnels-drawer").wait_for(state="visible")
@@ -218,6 +241,30 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("toggle-split-btn").click()
             page.wait_for_timeout(200)
             self.assertGreaterEqual(page.locator(".xterm").count(), 2)
+
+            # 7b. Split-pane broadcast input toggle & strip
+            page.get_by_test_id("toggle-broadcast-btn").click()
+            page.get_by_test_id("broadcast-strip").wait_for(state="visible")
+            page.wait_for_timeout(120)
+            self._snap(page, "04c_split_broadcast_dark")
+            page.locator(".xterm").first.click()
+            page.keyboard.type("echo broadcast_ok")
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(120)
+            page.get_by_test_id("broadcast-close-btn").click()
+            page.get_by_test_id("broadcast-strip").wait_for(state="detached")
+            page.get_by_test_id("toggle-split-btn").click()
+            page.wait_for_timeout(120)
+
+            # 7c. Unexpected SSH drop triggers inline auto-reconnect bar & immediate reconnect recovers
+            page.locator(".xterm").first.click()
+            page.keyboard.type("simulate-drop")
+            page.keyboard.press("Enter")
+            page.get_by_test_id("reconnect-strip").wait_for(state="visible", timeout=4000)
+            page.wait_for_timeout(120)
+            self._snap(page, "04d_reconnect_strip_dark")
+            page.get_by_test_id("reconnect-now-btn").click()
+            page.get_by_test_id("reconnect-strip").wait_for(state="detached", timeout=4000)
 
             # 8. Open Command Palette
             page.get_by_test_id("open-palette-btn").click()

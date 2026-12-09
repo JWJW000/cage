@@ -19,7 +19,7 @@ pub struct LocalSshKeyInfo {
     pub managed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SshConfigHostInput {
     /// Existing alias when updating; None when appending a new Host block
     pub original_alias: Option<String>,
@@ -32,6 +32,8 @@ pub struct SshConfigHostInput {
     pub identity_file: Option<String>,
     pub proxy_jump: Option<String>,
     pub keepalive_secs: Option<u64>,
+    #[serde(default)]
+    pub forward_agent: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -44,6 +46,7 @@ struct RawHostBlock {
     identity_file: Option<String>,
     proxy_jump: Option<String>,
     keepalive_secs: Option<u64>,
+    forward_agent: Option<bool>,
 }
 
 fn split_ssh_config_line(line: &str) -> Option<(String, String)> {
@@ -253,6 +256,13 @@ fn parse_blocks_recursive(
                             }
                         }
                     }
+                    "forwardagent" if blk.forward_agent.is_none() => {
+                        if val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("true") {
+                            blk.forward_agent = Some(true);
+                        } else if val.eq_ignore_ascii_case("no") || val.eq_ignore_ascii_case("false") {
+                            blk.forward_agent = Some(false);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -296,6 +306,7 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
         let mut identity_file: Option<String> = None;
         let mut proxy_jump: Option<String> = None;
         let mut keepalive_secs: Option<u64> = None;
+        let mut forward_agent: Option<bool> = None;
 
         for blk in &blocks {
             if !block_matches_alias(&blk.patterns, &alias) {
@@ -318,6 +329,9 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
             }
             if keepalive_secs.is_none() {
                 keepalive_secs = blk.keepalive_secs;
+            }
+            if forward_agent.is_none() {
+                forward_agent = blk.forward_agent;
             }
         }
 
@@ -342,6 +356,7 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
             color: "blue".into(),
             startup_command: None,
             keepalive_secs: keepalive_secs.unwrap_or(20),
+            forward_agent: forward_agent.unwrap_or(false),
             source: "ssh_config".into(),
             config_file: Some(origin_file.display().to_string()),
             last_connected_at: None,
@@ -501,6 +516,9 @@ fn build_new_host_lines(input: &SshConfigHostInput, alias: &str, hostname: &str,
             lines.push(format!("    ServerAliveInterval {}", ka.clamp(5, 300)));
         }
     }
+    if input.forward_agent == Some(true) {
+        lines.push("    ForwardAgent yes".into());
+    }
     lines
 }
 
@@ -560,6 +578,7 @@ fn update_section_in_place(
     let mut wrote_id = false;
     let mut wrote_jump = false;
     let mut wrote_keepalive = false;
+    let mut wrote_forward_agent = false;
 
     // Preserve trailing blank lines separately so inserted directives sit inside the block
     let mut trailing_blanks = Vec::new();
@@ -620,8 +639,23 @@ fn update_section_in_place(
                     wrote_keepalive = true;
                 }
             }
+            "forwardagent" => match input.forward_agent {
+                Some(true) => {
+                    if !wrote_forward_agent {
+                        out.push(format!("{indent}ForwardAgent yes"));
+                        wrote_forward_agent = true;
+                    }
+                }
+                Some(false) => {
+                    wrote_forward_agent = true;
+                }
+                None => {
+                    out.push(line.clone());
+                    wrote_forward_agent = true;
+                }
+            },
             _ => {
-                // Preserve any extra user directives (ForwardAgent, ControlMaster, etc.)
+                // Preserve any extra user directives (ControlMaster, etc.)
                 out.push(line.clone());
             }
         }
@@ -654,6 +688,9 @@ fn update_section_in_place(
                 out.push(format!("{indent}ServerAliveInterval {ka}"));
             }
         }
+    }
+    if !wrote_forward_agent && input.forward_agent == Some(true) {
+        out.push(format!("{indent}ForwardAgent yes"));
     }
 
     out.extend(trailing_blanks);

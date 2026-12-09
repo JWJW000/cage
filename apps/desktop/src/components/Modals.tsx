@@ -359,6 +359,7 @@ export function HostModal({
   const [proxyJump, setProxyJump] = useState(initial?.proxy_jump ?? "");
   const [customJumpMode, setCustomJumpMode] = useState(false);
   const [keepaliveSecs, setKeepaliveSecs] = useState(String(initial?.keepalive_secs ?? 20));
+  const [forwardAgent, setForwardAgent] = useState(Boolean(initial?.forward_agent));
   const [startupCommand, setStartupCommand] = useState(initial?.startup_command ?? "");
   const [color, setColor] = useState(initial?.color ?? "blue");
   const [password, setPassword] = useState("");
@@ -416,6 +417,7 @@ export function HostModal({
             identity_file: effectiveIdentity,
             proxy_jump: proxyJump.trim() || null,
             keepalive_secs: effectiveKa,
+            forward_agent: forwardAgent,
           },
           passwordToSave,
           clearPassword,
@@ -436,6 +438,7 @@ export function HostModal({
           color,
           startup_command: startupCommand.trim() || null,
           keepalive_secs: effectiveKa,
+          forward_agent: forwardAgent,
           source: "vault",
           config_file: null,
           last_connected_at: initial?.last_connected_at ?? null,
@@ -731,6 +734,16 @@ export function HostModal({
                   onChange={(e) => setKeepaliveSecs(e.target.value)}
                 />
               </Field>
+
+              <div className="switch-row">
+                <span>转发 SSH Agent</span>
+                <Switch
+                  checked={forwardAgent}
+                  onChange={setForwardAgent}
+                  ariaLabel="转发 SSH Agent"
+                  testId="host-forward-agent-switch"
+                />
+              </div>
 
               {!isSshConfig && (
                 <Field label="登录后执行">

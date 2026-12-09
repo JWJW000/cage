@@ -66,6 +66,9 @@ enum Commands {
         /// Automatically trust and save unknown host keys (TOFU)
         #[arg(long)]
         trust: bool,
+        /// Enable SSH agent forwarding (-A)
+        #[arg(short = 'A', long)]
+        forward_agent: bool,
     },
     /// Execute a command on a remote host over SSH
     Exec {
@@ -226,7 +229,8 @@ async fn run(cli: Cli) -> Result<i32> {
             key,
             jump,
             trust,
-        } => cmd_ssh(&target, port, key, jump, trust).await,
+            forward_agent,
+        } => cmd_ssh(&target, port, key, jump, trust, forward_agent).await,
         Commands::Exec {
             target,
             port,
@@ -412,9 +416,13 @@ async fn cmd_ssh(
     key: Option<String>,
     jump: Option<String>,
     trust: bool,
+    forward_agent: bool,
 ) -> Result<i32> {
     let (cols, rows) = terminal::size().unwrap_or((120, 32));
     let mut req = resolve_connect_request(target, port, key, jump, trust)?;
+    if forward_agent {
+        req.forward_agent = true;
+    }
     req.cols = u32::from(cols);
     req.rows = u32::from(rows);
 

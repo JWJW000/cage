@@ -518,6 +518,7 @@ Host *
             identity_file: Some("~/.ssh/id_ed25519".into()),
             proxy_jump: Some("bastion-gw".into()),
             keepalive_secs: Some(30),
+            forward_agent: Some(true),
         },
     )
     .unwrap();
@@ -530,6 +531,34 @@ Host *
     assert!(after_edit.contains("HostName 10.2.0.99"));
     assert!(after_edit.contains("Port 2200"));
     assert!(after_edit.contains("ProxyJump bastion-gw"));
+    assert!(after_edit.contains("ForwardAgent yes"));
+
+    let parsed_mid = parse_ssh_config_file(&cfg);
+    let staging_mid = parsed_mid.iter().find(|h| h.name == "staging-new").unwrap();
+    assert!(staging_mid.forward_agent);
+    let prod_b_mid = parsed_mid.iter().find(|h| h.name == "prod-b").unwrap();
+    assert!(prod_b_mid.forward_agent);
+
+    // Disable ForwardAgent explicitly and verify directive is removed
+    upsert_ssh_config_host_at(
+        &cfg,
+        &SshConfigHostInput {
+            original_alias: Some("staging-new".into()),
+            config_file: None,
+            alias: "staging-new".into(),
+            hostname: "10.2.0.99".into(),
+            port: 2200,
+            username: "ops".into(),
+            identity_file: Some("~/.ssh/id_ed25519".into()),
+            proxy_jump: Some("bastion-gw".into()),
+            keepalive_secs: Some(30),
+            forward_agent: Some(false),
+        },
+    )
+    .unwrap();
+    let parsed_disabled = parse_ssh_config_file(&cfg);
+    let staging_disabled = parsed_disabled.iter().find(|h| h.name == "staging-new").unwrap();
+    assert!(!staging_disabled.forward_agent);
 
     // 2. Delete one alias from a multi-alias block: prod-b MUST remain intact
     let deleted = delete_ssh_config_host_at(&cfg, "prod-a").unwrap();
@@ -557,6 +586,7 @@ Host *
             identity_file: None,
             proxy_jump: None,
             keepalive_secs: None,
+            forward_agent: None,
         },
     )
     .unwrap();
@@ -564,6 +594,7 @@ Host *
     let edge = hosts_final.iter().find(|h| h.name == "edge-01").unwrap();
     assert_eq!(edge.hostname, "203.0.113.5");
     assert_eq!(edge.username, "root");
+    assert!(!edge.forward_agent);
 
     // 5. Reject injection & wildcard aliases
     assert!(upsert_ssh_config_host_at(
@@ -578,6 +609,7 @@ Host *
             identity_file: None,
             proxy_jump: None,
             keepalive_secs: None,
+            forward_agent: None,
         },
     )
     .is_err());
@@ -594,6 +626,7 @@ Host *
             identity_file: None,
             proxy_jump: None,
             keepalive_secs: None,
+            forward_agent: None,
         },
     )
     .is_err());

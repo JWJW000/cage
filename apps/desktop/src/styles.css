@@ -79,8 +79,8 @@ body,
   color: var(--text-primary);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue",
     sans-serif;
-  font-size: 12.5px;
-  line-height: 1.45;
+  font-size: 13.5px;
+  line-height: 1.48;
   letter-spacing: -0.008em;
   font-optical-sizing: auto;
   text-rendering: optimizeLegibility;
@@ -165,21 +165,21 @@ svg.lucide {
 }
 
 .ui-btn-md {
-  height: 28px;
-  padding: 0 11px;
-  font-size: 12.5px;
+  height: 32px;
+  padding: 0 13px;
+  font-size: 13.5px;
 }
 
 .ui-btn-sm {
-  height: 24px;
-  padding: 0 8px;
-  font-size: 12px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 13px;
   border-radius: 6px;
 }
 
 .ui-btn-icon {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border-radius: 6px;
 }
@@ -247,7 +247,7 @@ svg.lucide {
 }
 
 .ui-field-label {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--text-secondary);
 }
@@ -256,14 +256,14 @@ svg.lucide {
 .ui-select,
 .ui-textarea {
   width: 100%;
-  height: 30px;
-  padding: 0 9px;
+  height: 34px;
+  padding: 0 10px;
   border-radius: 6px;
   border: 1px solid var(--border-strong);
   background: var(--bg-input);
   color: var(--text-primary);
   outline: none;
-  font-size: 12.5px;
+  font-size: 13.5px;
   box-shadow: var(--inset-well);
   transition: border-color 110ms ease, box-shadow 110ms ease;
 }
@@ -319,8 +319,8 @@ svg.lucide {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 28px;
-  padding: 0 6px 0 9px;
+  height: 32px;
+  padding: 0 7px 0 10px;
   border-radius: 6px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -331,7 +331,7 @@ svg.lucide {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .key-selected-name {
@@ -358,7 +358,7 @@ svg.lucide {
 }
 
 .key-error-msg {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--red);
   padding: 0 2px;
 }
@@ -386,8 +386,8 @@ svg.lucide {
   display: flex;
   align-items: center;
   gap: 7px;
-  height: 28px;
-  padding: 0 9px;
+  height: 32px;
+  padding: 0 10px;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg-input);
@@ -407,15 +407,15 @@ svg.lucide {
   border: none;
   outline: none;
   background: transparent;
-  font-size: 12px;
+  font-size: 13px;
 }
 
-/* Segmented Control (macOS Sequoia native proportions, exact 30px height match) */
+/* Segmented Control (macOS Sequoia native proportions, exact 34px height match) */
 .ui-segmented {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  height: 30px;
+  height: 34px;
   padding: 2px;
   border-radius: 7px;
   background: var(--bg-input);
@@ -430,7 +430,7 @@ svg.lucide {
 
 .ui-segment-item {
   flex: 1;
-  height: 24px;
+  height: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -440,7 +440,7 @@ svg.lucide {
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -521,10 +521,10 @@ svg.lucide {
 .ui-badge {
   display: inline-flex;
   align-items: center;
-  height: 20px;
-  padding: 0 6px;
+  height: 22px;
+  padding: 0 7px;
   border-radius: 5px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
 }
@@ -594,11 +594,11 @@ svg.lucide {
 }
 
 .ui-dialog-wide {
-  width: 636px;
+  width: 668px;
 }
 
 .ui-dialog-lg {
-  width: 780px;
+  width: 800px;
 }
 
 .ui-dialog-header {
@@ -606,7 +606,7 @@ svg.lucide {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 14px 12px 16px;
+  padding: 13px 14px 13px 18px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -615,7 +615,7 @@ svg.lucide {
   align-items: center;
   gap: 7px;
   font-weight: 600;
-  font-size: 13.5px;
+  font-size: 14.5px;
   letter-spacing: -0.015em;
   min-width: 0;
 }
@@ -650,7 +650,7 @@ svg.lucide {
 }
 
 .props-sidebar {
-  width: 152px;
+  width: 164px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -666,14 +666,14 @@ svg.lucide {
   align-items: center;
   justify-content: space-between;
   gap: 7px;
-  height: 30px;
-  padding: 0 9px;
+  height: 34px;
+  padding: 0 10px;
   border-radius: 6px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 500;
   text-align: left;
   transition: background 100ms ease, color 100ms ease;
@@ -713,7 +713,7 @@ svg.lucide {
 }
 
 .ui-password-wrap {
-  height: 30px;
+  height: 34px;
   padding-right: 4px;
   border-color: var(--border-strong);
 }
@@ -749,12 +749,12 @@ svg.lucide {
 }
 
 .ui-confirm-detail {
-  padding: 9px 11px;
+  padding: 10px 12px;
   border-radius: 6px;
   background: var(--bg-input);
   border: 1px solid var(--border);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 /* Right Inspector Drawer & Resizer */
@@ -785,7 +785,7 @@ svg.lucide {
 }
 
 .ui-drawer {
-  width: 348px;
+  width: 364px;
   min-width: 280px;
   max-width: 52%;
   flex-shrink: 0;
@@ -797,19 +797,19 @@ svg.lucide {
 }
 
 .ui-drawer-header {
-  height: 36px;
+  height: 40px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 8px 0 13px;
+  padding: 0 8px 0 14px;
   border-bottom: 1px solid var(--border);
 }
 
 .ui-drawer-title {
   font-weight: 600;
-  font-size: 12.5px;
+  font-size: 13.5px;
   letter-spacing: -0.01em;
 }
 
@@ -845,7 +845,7 @@ svg.lucide {
 
 .ui-empty-title {
   font-weight: 500;
-  font-size: 13.5px;
+  font-size: 14.5px;
   color: var(--text-secondary);
 }
 
@@ -867,7 +867,7 @@ svg.lucide {
 }
 
 .titlebar {
-  height: 38px;
+  height: 40px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -902,16 +902,16 @@ svg.lucide {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 26px;
-  padding: 0 10px;
+  height: 28px;
+  padding: 0 11px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
   white-space: nowrap;
-  max-width: 200px;
-  font-size: 12px;
+  max-width: 220px;
+  font-size: 13px;
   transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
 }
 
@@ -1020,7 +1020,7 @@ svg.lucide {
 }
 
 .hosts-sidebar {
-  width: 196px;
+  width: 212px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -1034,7 +1034,7 @@ svg.lucide {
 .sidebar-nav {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
 }
 
 .sidebar-divider {
@@ -1048,14 +1048,14 @@ svg.lucide {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 28px;
-  padding: 0 9px;
+  height: 32px;
+  padding: 0 10px;
   border-radius: 6px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 500;
   text-align: left;
   transition: background 100ms ease, color 100ms ease;
@@ -1085,7 +1085,7 @@ svg.lucide {
 }
 
 .nav-count {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -1098,9 +1098,9 @@ svg.lucide {
 }
 
 .kbd-hint {
-  font-size: 10.5px;
+  font-size: 11.5px;
   color: var(--text-muted);
-  padding: 1px 5px;
+  padding: 1px 6px;
   border-radius: 4px;
   border: 1px solid var(--border);
   background: var(--bg-input);
@@ -1124,9 +1124,9 @@ svg.lucide {
 .quick-connect-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 38px;
-  padding: 0 7px 0 9px;
+  gap: 9px;
+  height: 42px;
+  padding: 0 7px 0 10px;
   border-radius: 9px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -1142,12 +1142,12 @@ svg.lucide {
 .quick-connect-prefix {
   display: inline-flex;
   align-items: center;
-  height: 22px;
-  padding: 0 7px;
+  height: 24px;
+  padding: 0 8px;
   border-radius: 5px;
   background: var(--bg-active);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   flex-shrink: 0;
   user-select: none;
@@ -1159,7 +1159,7 @@ svg.lucide {
   background: transparent;
   border: none;
   outline: none;
-  font-size: 12.5px;
+  font-size: 13.5px;
   padding: 0 2px;
 }
 
@@ -1182,7 +1182,7 @@ svg.lucide {
 }
 
 .section-heading {
-  font-size: 14px;
+  font-size: 15.5px;
   font-weight: 600;
   letter-spacing: -0.02em;
 }
@@ -1203,8 +1203,8 @@ svg.lucide {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  min-height: 52px;
-  padding: 8px 12px 8px 13px;
+  min-height: 58px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   cursor: pointer;
   transition: background 100ms ease;
@@ -1221,16 +1221,16 @@ svg.lucide {
 .host-identity {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 12px;
   min-width: 0;
   flex: 1;
 }
 
 .host-avatar {
   position: relative;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
   border: 1px solid transparent;
   display: inline-flex;
   align-items: center;
@@ -1242,8 +1242,8 @@ svg.lucide {
   position: absolute;
   right: -2px;
   bottom: -2px;
-  width: 8px;
-  height: 8px;
+  width: 9px;
+  height: 9px;
   border-radius: 50%;
   background: var(--green);
   border: 1.5px solid var(--bg-surface);
@@ -1252,20 +1252,20 @@ svg.lucide {
 .host-title-stack {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
 }
 
 .host-name-line {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 
 .host-name {
   font-weight: 500;
-  font-size: 13px;
+  font-size: 14px;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -1276,19 +1276,19 @@ svg.lucide {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 17px;
-  padding: 0 5px;
+  height: 19px;
+  padding: 0 6px;
   border-radius: 4px;
   background: var(--bg-active);
   color: var(--text-secondary);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .host-endpoint {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -1345,7 +1345,7 @@ svg.lucide {
 }
 
 .session-toolbar {
-  height: 34px;
+  height: 38px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -1362,6 +1362,10 @@ svg.lucide {
   align-items: center;
   gap: 3px;
   min-width: 0;
+}
+
+.session-toolbar-right .ui-btn-sm {
+  padding: 0 8px;
 }
 
 .session-toolbar-left {
@@ -1396,7 +1400,7 @@ svg.lucide {
 }
 
 .split-pane-header {
-  height: 26px;
+  height: 28px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -1405,7 +1409,7 @@ svg.lucide {
   padding: 0 8px 0 12px;
   background: var(--bg-chrome);
   border-bottom: 1px solid var(--border);
-  font-size: 11.5px;
+  font-size: 12.5px;
   cursor: pointer;
   user-select: none;
   transition: background 100ms ease, border-color 100ms ease;
@@ -1434,7 +1438,7 @@ svg.lucide {
 }
 
 .split-pane-endpoint {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1468,14 +1472,14 @@ svg.lucide {
 }
 
 .session-toolbar-title {
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
 }
 
 .session-toolbar-endpoint {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1518,7 +1522,7 @@ svg.lucide {
 
 .reconnect-strip,
 .broadcast-strip {
-  height: 30px;
+  height: 34px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -1526,7 +1530,7 @@ svg.lucide {
   gap: 10px;
   padding: 0 10px 0 14px;
   border-bottom: 1px solid var(--border);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .reconnect-strip {
@@ -1591,13 +1595,13 @@ svg.lucide {
 }
 
 .term-search-bar input {
-  width: 168px;
-  height: 24px;
+  width: 176px;
+  height: 26px;
   padding: 0 6px;
   border: none;
   outline: none;
   background: transparent;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 /* SFTP */
@@ -1606,10 +1610,10 @@ svg.lucide {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  min-height: 32px;
+  min-height: 34px;
   padding: 4px 8px 4px 10px;
   border-bottom: 1px solid var(--border);
-  font-size: 11.5px;
+  font-size: 12.5px;
 }
 
 .breadcrumb-crumbs {
@@ -1648,13 +1652,13 @@ svg.lucide {
 
 .breadcrumb-path-input {
   width: 100%;
-  height: 23px;
-  padding: 0 7px;
+  height: 26px;
+  padding: 0 8px;
   border-radius: 5px;
   border: 1px solid var(--accent);
   background: var(--bg-input);
   color: var(--text-primary);
-  font-size: 11.5px;
+  font-size: 12.5px;
   outline: none;
 }
 
@@ -1690,8 +1694,8 @@ svg.lucide {
 .sftp-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 30px;
+  gap: 9px;
+  height: 34px;
   padding: 0 8px;
   border-radius: 6px;
   cursor: pointer;
@@ -1708,11 +1712,11 @@ svg.lucide {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 .sftp-meta {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -1730,10 +1734,10 @@ svg.lucide {
 }
 
 .progress-strip {
-  padding: 7px 11px;
+  padding: 8px 12px;
   border-top: 1px solid var(--border);
   background: var(--bg-surface);
-  font-size: 11.5px;
+  font-size: 12.5px;
 }
 
 .progress-track {
@@ -1752,7 +1756,7 @@ svg.lucide {
 
 /* Telemetry Micro-Bar */
 .telemetry-bar {
-  height: 25px;
+  height: 27px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -1761,7 +1765,7 @@ svg.lucide {
   padding: 0 14px;
   background: var(--bg-chrome);
   border-top: 1px solid var(--border);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -1900,7 +1904,7 @@ svg.lucide {
 }
 
 .snippet-item-title {
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 500;
   color: var(--text-primary);
   overflow: hidden;
@@ -1939,10 +1943,10 @@ svg.lucide {
 }
 
 .snippet-cmd {
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.5;
-  padding: 6px 9px;
-  min-height: 29px;
+  padding: 7px 10px;
+  min-height: 32px;
   border-radius: 6px;
   background: var(--bg-canvas);
   border: 1px solid var(--border);
@@ -1990,8 +1994,8 @@ svg.lucide {
   flex-direction: column;
   justify-content: center;
   gap: 5px;
-  height: 36px;
-  padding: 7px 8px;
+  height: 40px;
+  padding: 8px 9px;
   border-radius: 5px;
   border: 1px solid rgba(128, 134, 148, 0.2);
 }
@@ -2008,7 +2012,7 @@ svg.lucide {
 }
 
 .theme-swatch-name {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -2024,7 +2028,7 @@ svg.lucide {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 30px;
+  height: 34px;
   padding: 2px;
   border-radius: 7px;
   border: 1px solid var(--border);
@@ -2033,8 +2037,8 @@ svg.lucide {
 }
 
 .ui-stepper-btn {
-  width: 26px;
-  height: 24px;
+  width: 30px;
+  height: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2057,7 +2061,7 @@ svg.lucide {
 }
 
 .ui-stepper-val {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--text-primary);
 }
@@ -2070,14 +2074,14 @@ svg.lucide {
 }
 
 .pill {
-  height: 22px;
-  padding: 0 8px;
+  height: 25px;
+  padding: 0 9px;
   border-radius: 5px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 500;
   transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
 }
@@ -2109,7 +2113,7 @@ svg.lucide {
   resize: none;
   background: var(--bg-input);
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.6;
   tab-size: 2;
 }
@@ -2119,26 +2123,26 @@ svg.lucide {
 }
 
 .fingerprint-box {
-  padding: 9px 11px;
+  padding: 10px 12px;
   border-radius: 6px;
   background: var(--bg-input);
   border: 1px solid var(--border-strong);
   word-break: break-all;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .danger-banner {
-  padding: 9px 11px;
+  padding: 10px 12px;
   border-radius: 6px;
   background: var(--red-soft);
   border: 1px solid rgba(255, 69, 58, 0.32);
   color: var(--red);
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 /* Command Palette (Raycast / Spotlight proportions) */
 .palette-card {
-  width: 520px;
+  width: 540px;
   max-width: 100%;
   border-radius: 12px;
   background: var(--bg-surface);
@@ -2153,7 +2157,7 @@ svg.lucide {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 12px 14px;
+  padding: 13px 15px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -2162,11 +2166,11 @@ svg.lucide {
   border: none;
   outline: none;
   background: transparent;
-  font-size: 13.5px;
+  font-size: 14.5px;
 }
 
 .palette-list {
-  max-height: 340px;
+  max-height: 360px;
   overflow-y: auto;
   padding: 5px;
 }
@@ -2177,14 +2181,14 @@ svg.lucide {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  height: 34px;
-  padding: 0 10px;
+  height: 38px;
+  padding: 0 11px;
   border-radius: 7px;
   border: none;
   background: transparent;
   cursor: pointer;
   text-align: left;
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 .palette-item:hover,
@@ -2198,7 +2202,7 @@ svg.lucide {
   justify-content: space-between;
   gap: 12px;
   padding: 3px 0;
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 .settings-btn-wrap {
@@ -2235,16 +2239,16 @@ svg.lucide {
 }
 
 .update-notes {
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.55;
   color: var(--text-secondary);
   white-space: pre-wrap;
-  max-height: 88px;
+  max-height: 96px;
   overflow-y: auto;
 }
 
 .update-status-line {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 
@@ -2256,7 +2260,7 @@ svg.lucide {
 .ctx-menu {
   position: fixed;
   z-index: 80;
-  min-width: 164px;
+  min-width: 178px;
   padding: 4px;
   border-radius: 9px;
   background: var(--bg-elevated);
@@ -2274,13 +2278,13 @@ svg.lucide {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  height: 26px;
-  padding: 0 9px;
+  height: 30px;
+  padding: 0 10px;
   border-radius: 5px;
   border: none;
   background: transparent;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   text-align: left;
@@ -2316,7 +2320,7 @@ svg.lucide {
 }
 
 .ctx-menu-kbd {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -2347,7 +2351,7 @@ svg.lucide {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
 }
 
@@ -2358,7 +2362,7 @@ svg.lucide {
 }
 
 .tunnel-metrics {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -2366,14 +2370,14 @@ svg.lucide {
 .toast {
   position: fixed;
   right: 16px;
-  bottom: 34px;
+  bottom: 36px;
   z-index: 90;
-  padding: 9px 12px;
+  padding: 10px 13px;
   border-radius: 8px;
   background: var(--bg-elevated);
   border: 1px solid rgba(255, 69, 58, 0.38);
   color: var(--red);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
-  font-size: 12px;
-  max-width: 400px;
+  font-size: 13px;
+  max-width: 420px;
 }

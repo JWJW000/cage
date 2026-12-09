@@ -152,7 +152,7 @@ impl Default for BastionSettings {
             theme: "dark".into(),
             terminal_theme: "graphite".into(),
             font_family: "\"JetBrainsMono Nerd Font\", \"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, monospace".into(),
-            font_size: 13,
+            font_size: 14,
             terminal_line_height: 1.38,
             cursor_style: "bar".into(),
             cursor_blink: true,

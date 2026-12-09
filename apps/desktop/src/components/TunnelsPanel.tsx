@@ -219,7 +219,7 @@ export function TunnelsPanel({
                   <span
                     className="mono"
                     style={{
-                      fontSize: 11.5,
+                      fontSize: 12.5,
                       color: "var(--text-secondary)",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
@@ -264,7 +264,7 @@ export function TunnelsPanel({
                   停止
                 </Button>
               </div>
-              <div className="mono" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+              <div className="mono" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
                 :{active.bind_port} → {active.target_host}:{active.target_port}
               </div>
               <div className="tunnel-metrics mono">{formatTunnelMetrics(active)}</div>

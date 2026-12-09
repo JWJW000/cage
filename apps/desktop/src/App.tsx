@@ -91,7 +91,7 @@ function isCleanExitReason(reason: string): boolean {
 const DEFAULT_SETTINGS: BastionSettings = {
   theme: "dark",
   terminal_theme: "graphite",
-  terminal_font_size: 13,
+  terminal_font_size: 14,
   terminal_font_family:
     '"JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace',
   cursor_style: "bar",
@@ -100,11 +100,11 @@ const DEFAULT_SETTINGS: BastionSettings = {
 };
 
 function estimateTerminalSize(drawerOpen: boolean): { cols: number; rows: number } {
-  const usableW = Math.max(320, window.innerWidth - (drawerOpen ? 344 : 0) - 38);
-  const usableH = Math.max(200, window.innerHeight - 118);
+  const usableW = Math.max(320, window.innerWidth - (drawerOpen ? 364 : 0) - 38);
+  const usableH = Math.max(200, window.innerHeight - 126);
   return {
-    cols: Math.max(40, Math.min(240, Math.floor(usableW / 7.9))),
-    rows: Math.max(12, Math.min(100, Math.floor(usableH / 20))),
+    cols: Math.max(40, Math.min(240, Math.floor(usableW / 8.5))),
+    rows: Math.max(12, Math.min(100, Math.floor(usableH / 21.5))),
   };
 }
 
@@ -115,7 +115,7 @@ function loadSavedDrawerWidth(): number {
   } catch {
     // Ignore storage errors
   }
-  return 352;
+  return 364;
 }
 
 function metricLevelClass(pct: number): string {
@@ -796,19 +796,19 @@ export function App() {
         const base = boot?.settings ?? DEFAULT_SETTINGS;
         void handleSaveSettings({
           ...base,
-          terminal_font_size: Math.min(22, (base.terminal_font_size || 13) + 1),
+          terminal_font_size: Math.min(24, (base.terminal_font_size || 14) + 1),
         });
       } else if (ev.key === "-") {
         ev.preventDefault();
         const base = boot?.settings ?? DEFAULT_SETTINGS;
         void handleSaveSettings({
           ...base,
-          terminal_font_size: Math.max(10, (base.terminal_font_size || 13) - 1),
+          terminal_font_size: Math.max(10, (base.terminal_font_size || 14) - 1),
         });
       } else if (ev.key === "0") {
         ev.preventDefault();
         const base = boot?.settings ?? DEFAULT_SETTINGS;
-        void handleSaveSettings({ ...base, terminal_font_size: 13 });
+        void handleSaveSettings({ ...base, terminal_font_size: 14 });
       } else if (ev.key >= "1" && ev.key <= "9") {
         ev.preventDefault();
         const num = Number.parseInt(ev.key, 10);
@@ -861,8 +861,8 @@ export function App() {
         const base = boot?.settings ?? DEFAULT_SETTINGS;
         const nextSize =
           delta === 0
-            ? 13
-            : Math.max(10, Math.min(22, (base.terminal_font_size || 13) + delta));
+            ? 14
+            : Math.max(10, Math.min(24, (base.terminal_font_size || 14) + delta));
         void handleSaveSettings({ ...base, terminal_font_size: nextSize });
       },
     }).then((fn) => {

@@ -196,7 +196,7 @@ export const TerminalPane = memo(function TerminalPane({
     if (!el) return;
 
     const term = new Terminal({
-      fontSize: settings.terminal_font_size || 13,
+      fontSize: settings.terminal_font_size || 14,
       fontFamily: resolveTerminalFontFamily(settings.terminal_font_family),
       fontWeight: "400",
       fontWeightBold: "600",
@@ -467,7 +467,7 @@ export const TerminalPane = memo(function TerminalPane({
     const term = termRef.current;
     if (!term) return;
     term.options.theme = termTheme;
-    term.options.fontSize = settings.terminal_font_size || 13;
+    term.options.fontSize = settings.terminal_font_size || 14;
     term.options.fontFamily = resolveTerminalFontFamily(settings.terminal_font_family);
     term.options.lineHeight = settings.terminal_line_height || 1.38;
     term.options.cursorStyle =

@@ -271,7 +271,7 @@ export class DemoBackend {
   settings: BastionSettings = {
     theme: "dark",
     terminal_theme: "graphite",
-    terminal_font_size: 13,
+    terminal_font_size: 14,
     terminal_font_family: '"JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace',
     cursor_style: "bar",
     strict_host_key: true,

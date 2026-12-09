@@ -1499,24 +1499,24 @@ export function SettingsModal({
                       type="button"
                       className="ui-stepper-btn"
                       title="减小字号"
-                      disabled={(draft.terminal_font_size || 13) <= 10}
+                      disabled={(draft.terminal_font_size || 14) <= 10}
                       onClick={() =>
                         apply({
-                          terminal_font_size: Math.max(10, (draft.terminal_font_size || 13) - 1),
+                          terminal_font_size: Math.max(10, (draft.terminal_font_size || 14) - 1),
                         })
                       }
                     >
                       <Minus size={12} />
                     </button>
-                    <span className="ui-stepper-val mono">{draft.terminal_font_size || 13} px</span>
+                    <span className="ui-stepper-val mono">{draft.terminal_font_size || 14} px</span>
                     <button
                       type="button"
                       className="ui-stepper-btn"
                       title="增大字号"
-                      disabled={(draft.terminal_font_size || 13) >= 22}
+                      disabled={(draft.terminal_font_size || 14) >= 24}
                       onClick={() =>
                         apply({
-                          terminal_font_size: Math.min(22, (draft.terminal_font_size || 13) + 1),
+                          terminal_font_size: Math.min(24, (draft.terminal_font_size || 14) + 1),
                         })
                       }
                     >
@@ -1649,7 +1649,7 @@ export function SettingsModal({
                       title={k.path}
                       style={{
                         fontWeight: 500,
-                        fontSize: 12,
+                        fontSize: 13,
                         display: "inline-flex",
                         alignItems: "center",
                         gap: 6,
@@ -1753,7 +1753,7 @@ export function SettingsModal({
                         style={{
                           display: "flex",
                           justifyContent: "space-between",
-                          fontSize: 11,
+                          fontSize: 12,
                           color: "var(--text-secondary)",
                         }}
                       >

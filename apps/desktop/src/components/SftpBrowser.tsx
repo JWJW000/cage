@@ -523,7 +523,7 @@ export function SftpBrowser({
                     <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
                       {chmodEntry.name}
                     </span>
-                    <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
                       {formatEntryModeText(chmodEntry)}
                     </span>
                   </div>

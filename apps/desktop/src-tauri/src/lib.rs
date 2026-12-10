@@ -21,6 +21,7 @@ pub struct AppState {
     pub local_pty: Arc<LocalPtyRegistry>,
     pub output_tx: mpsc::UnboundedSender<TerminalOutputChunk>,
     pub exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
+    pub active_connects: Arc<tokio::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>>,
 }
 
 struct PendingSessionBuf {
@@ -172,12 +173,14 @@ pub fn run() {
 
     let ssh_reg = Arc::new(SshSessionRegistry::new());
     let local_pty_reg = Arc::new(LocalPtyRegistry::new());
+    let active_connects = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
     let state = AppState {
         ssh: Arc::clone(&ssh_reg),
         local_pty: Arc::clone(&local_pty_reg),
         output_tx,
         exit_tx,
+        active_connects: Arc::clone(&active_connects),
     };
 
     let app = tauri::Builder::default()
@@ -221,6 +224,7 @@ pub fn run() {
             commands::delete_snippet,
             commands::save_settings,
             commands::connect_ssh,
+            commands::cancel_connect,
             commands::open_local_shell,
             commands::disconnect_session,
             commands::terminal_write,
@@ -261,8 +265,12 @@ pub fn run() {
         if matches!(event, RunEvent::Exit) {
             let ssh = Arc::clone(&ssh_reg);
             let pty = Arc::clone(&local_pty_reg);
+            let connects = Arc::clone(&active_connects);
             tauri::async_runtime::block_on(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    for (_, abort_handle) in connects.lock().await.drain() {
+                        abort_handle.abort();
+                    }
                     pty.close_all().await;
                     ssh.disconnect_all().await;
                 })

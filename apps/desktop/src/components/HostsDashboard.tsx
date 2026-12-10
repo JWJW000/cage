@@ -44,9 +44,13 @@ interface HostsDashboardProps {
   sshConfigHosts: HostProfile[];
   activeHostIds?: Set<string>;
   connectingHostIds: Set<string>;
+  connectingSftpHostIds?: Set<string>;
   quickConnecting?: boolean;
+  openingLocal?: boolean;
   onQuickConnect: (spec: string) => Promise<void>;
+  onFocusQuickPending?: () => void;
   onConnectHost: (host: HostProfile, openTool?: "sftp") => Promise<void>;
+  onFocusPendingHost?: (hostId: string) => void;
   onOpenLocalShell: () => Promise<void>;
   onNewHost: (defaultTarget: "vault" | "ssh_config") => void;
   onEditHost: (host: HostProfile) => void;
@@ -59,9 +63,13 @@ export function HostsDashboard({
   sshConfigHosts,
   activeHostIds,
   connectingHostIds,
+  connectingSftpHostIds,
   quickConnecting = false,
+  openingLocal = false,
   onQuickConnect,
+  onFocusQuickPending,
   onConnectHost,
+  onFocusPendingHost,
   onOpenLocalShell,
   onNewHost,
   onEditHost,
@@ -181,11 +189,12 @@ export function HostsDashboard({
             type="button"
             className="nav-item"
             data-testid="open-local-shell-btn"
+            disabled={openingLocal}
             onClick={() => void onOpenLocalShell()}
           >
             <span className="nav-item-label">
-              <Terminal size={13} />
-              <span>本地终端</span>
+              {openingLocal ? <Loader2 size={13} className="ui-spin" /> : <Terminal size={13} />}
+              <span>{openingLocal ? "启动中" : "本地终端"}</span>
             </span>
             <span className="kbd-hint mono">⌘T</span>
           </button>
@@ -208,10 +217,17 @@ export function HostsDashboard({
             />
             {!quickSpec.trim() && <span className="kbd-hint mono">⌘K</span>}
             <Button
-              variant={quickSpec.trim() ? "primary" : "ghost"}
+              variant={quickConnecting || quickSpec.trim() ? "primary" : "ghost"}
               size="sm"
-              disabled={!quickSpec.trim() || quickConnecting}
-              onClick={submitQuick}
+              disabled={!quickSpec.trim() && !quickConnecting}
+              aria-busy={quickConnecting}
+              onClick={() => {
+                if (quickConnecting && onFocusQuickPending) {
+                  onFocusQuickPending();
+                } else {
+                  submitQuick();
+                }
+              }}
             >
               {quickConnecting ? (
                 <>
@@ -278,6 +294,7 @@ export function HostsDashboard({
             <div className="host-list">
               {filtered.map((host) => {
                 const isBusy = connectingHostIds.has(host.id);
+                const isSftpBusy = Boolean(connectingSftpHostIds?.has(host.id));
                 const accentHex = ACCENT_COLORS[host.color] ?? ACCENT_COLORS.blue;
                 const isLive = Boolean(activeHostIds?.has(host.id));
                 const relTime = formatRelativeTime(host.last_connected_at);
@@ -286,8 +303,12 @@ export function HostsDashboard({
                     key={host.id}
                     className={`host-row${isBusy ? " is-connecting" : ""}`}
                     data-testid={`host-card-${host.name}`}
+                    onClick={() => {
+                      if (isBusy) onFocusPendingHost?.(host.id);
+                    }}
                     onDoubleClick={() => {
-                      if (!isBusy) void onConnectHost(host);
+                      if (isBusy) onFocusPendingHost?.(host.id);
+                      else void onConnectHost(host);
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -348,13 +369,18 @@ export function HostsDashboard({
                           variant="ghost"
                           size="icon"
                           title="SFTP"
-                          disabled={isBusy}
+                          aria-busy={isSftpBusy}
                           onClick={(e) => {
                             e.stopPropagation();
-                            void onConnectHost(host, "sftp");
+                            if (isBusy) onFocusPendingHost?.(host.id);
+                            else void onConnectHost(host, "sftp");
                           }}
                         >
-                          <FolderOpen size={14} />
+                          {isSftpBusy ? (
+                            <Loader2 size={14} className="ui-spin" />
+                          ) : (
+                            <FolderOpen size={14} />
+                          )}
                         </Button>
                         <Button
                           variant="ghost"
@@ -385,10 +411,11 @@ export function HostsDashboard({
                         variant="ghost"
                         size="sm"
                         className={`host-connect-btn${isBusy ? " is-connecting" : ""}`}
-                        disabled={isBusy}
+                        aria-busy={isBusy}
                         onClick={(e) => {
                           e.stopPropagation();
-                          void onConnectHost(host);
+                          if (isBusy) onFocusPendingHost?.(host.id);
+                          else void onConnectHost(host);
                         }}
                       >
                         {isBusy ? (

@@ -3,6 +3,7 @@ import {
   Download,
   FileCode2,
   KeyRound,
+  Loader2,
   Lock,
   Minus,
   Plus,
@@ -480,7 +481,14 @@ export function HostModal({
             disabled={!canSubmit}
             onClick={() => void persistHost(false)}
           >
-            {savingMode === "save" ? "保存中" : "保存"}
+            {savingMode === "save" ? (
+              <>
+                <Loader2 size={13} className="ui-spin" />
+                保存中
+              </>
+            ) : (
+              "保存"
+            )}
           </Button>
           <Button
             variant="primary"
@@ -488,7 +496,14 @@ export function HostModal({
             disabled={!canSubmit}
             onClick={() => void persistHost(true)}
           >
-            {savingMode === "connect" ? "连接中" : "保存并连接"}
+            {savingMode === "connect" ? (
+              <>
+                <Loader2 size={13} className="ui-spin" />
+                连接中
+              </>
+            ) : (
+              "保存并连接"
+            )}
           </Button>
         </>
       }

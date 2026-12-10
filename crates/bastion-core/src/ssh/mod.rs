@@ -123,6 +123,43 @@ pub struct TerminalExitEvent {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectPhaseEvent {
+    pub phase: String,
+    pub detail: Option<String>,
+}
+
+pub type ConnectPhaseCallback = Arc<dyn Fn(ConnectPhaseEvent) + Send + Sync>;
+pub type LazyPasswordResolver = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone, Default)]
+pub struct ConnectHooks {
+    pub on_phase: Option<ConnectPhaseCallback>,
+    pub resolve_password: Option<LazyPasswordResolver>,
+}
+
+impl ConnectHooks {
+    pub fn emit(&self, phase: &str, detail: Option<String>) {
+        if let Some(ref cb) = self.on_phase {
+            cb(ConnectPhaseEvent {
+                phase: phase.to_string(),
+                detail,
+            });
+        }
+    }
+
+    pub fn for_jump(&self) -> Self {
+        Self {
+            on_phase: self.on_phase.clone(),
+            resolve_password: None,
+        }
+    }
+}
+
 pub struct ManagedSshEntry {
     pub summary: SessionSummary,
     pub session: Arc<ConnectedSshSession>,
@@ -150,8 +187,20 @@ impl SshSessionRegistry {
         output_tx: mpsc::UnboundedSender<TerminalOutputChunk>,
         exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
     ) -> crate::Result<SessionSummary> {
+        self.connect_with_shell_with_hooks(req, output_tx, exit_tx, ConnectHooks::default())
+            .await
+    }
+
+    pub async fn connect_with_shell_with_hooks(
+        &self,
+        req: ConnectRequest,
+        output_tx: mpsc::UnboundedSender<TerminalOutputChunk>,
+        exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
+        hooks: ConnectHooks,
+    ) -> crate::Result<SessionSummary> {
         let session_id = format!("ssh-{}", uuid::Uuid::new_v4().simple());
-        let connected = Arc::new(ConnectedSshSession::connect(&req).await?);
+        let connected = Arc::new(ConnectedSshSession::connect_with_hooks(&req, hooks.clone()).await?);
+        hooks.emit("opening_shell", None);
         let shell = connected
             .open_pty_shell(
                 session_id.clone(),
@@ -225,15 +274,29 @@ impl SshSessionRegistry {
         self.tunnels.stop_for_session(session_id).await;
         if let Some(entry) = self.sessions.write().await.remove(session_id) {
             entry.shell.close();
-            let _ = entry.session.disconnect().await;
+            // Tear down the remote SSH transport in the background so closing or reconnecting
+            // a stalled/dead session returns in <1ms instead of waiting for disconnect ACK timeout.
+            let session = Arc::clone(&entry.session);
+            tokio::spawn(async move {
+                let _ = session.disconnect().await;
+            });
         }
         Ok(())
     }
 
     pub async fn disconnect_all(&self) {
-        let ids: Vec<String> = self.sessions.read().await.keys().cloned().collect();
-        for id in ids {
-            let _ = self.disconnect(&id).await;
+        let entries: Vec<(String, Arc<ManagedSshEntry>)> =
+            self.sessions.write().await.drain().collect();
+        let mut handles = Vec::with_capacity(entries.len());
+        for (id, entry) in entries {
+            self.tunnels.stop_for_session(&id).await;
+            entry.shell.close();
+            handles.push(tokio::spawn(async move {
+                let _ = entry.session.disconnect().await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
         }
     }
 }

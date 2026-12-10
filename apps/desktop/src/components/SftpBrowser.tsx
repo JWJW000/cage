@@ -7,6 +7,7 @@ import {
   FileCode2,
   Folder,
   FolderPlus,
+  Loader2,
   Pencil,
   RefreshCw,
   Save,
@@ -414,7 +415,7 @@ export function SftpBrowser({
               {showHidden ? <Eye size={14} /> : <EyeOff size={14} />}
             </Button>
             <Button variant="ghost" size="icon" title="刷新" onClick={() => void loadDir(cwd)}>
-              <RefreshCw size={14} />
+              <RefreshCw size={14} className={loading ? "ui-spin" : undefined} />
             </Button>
           </>
         }
@@ -584,8 +585,9 @@ export function SftpBrowser({
         }
       >
         {loading && entries.length === 0 ? (
-          <div style={{ padding: 20, textAlign: "center", color: "var(--text-muted)" }}>
-            加载中
+          <div className="sftp-loading">
+            <Loader2 size={15} className="ui-spin" />
+            <span>加载中</span>
           </div>
         ) : visibleEntries.length === 0 ? (
           <div style={{ padding: 20, textAlign: "center", color: "var(--text-muted)" }}>

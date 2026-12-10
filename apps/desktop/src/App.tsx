@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   ArrowLeftRight,
+  Check,
   Code2,
   Columns2,
   FolderOpen,
@@ -17,6 +18,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  cancelConnect,
   checkForUpdates,
   connectSsh,
   deleteHost,
@@ -30,6 +32,7 @@ import {
   openLocalShell,
   pollServerTelemetry,
   saveSettings,
+  subscribeConnectPhases,
   subscribeMenuEvents,
   subscribeTerminalEvents,
   subscribeUpdateProgress,
@@ -55,6 +58,7 @@ import {
   parseIpcError,
   type ActiveTunnelInfo,
   type BastionSettings,
+  type ConnectPhase,
   type ConnectRequest,
   type HostKeyPolicy,
   type HostProfile,
@@ -90,7 +94,54 @@ interface PendingConnection {
   req: ConnectRequest;
   openTool?: "sftp";
   status: "connecting" | "error";
+  phase: ConnectPhase;
+  phaseDetail?: string | null;
   errorMessage?: string;
+}
+
+function formatConnectPhase(phase?: ConnectPhase | null): string {
+  switch (phase) {
+    case "resolving":
+      return "解析地址";
+    case "proxy_jump":
+      return "连接跳板机";
+    case "tcp_connecting":
+      return "建立连接";
+    case "handshake":
+      return "安全握手";
+    case "authenticating":
+      return "身份验证";
+    case "opening_shell":
+      return "启动终端";
+    default:
+      return "正在连接";
+  }
+}
+
+function connectStepsFor(hasProxyJump: boolean): Array<{ key: string; label: string }> {
+  return [
+    { key: "connect", label: hasProxyJump ? "跳板机" : "连接" },
+    { key: "handshake", label: "握手" },
+    { key: "auth", label: "认证" },
+    { key: "shell", label: "终端" },
+  ];
+}
+
+function connectStepIndex(phase?: ConnectPhase | null): number {
+  switch (phase) {
+    case "resolving":
+    case "proxy_jump":
+    case "tcp_connecting":
+      return 0;
+    case "handshake":
+      return 1;
+    case "authenticating":
+      return 2;
+    case "opening_shell":
+      return 3;
+    default:
+      return 0;
+  }
 }
 
 interface ReconnectState {
@@ -180,6 +231,13 @@ export function App() {
   const [telemetryBySession, setTelemetryBySession] = useState<Record<string, ServerTelemetry>>({});
   const [sftpProgress, setSftpProgress] = useState<SftpTransferProgress | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
+  const [reconnectPhaseBySession, setReconnectPhaseBySession] = useState<
+    Record<string, ConnectPhase>
+  >({});
+  const [reconnectStartedAtBySession, setReconnectStartedAtBySession] = useState<
+    Record<string, number>
+  >({});
+  const [openingLocal, setOpeningLocal] = useState(false);
   const [pendingConnects, setPendingConnects] = useState<PendingConnection[]>([]);
   const [connectClock, setConnectClock] = useState(() => Date.now());
 
@@ -326,6 +384,8 @@ export function App() {
   }, []);
 
   const handleOpenLocalShell = useCallback(async () => {
+    if (openingLocal) return;
+    setOpeningLocal(true);
     try {
       const { cols, rows } = estimateTerminalSize(rightTool !== "none");
       const summary = await openLocalShell(cols, rows);
@@ -335,8 +395,10 @@ export function App() {
       if (rightTool === "sftp" || rightTool === "tunnels") setRightTool("none");
     } catch (err) {
       notify(parseIpcError(err).message, true);
+    } finally {
+      setOpeningLocal(false);
     }
-  }, [notify, rightTool]);
+  }, [notify, openingLocal, rightTool]);
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -400,24 +462,53 @@ export function App() {
     [pendingConnects, activeTab],
   );
 
-  const hasConnectingPending = useMemo(
-    () => pendingConnects.some((p) => p.status === "connecting"),
-    [pendingConnects],
+  const hasActiveConnectTimer = useMemo(
+    () =>
+      pendingConnects.some((p) => p.status === "connecting") ||
+      connectingId !== null ||
+      Object.values(reconnectBySession).some((r) => r.retrying),
+    [pendingConnects, connectingId, reconnectBySession],
   );
 
   useEffect(() => {
-    if (!hasConnectingPending) return;
+    let cleanup: (() => void) | undefined;
+    void subscribeConnectPhases((evt) => {
+      if (evt.connect_id.startsWith("reconnect:")) {
+        const sid = evt.connect_id.slice("reconnect:".length);
+        setReconnectPhaseBySession((prev) =>
+          prev[sid] === evt.phase ? prev : { ...prev, [sid]: evt.phase },
+        );
+        return;
+      }
+      const next = pendingConnectsRef.current.map((p) =>
+        p.id === evt.connect_id && p.status === "connecting"
+          ? { ...p, phase: evt.phase, phaseDetail: evt.detail ?? null }
+          : p,
+      );
+      pendingConnectsRef.current = next;
+      setPendingConnects(next);
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => {
+      cleanup?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasActiveConnectTimer) return;
     setConnectClock(Date.now());
-    const timer = window.setInterval(() => setConnectClock(Date.now()), 200);
+    const timer = window.setInterval(() => setConnectClock(Date.now()), 100);
     return () => window.clearInterval(timer);
-  }, [hasConnectingPending]);
+  }, [hasActiveConnectTimer]);
 
   useEffect(() => {
     if (!activeSession || activeSession.kind !== "ssh" || exitedIds.has(activeSession.session_id)) {
       return;
     }
     let cancelled = false;
-    const poll = async (force = false) => {
+    let cpuFollowUpTimer: number | null = null;
+    const poll = async (force = false, allowFollowUp = false) => {
       if (document.visibilityState === "hidden") return;
       // Avoid running background SSH exec telemetry probes right while the user is typing or Tab-completing
       if (!force && Date.now() - lastUserInputAtRef.current < 2500) return;
@@ -425,6 +516,11 @@ export function App() {
         const t = await pollServerTelemetry(activeSession.session_id);
         if (!cancelled) {
           setTelemetryBySession((prev) => ({ ...prev, [activeSession.session_id]: t }));
+          // On Linux, first delta CPU sample records baseline /proc/stat; take one quick follow-up
+          // so CPU% appears within ~2s instead of waiting for the 10s interval.
+          if (allowFollowUp && t.available && t.cpu_percent == null) {
+            cpuFollowUpTimer = window.setTimeout(() => void poll(true, false), 1600);
+          }
         }
         const tuns = await listActiveTunnels();
         if (!cancelled) setActiveTunnels(tuns);
@@ -432,12 +528,13 @@ export function App() {
         // Ignore transient probe errors
       }
     };
-    const initialDelayMs = isTauriRuntime() ? 900 : 120;
-    const firstTimer = window.setTimeout(() => void poll(true), initialDelayMs);
-    const timer = window.setInterval(() => void poll(false), 10_000);
+    const initialDelayMs = isTauriRuntime() ? 550 : 120;
+    const firstTimer = window.setTimeout(() => void poll(true, true), initialDelayMs);
+    const timer = window.setInterval(() => void poll(false, false), 10_000);
     return () => {
       cancelled = true;
       window.clearTimeout(firstTimer);
+      if (cpuFollowUpTimer !== null) window.clearTimeout(cpuFollowUpTimer);
       window.clearInterval(timer);
     };
   }, [activeSession, exitedIds]);
@@ -460,10 +557,28 @@ export function App() {
   const handleCancelPendingConnect = useCallback(
     (pendingId: string) => {
       cancelledPendingIdsRef.current.add(pendingId);
+      void cancelConnect(pendingId).catch(() => {});
       removePendingConnect(pendingId, "hosts");
     },
     [removePendingConnect],
   );
+
+  const handleCancelReconnect = useCallback((sessionId: string) => {
+    void cancelConnect(`reconnect:${sessionId}`).catch(() => {});
+    setConnectingId((cur) => (cur === sessionId ? null : cur));
+    setReconnectPhaseBySession((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+    setReconnectStartedAtBySession((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  }, []);
 
   const executeConnect = useCallback(
     async (
@@ -492,6 +607,7 @@ export function App() {
         }
         pendingId = reusePendingId ?? `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         cancelledPendingIdsRef.current.delete(pendingId);
+        const initialPhase: ConnectPhase = req.proxy_jump ? "proxy_jump" : "tcp_connecting";
         const item: PendingConnection = {
           id: pendingId,
           hostKey,
@@ -504,6 +620,8 @@ export function App() {
           req: { ...req, password: null, passphrase: null },
           openTool,
           status: "connecting",
+          phase: initialPhase,
+          phaseDetail: null,
         };
         const nextList = reusePendingId
           ? pendingConnectsRef.current.some((p) => p.id === reusePendingId)
@@ -515,10 +633,20 @@ export function App() {
         setActiveTab(pendingId);
       } else {
         setConnectingId(replaceSessionId);
+        setReconnectStartedAtBySession((prev) => ({
+          ...prev,
+          [replaceSessionId]: prev[replaceSessionId] ?? Date.now(),
+        }));
+        setReconnectPhaseBySession((prev) => ({
+          ...prev,
+          [replaceSessionId]: req.proxy_jump ? "proxy_jump" : "tcp_connecting",
+        }));
       }
 
+      const connectId = pendingId ?? (replaceSessionId ? `reconnect:${replaceSessionId}` : undefined);
+
       try {
-        const summary = await connectSsh(req, savePasswordToKeychain);
+        const summary = await connectSsh(req, savePasswordToKeychain, connectId);
 
         if (pendingId && cancelledPendingIdsRef.current.has(pendingId)) {
           cancelledPendingIdsRef.current.delete(pendingId);
@@ -571,6 +699,9 @@ export function App() {
           return;
         }
         const err = parseIpcError(rawErr);
+        if (err.code === "CANCELLED") {
+          return;
+        }
         if (err.code === "HOST_KEY_UNKNOWN" || err.code === "HOST_KEY_MISMATCH") {
           setHostKeyFlow({ req, hostKey, pendingId, openTool, replaceSessionId, error: err });
         } else if (err.code === "AUTH_FAILED") {
@@ -586,7 +717,19 @@ export function App() {
         }
       } finally {
         if (replaceSessionId) {
-          setConnectingId(null);
+          setConnectingId((cur) => (cur === replaceSessionId ? null : cur));
+          setReconnectPhaseBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
+          setReconnectStartedAtBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
         }
       }
     },
@@ -722,18 +865,22 @@ export function App() {
 
   const handleReconnectSession = useCallback(
     async (sessionId: string) => {
+      if (connectingId === sessionId) return;
       const savedReq = connectReqsRef.current.get(sessionId);
       if (!savedReq) return;
+      // Show 0ms visual feedback BEFORE disconnecting old socket so click never feels dead
+      setConnectingId(sessionId);
+      setReconnectStartedAtBySession((prev) => ({ ...prev, [sessionId]: Date.now() }));
+      setReconnectPhaseBySession((prev) => ({
+        ...prev,
+        [sessionId]: savedReq.proxy_jump ? "proxy_jump" : "tcp_connecting",
+      }));
       cancelAutoReconnect(sessionId);
       closingIdsRef.current.add(sessionId);
-      try {
-        await disconnectSession(sessionId);
-      } catch {
-        // Ignore
-      }
+      void disconnectSession(sessionId).catch(() => {});
       await executeConnect(savedReq, undefined, false, sessionId);
     },
-    [cancelAutoReconnect, executeConnect],
+    [cancelAutoReconnect, connectingId, executeConnect],
   );
 
   const attemptAutoReconnect = useCallback(
@@ -748,8 +895,13 @@ export function App() {
         if (!cur) return prev;
         return { ...prev, [sessionId]: { ...cur, retrying: true, secondsLeft: 0 } };
       });
+      setReconnectStartedAtBySession((prev) => ({ ...prev, [sessionId]: Date.now() }));
+      setReconnectPhaseBySession((prev) => ({
+        ...prev,
+        [sessionId]: savedReq.proxy_jump ? "proxy_jump" : "tcp_connecting",
+      }));
       try {
-        const summary = await connectSsh(savedReq, false);
+        const summary = await connectSsh(savedReq, false, `reconnect:${sessionId}`);
         connectReqsRef.current.delete(sessionId);
         connectReqsRef.current.set(summary.session_id, {
           ...savedReq,
@@ -1064,10 +1216,32 @@ export function App() {
     return ids;
   }, [pendingConnects]);
 
+  const connectingSftpHostIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const p of pendingConnects) {
+      if (p.status === "connecting" && p.openTool === "sftp") ids.add(p.hostKey);
+    }
+    return ids;
+  }, [pendingConnects]);
+
   const quickConnecting = useMemo(
     () => pendingConnects.some((p) => p.status === "connecting" && p.hostKey.startsWith("__quick__:")),
     [pendingConnects],
   );
+
+  const focusPendingHost = useCallback((hostKey: string) => {
+    const target = pendingConnectsRef.current.find(
+      (p) => p.hostKey === hostKey && p.status === "connecting",
+    );
+    if (target) setActiveTab(target.id);
+  }, []);
+
+  const focusQuickPending = useCallback(() => {
+    const target = pendingConnectsRef.current.find(
+      (p) => p.status === "connecting" && p.hostKey.startsWith("__quick__:"),
+    );
+    if (target) setActiveTab(target.id);
+  }, []);
 
   const startDrawerResize = useCallback(
     (ev: React.MouseEvent) => {
@@ -1103,6 +1277,7 @@ export function App() {
   );
 
   const sessionDotClass = (s: SessionSummary): string => {
+    if (connectingId === s.session_id) return "tab-dot connecting";
     if (reconnectBySession[s.session_id]) return "tab-dot reconnecting";
     if (exitedIds.has(s.session_id)) return "tab-dot exited";
     if (s.kind === "local") return "tab-dot local";
@@ -1130,12 +1305,14 @@ export function App() {
 
           {sessions.map((s) => {
             const isActive = activeTab === s.session_id;
+            const isReconnecting =
+              connectingId === s.session_id || Boolean(reconnectBySession[s.session_id]?.retrying);
             return (
               <div
                 key={s.session_id}
                 role="tab"
                 tabIndex={0}
-                className={`tab-btn${isActive ? " active" : ""}`}
+                className={`tab-btn${isActive ? " active" : ""}${isReconnecting ? " is-connecting-tab" : ""}`}
                 data-testid={`tab-session-${s.session_id}`}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
@@ -1148,7 +1325,11 @@ export function App() {
                   if (e.key === "Enter" || e.key === " ") setActiveTab(s.session_id);
                 }}
               >
-                <span className={sessionDotClass(s)} />
+                {isReconnecting ? (
+                  <Loader2 size={11} className="ui-spin tab-spinner" />
+                ) : (
+                  <span className={sessionDotClass(s)} />
+                )}
                 <span className="tab-label">{s.label}</span>
                 <button
                   type="button"
@@ -1167,12 +1348,13 @@ export function App() {
 
           {pendingConnects.map((p) => {
             const isActive = activeTab === p.id;
+            const isConnecting = p.status === "connecting";
             return (
               <div
                 key={p.id}
                 role="tab"
                 tabIndex={0}
-                className={`tab-btn${isActive ? " active" : ""}`}
+                className={`tab-btn${isActive ? " active" : ""}${isConnecting ? " is-connecting-tab" : ""}`}
                 data-testid={`tab-pending-${p.id}`}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => setActiveTab(p.id)}
@@ -1180,14 +1362,16 @@ export function App() {
                   if (e.key === "Enter" || e.key === " ") setActiveTab(p.id);
                 }}
               >
-                <span
-                  className={`tab-dot ${p.status === "error" ? "error" : "connecting"}`}
-                />
+                {isConnecting ? (
+                  <Loader2 size={11} className="ui-spin tab-spinner" />
+                ) : (
+                  <span className="tab-dot error" />
+                )}
                 <span className="tab-label">{p.label}</span>
                 <button
                   type="button"
                   className="tab-close"
-                  title={p.status === "connecting" ? "取消连接" : "关闭"}
+                  title={isConnecting ? "取消连接" : "关闭"}
                   onClick={(e) => {
                     e.stopPropagation();
                     handleCancelPendingConnect(p.id);
@@ -1203,9 +1387,10 @@ export function App() {
             variant="ghost"
             size="icon"
             title="新建本地终端 (⌘T)"
+            disabled={openingLocal}
             onClick={() => void handleOpenLocalShell()}
           >
-            <Plus size={14} />
+            {openingLocal ? <Loader2 size={13} className="ui-spin" /> : <Plus size={14} />}
           </Button>
           <div className="titlebar-drag-spacer" data-tauri-drag-region />
         </div>
@@ -1246,9 +1431,13 @@ export function App() {
             sshConfigHosts={boot?.ssh_config_hosts ?? []}
             activeHostIds={activeHostIds}
             connectingHostIds={connectingHostIds}
+            connectingSftpHostIds={connectingSftpHostIds}
             quickConnecting={quickConnecting}
+            openingLocal={openingLocal}
             onQuickConnect={handleQuickConnect}
+            onFocusQuickPending={focusQuickPending}
             onConnectHost={handleConnectHost}
+            onFocusPendingHost={focusPendingHost}
             onOpenLocalShell={handleOpenLocalShell}
             onNewHost={(defaultTarget) => {
               setEditingHost(null);
@@ -1268,12 +1457,20 @@ export function App() {
         {activePending && (
           <div className="connect-stage" data-testid="connect-stage">
             <div className="connect-card">
-              <div className={`connect-icon-ring${activePending.status === "error" ? " is-error" : ""}`}>
-                {activePending.status === "error" ? (
-                  <AlertCircle size={22} />
-                ) : (
-                  <Loader2 size={22} className="ui-spin" />
+              <div className="connect-icon-wrap">
+                {activePending.status === "connecting" && (
+                  <>
+                    <span className="connect-halo-ring" />
+                    <span className="connect-halo-ring is-delayed" />
+                  </>
                 )}
+                <div className={`connect-icon-ring${activePending.status === "error" ? " is-error" : ""}`}>
+                  {activePending.status === "error" ? (
+                    <AlertCircle size={22} />
+                  ) : (
+                    <Loader2 size={22} className="ui-spin" />
+                  )}
+                </div>
               </div>
 
               <div className="connect-card-title">{activePending.label}</div>
@@ -1294,15 +1491,39 @@ export function App() {
 
               {activePending.status === "connecting" ? (
                 <>
-                  <div className="connect-progress-track">
-                    <div className="connect-progress-bar" />
-                  </div>
-                  <div className="connect-card-status mono">
-                    正在连接
-                    {connectClock - activePending.startedAt >= 800
-                      ? ` · ${((connectClock - activePending.startedAt) / 1000).toFixed(1)}s`
-                      : ""}
-                  </div>
+                  {(() => {
+                    const steps = connectStepsFor(Boolean(activePending.proxyJump));
+                    const curIdx = connectStepIndex(activePending.phase);
+                    const elapsedMs = Math.max(0, connectClock - activePending.startedAt);
+                    return (
+                      <>
+                        <div className="connect-steps" data-testid="connect-steps">
+                          {steps.map((st, idx) => {
+                            const done = idx < curIdx;
+                            const active = idx === curIdx;
+                            return (
+                              <div
+                                key={st.key}
+                                className={`connect-step${done ? " is-done" : active ? " is-active" : ""}`}
+                              >
+                                <span className="connect-step-node">
+                                  {done ? <Check size={9} /> : <span className="connect-step-dot" />}
+                                </span>
+                                <span className="connect-step-label">{st.label}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <div className="connect-progress-track">
+                          <div className="connect-progress-bar" />
+                        </div>
+                        <div className="connect-card-status mono" data-testid="connect-phase-status">
+                          {formatConnectPhase(activePending.phase)}
+                          {elapsedMs >= 300 ? ` · ${(elapsedMs / 1000).toFixed(1)}s` : ""}
+                        </div>
+                      </>
+                    );
+                  })()}
                   <div className="connect-card-actions">
                     <Button
                       variant="secondary"
@@ -1475,8 +1696,11 @@ export function App() {
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => void handleReconnectSession(activeSession.session_id)}
                     >
-                      <RotateCw size={13} />
-                      {connectingId === activeSession.session_id ? "连接中" : "重连"}
+                      <RotateCw
+                        size={13}
+                        className={connectingId === activeSession.session_id ? "ui-spin" : undefined}
+                      />
+                      {connectingId === activeSession.session_id ? "重连中" : "重连"}
                     </Button>
                   )}
                   <Button
@@ -1652,6 +1876,45 @@ export function App() {
                     </div>
                   );
                 })}
+                {activeSession &&
+                  (connectingId === activeSession.session_id ||
+                    Boolean(reconnectBySession[activeSession.session_id]?.retrying)) && (
+                    <div className="reconnect-overlay" data-testid="reconnect-overlay">
+                      <div className="reconnect-overlay-card">
+                        <div className="connect-icon-wrap is-compact">
+                          <span className="connect-halo-ring" />
+                          <div className="connect-icon-ring is-compact">
+                            <Loader2 size={18} className="ui-spin" />
+                          </div>
+                        </div>
+                        <div className="connect-card-title">{activeSession.label}</div>
+                        <div className="connect-progress-track">
+                          <div className="connect-progress-bar" />
+                        </div>
+                        <div className="connect-card-status mono">
+                          {formatConnectPhase(reconnectPhaseBySession[activeSession.session_id])}
+                          {reconnectStartedAtBySession[activeSession.session_id] &&
+                          connectClock - reconnectStartedAtBySession[activeSession.session_id] >= 300
+                            ? ` · ${(
+                                (connectClock - reconnectStartedAtBySession[activeSession.session_id]) /
+                                1000
+                              ).toFixed(1)}s`
+                            : ""}
+                        </div>
+                        {connectingId === activeSession.session_id && (
+                          <div className="connect-card-actions">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => handleCancelReconnect(activeSession.session_id)}
+                            >
+                              取消
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
               </div>
 
               {activeSession &&

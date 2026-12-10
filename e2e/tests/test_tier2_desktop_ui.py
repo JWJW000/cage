@@ -43,11 +43,20 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.keyboard.press("Escape")
             page.get_by_test_id("host-context-menu").wait_for(state="detached")
 
-            # 1c. Slow connection shows instant 0ms connecting tab & cancelable progress stage
+            # 1c. Slow connection shows instant 0ms connecting tab, live phase stepper,
+            #     deduplicated return-to-progress from Hosts tab, and instant cancellation
             page.get_by_test_id("quick-connect-input").fill("ops@slow.demo")
             page.get_by_test_id("quick-connect-input").press("Enter")
             page.get_by_test_id("connect-stage").wait_for(state="visible", timeout=2000)
+            page.get_by_test_id("connect-steps").wait_for(state="visible", timeout=2000)
+            page.get_by_test_id("connect-phase-status").wait_for(state="visible", timeout=2000)
+            page.wait_for_timeout(360)
             self._snap(page, "01c_connecting_stage_dark")
+            # Switching back to Hosts while connecting shows active "连接中" feedback and jumps back without duplicating tabs
+            page.get_by_test_id("tab-hosts").click()
+            page.get_by_test_id("hosts-dashboard").wait_for(state="visible", timeout=2000)
+            page.locator(".quick-connect-bar").get_by_role("button", name="连接中").click()
+            page.get_by_test_id("connect-stage").wait_for(state="visible", timeout=2000)
             page.get_by_test_id("cancel-connect-btn").click()
             page.get_by_test_id("connect-stage").wait_for(state="detached", timeout=2000)
             page.get_by_test_id("hosts-dashboard").wait_for(state="visible", timeout=2000)

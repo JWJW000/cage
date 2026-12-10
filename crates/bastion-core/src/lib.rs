@@ -112,13 +112,23 @@ pub struct WorkspaceBootstrap {
 
 pub fn load_workspace_bootstrap() -> WorkspaceBootstrap {
     let mut vault_data = vault::load_vault();
-    for h in &mut vault_data.hosts {
-        h.has_saved_password = keychain::has_host_password(&h.id);
-    }
     let mut ssh_config_hosts = ssh_config::parse_default_ssh_config();
-    for h in &mut ssh_config_hosts {
-        h.has_saved_password = keychain::has_host_password(&format!("ssh-config::{}", h.name));
+
+    let mut keychain_keys = Vec::with_capacity(vault_data.hosts.len() + ssh_config_hosts.len());
+    for h in &vault_data.hosts {
+        keychain_keys.push(h.id.clone());
     }
+    for h in &ssh_config_hosts {
+        keychain_keys.push(format!("ssh-config::{}", h.name));
+    }
+    let saved_accounts = keychain::existing_password_accounts(&keychain_keys);
+    for h in &mut vault_data.hosts {
+        h.has_saved_password = saved_accounts.contains(&h.id);
+    }
+    for h in &mut ssh_config_hosts {
+        h.has_saved_password = saved_accounts.contains(&format!("ssh-config::{}", h.name));
+    }
+
     let local_keys = ssh_config::scan_local_ssh_keys();
     let ssh_agent_available = std::env::var_os("SSH_AUTH_SOCK")
         .map(std::path::PathBuf::from)

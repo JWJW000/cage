@@ -5,6 +5,7 @@ import type {
   ActiveTunnelInfo,
   BastionSettings,
   CommandSnippet,
+  ConnectPhaseEvent,
   ConnectRequest,
   HostProfile,
   LocalSshKeyInfo,
@@ -58,6 +59,14 @@ export function decodeBase64Bytes(b64: string): Uint8Array {
 const demoTermListeners = new Set<(chunk: TerminalOutputChunk) => void>();
 const demoExitListeners = new Set<(evt: TerminalExitEvent) => void>();
 const demoUpdateListeners = new Set<(evt: UpdateProgressEvent) => void>();
+const demoPhaseListeners = new Set<(evt: ConnectPhaseEvent) => void>();
+const demoActiveCancels = new Map<string, () => void>();
+
+function emitDemoPhase(connectId: string | undefined, phase: string, detail?: string | null) {
+  if (!connectId) return;
+  const evt: ConnectPhaseEvent = { connect_id: connectId, phase, detail: detail ?? null };
+  for (const cb of demoPhaseListeners) cb(evt);
+}
 
 demoBackend.onTermData = (sessionId, text) => {
   const chunk: TerminalOutputChunk = {
@@ -209,14 +218,78 @@ export async function saveSettings(settings: BastionSettings): Promise<BastionSe
 export async function connectSsh(
   req: ConnectRequest,
   savePasswordToKeychain = false,
+  connectId?: string,
 ): Promise<SessionSummary> {
   if (!isTauriRuntime()) {
     if (req.hostname === "slow.demo") {
-      await new Promise((r) => setTimeout(r, 850));
+      const stages: Array<[string, number]> = [
+        ["resolving", 180],
+        ["tcp_connecting", 240],
+        ["handshake", 260],
+        ["authenticating", 240],
+        ["opening_shell", 160],
+      ];
+      let aborted = false;
+      await new Promise<void>((resolve, reject) => {
+        let timer: number | null = null;
+        let idx = 0;
+        const cancel = () => {
+          aborted = true;
+          if (timer !== null) window.clearTimeout(timer);
+          if (connectId) demoActiveCancels.delete(connectId);
+          reject(JSON.stringify({ code: "CANCELLED", message: "已取消连接" }));
+        };
+        if (connectId) demoActiveCancels.set(connectId, cancel);
+        const step = () => {
+          if (aborted) return;
+          if (idx >= stages.length) {
+            if (connectId) demoActiveCancels.delete(connectId);
+            resolve();
+            return;
+          }
+          const [phase, delay] = stages[idx++];
+          emitDemoPhase(connectId, phase, `${req.hostname}:${req.port}`);
+          timer = window.setTimeout(step, delay);
+        };
+        step();
+      });
     }
     return demoBackend.connectSsh(req);
   }
-  return invoke<SessionSummary>("connect_ssh", { req, savePasswordToKeychain });
+  return invoke<SessionSummary>("connect_ssh", {
+    req,
+    savePasswordToKeychain,
+    connectId: connectId ?? null,
+  });
+}
+
+export async function cancelConnect(connectId: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const cancel = demoActiveCancels.get(connectId);
+    if (cancel) {
+      cancel();
+      return true;
+    }
+    return false;
+  }
+  return invoke<boolean>("cancel_connect", { connectId });
+}
+
+export async function subscribeConnectPhases(
+  onPhase: (evt: ConnectPhaseEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    demoPhaseListeners.add(onPhase);
+    return () => {
+      demoPhaseListeners.delete(onPhase);
+    };
+  }
+  const un = await listen<ConnectPhaseEvent>("bastion://connect-phase", (e) =>
+    onPhase(e.payload),
+  );
+  return () => {
+    un();
+  };
 }
 
 export async function openLocalShell(

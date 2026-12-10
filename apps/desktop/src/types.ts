@@ -209,8 +209,23 @@ export interface ServerTelemetry {
   available: boolean;
 }
 
+export type ConnectPhase =
+  | "resolving"
+  | "proxy_jump"
+  | "tcp_connecting"
+  | "handshake"
+  | "authenticating"
+  | "opening_shell"
+  | string;
+
+export interface ConnectPhaseEvent {
+  connect_id: string;
+  phase: ConnectPhase;
+  detail?: string | null;
+}
+
 export interface StructuredIpcError {
-  code: "HOST_KEY_UNKNOWN" | "HOST_KEY_MISMATCH" | "AUTH_FAILED" | "ERROR";
+  code: "HOST_KEY_UNKNOWN" | "HOST_KEY_MISMATCH" | "AUTH_FAILED" | "CANCELLED" | "ERROR";
   message: string;
   host?: string;
   port?: number;

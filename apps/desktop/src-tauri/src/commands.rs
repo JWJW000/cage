@@ -3,7 +3,9 @@ use base64::Engine as _;
 use bastion_core::keychain;
 use bastion_core::ssh::sftp::{self, SftpDirListing};
 use bastion_core::ssh::telemetry::{self, ServerTelemetry};
-use bastion_core::ssh::{ActiveTunnelInfo, ConnectRequest, SessionSummary};
+use bastion_core::ssh::{
+    ActiveTunnelInfo, ConnectHooks, ConnectRequest, LazyPasswordResolver, SessionSummary,
+};
 use bastion_core::ssh_config::{self, LocalSshKeyInfo, SshConfigHostInput};
 use bastion_core::vault::{self, BastionSettings, CommandSnippet, HostProfile, TunnelSpec};
 use bastion_core::{load_workspace_bootstrap, BastionError, WorkspaceBootstrap};
@@ -209,10 +211,33 @@ pub async fn save_settings(settings: BastionSettings) -> Result<BastionSettings,
         .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConnectPhasePayload {
+    pub connect_id: String,
+    pub phase: String,
+    pub detail: Option<String>,
+}
+
+#[tauri::command]
+pub async fn cancel_connect(
+    connect_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let mut map = state.active_connects.lock().await;
+    if let Some(abort_handle) = map.remove(&connect_id) {
+        abort_handle.abort();
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 #[tauri::command]
 pub async fn connect_ssh(
-    mut req: ConnectRequest,
+    app: AppHandle,
+    req: ConnectRequest,
     save_password_to_keychain: Option<bool>,
+    connect_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SessionSummary, String> {
     let keychain_key = req
@@ -226,30 +251,110 @@ pub async fn connect_ssh(
                 .map(|n| format!("ssh-config::{n}"))
         });
     let auth_lower = req.auth_kind.trim().to_ascii_lowercase();
-    let needs_keychain_lookup =
-        req.password.as_deref().unwrap_or("").is_empty() && !matches!(auth_lower.as_str(), "key" | "agent");
-    if needs_keychain_lookup {
-        if let Some(kid) = keychain_key.clone() {
-            req.password = tokio::task::spawn_blocking(move || keychain::get_host_password(&kid))
-                .await
-                .ok()
-                .flatten();
-        }
-    } else if !req.password.as_deref().unwrap_or("").is_empty()
-        && save_password_to_keychain.unwrap_or(false)
-    {
-        if let (Some(kid), Some(pw)) = (keychain_key, req.password.clone()) {
+    let has_inline_password = !req.password.as_deref().unwrap_or("").is_empty();
+
+    if has_inline_password && save_password_to_keychain.unwrap_or(false) {
+        if let (Some(kid), Some(pw)) = (keychain_key.clone(), req.password.clone()) {
             tokio::task::spawn_blocking(move || {
                 let _ = keychain::save_host_password(&kid, &pw);
             });
         }
     }
 
-    let summary = state
-        .ssh
-        .connect_with_shell(req, state.output_tx.clone(), state.exit_tx.clone())
-        .await
-        .map_err(err_to_ipc)?;
+    // Never block TCP dial / SSH handshake on macOS Keychain subprocesses:
+    // - "password" mode: prefetch Keychain concurrently with DNS + TCP + KEX (0ms critical path).
+    // - "auto" mode: resolve Keychain lazily ONLY if pubkey/agent auth fails (0ms for key/agent hosts).
+    let resolve_password: Option<LazyPasswordResolver> = if !has_inline_password {
+        if let Some(kid) = keychain_key.clone() {
+            if auth_lower == "password" {
+                let prefetch = tokio::task::spawn_blocking(move || keychain::get_host_password(&kid));
+                let slot = Arc::new(tokio::sync::Mutex::new(Some(prefetch)));
+                Some(Arc::new(move || {
+                    let slot = Arc::clone(&slot);
+                    Box::pin(async move {
+                        let handle = slot.lock().await.take();
+                        match handle {
+                            Some(h) => h.await.ok().flatten(),
+                            None => None,
+                        }
+                    })
+                }))
+            } else if !matches!(auth_lower.as_str(), "key" | "agent") {
+                Some(Arc::new(move || {
+                    let kid = kid.clone();
+                    Box::pin(async move {
+                        tokio::task::spawn_blocking(move || keychain::get_host_password(&kid))
+                            .await
+                            .ok()
+                            .flatten()
+                    })
+                }))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let on_phase = connect_id.as_ref().map(|cid| {
+        let app_handle = app.clone();
+        let cid = cid.clone();
+        Arc::new(move |evt: bastion_core::ssh::ConnectPhaseEvent| {
+            let _ = app_handle.emit(
+                "bastion://connect-phase",
+                &ConnectPhasePayload {
+                    connect_id: cid.clone(),
+                    phase: evt.phase,
+                    detail: evt.detail,
+                },
+            );
+        }) as bastion_core::ssh::ConnectPhaseCallback
+    });
+
+    let hooks = ConnectHooks {
+        on_phase,
+        resolve_password,
+    };
+
+    let ssh_reg = Arc::clone(&state.ssh);
+    let output_tx = state.output_tx.clone();
+    let exit_tx = state.exit_tx.clone();
+    let task = tokio::spawn(async move {
+        ssh_reg
+            .connect_with_shell_with_hooks(req, output_tx, exit_tx, hooks)
+            .await
+    });
+
+    if let Some(ref cid) = connect_id {
+        let mut map = state.active_connects.lock().await;
+        if let Some(prev) = map.insert(cid.clone(), task.abort_handle()) {
+            prev.abort();
+        }
+    }
+
+    let join_res = task.await;
+
+    if let Some(ref cid) = connect_id {
+        state.active_connects.lock().await.remove(cid);
+    }
+
+    let summary = match join_res {
+        Ok(Ok(summary)) => summary,
+        Ok(Err(e)) => return Err(err_to_ipc(e)),
+        Err(e) if e.is_cancelled() => {
+            return Err(
+                serde_json::json!({
+                    "code": "CANCELLED",
+                    "message": "已取消连接",
+                })
+                .to_string(),
+            );
+        }
+        Err(e) => return Err(err_to_ipc(BastionError::Ssh(format!("连接任务异常: {e}")))),
+    };
 
     // Auto-start any saved tunnels bound to this host_id in the background so terminal opens immediately
     if let Some(hid) = summary.host_id.clone() {

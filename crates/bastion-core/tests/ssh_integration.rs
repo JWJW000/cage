@@ -3,7 +3,9 @@ use bastion_core::local_pty::LocalPtyRegistry;
 use bastion_core::ssh::sftp;
 use bastion_core::ssh::telemetry::poll_server_telemetry;
 use bastion_core::ssh::tunnel::TunnelManager;
-use bastion_core::ssh::{ConnectRequest, ConnectedSshSession, HostKeyPolicy, SshSessionRegistry};
+use bastion_core::ssh::{
+    ConnectHooks, ConnectRequest, ConnectedSshSession, HostKeyPolicy, SshSessionRegistry,
+};
 use bastion_core::test_server::{start_test_server, TestServerConfig};
 use bastion_core::vault::TunnelSpec;
 use bastion_core::BastionError;
@@ -822,4 +824,104 @@ async fn local_pty_close_all_cleans_up_multiple_shells() {
 
     pty_reg.close_all().await;
     assert!(pty_reg.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn connect_emits_ordered_phases_and_resolves_password_lazily() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    let tmp = make_temp_dir("phases");
+    let known_hosts = tmp.join("known_hosts");
+    let client_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let client_key_path = tmp.join("id_ed25519_phase");
+    client_key
+        .write_openssh_file(&client_key_path, LineEnding::LF)
+        .unwrap();
+
+    let srv = start_test_server(
+        "127.0.0.1:0",
+        TestServerConfig {
+            username: "alice".into(),
+            password: Some("lazy-secret".into()),
+            authorized_keys: vec![client_key.public_key().clone()],
+            sftp_root: tmp.join("sftp"),
+            host_key: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let port = srv.addr.port();
+    let registry = SshSessionRegistry::new();
+    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+
+    // 1. Key auth succeeds via 1-RTT direct auth: lazy password resolver must NEVER be called,
+    //    and phases must arrive in strict connection order.
+    let phases = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let pw_calls = Arc::new(AtomicUsize::new(0));
+    let phases_cb = Arc::clone(&phases);
+    let pw_calls_cb = Arc::clone(&pw_calls);
+
+    let key_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port,
+        username: "alice".into(),
+        auth_kind: "key".into(),
+        identity_file: Some(client_key_path.to_string_lossy().into_owned()),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let hooks = ConnectHooks {
+        on_phase: Some(Arc::new(move |evt| {
+            phases_cb.lock().unwrap().push(evt.phase);
+        })),
+        resolve_password: Some(Arc::new(move || {
+            pw_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Some("lazy-secret".to_string()) })
+        })),
+    };
+    let summary = registry
+        .connect_with_shell_with_hooks(key_req, out_tx.clone(), exit_tx.clone(), hooks)
+        .await
+        .unwrap();
+
+    assert_eq!(pw_calls.load(Ordering::SeqCst), 0, "key auth must never invoke lazy password resolver");
+    assert_eq!(
+        *phases.lock().unwrap(),
+        vec!["tcp_connecting", "handshake", "authenticating", "opening_shell"]
+    );
+    registry.disconnect(&summary.session_id).await.unwrap();
+
+    // 2. Password auth with empty req.password resolves lazily and connects cleanly
+    let pw_calls_2 = Arc::new(AtomicUsize::new(0));
+    let pw_calls_2_cb = Arc::clone(&pw_calls_2);
+    let pw_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port,
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: None,
+        host_key_policy: HostKeyPolicy::Strict,
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let hooks_2 = ConnectHooks {
+        on_phase: None,
+        resolve_password: Some(Arc::new(move || {
+            pw_calls_2_cb.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Some("lazy-secret".to_string()) })
+        })),
+    };
+    let summary_2 = registry
+        .connect_with_shell_with_hooks(pw_req, out_tx, exit_tx, hooks_2)
+        .await
+        .unwrap();
+    assert_eq!(pw_calls_2.load(Ordering::SeqCst), 1);
+
+    registry.disconnect(&summary_2.session_id).await.unwrap();
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
 }

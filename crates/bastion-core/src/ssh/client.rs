@@ -1,16 +1,18 @@
-use super::{ConnectRequest, HostKeyPolicy, TerminalExitEvent, TerminalOutputChunk};
+use super::{ConnectHooks, ConnectRequest, HostKeyPolicy, TerminalExitEvent, TerminalOutputChunk};
 use crate::known_hosts::{
-    default_known_hosts_path, trust_host_key_at, verify_host_key_at, HostKeyCheckResult,
+    default_known_hosts_path, fingerprint_sha256, trust_host_key_at, verify_host_key_at,
+    HostKeyCheckResult,
 };
 use crate::ssh_config::parse_default_ssh_config;
-use crate::vault::expand_tilde;
+use crate::vault::{expand_tilde, load_vault};
 use crate::{BastionError, Result};
 use base64::Engine as _;
-use russh::client::{self, Config, Handle, Msg};
+use russh::client::{self, AuthResult, Config, Handle, Msg};
 use russh::keys::agent::client::AgentClient;
-use russh::keys::{load_secret_key, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
-use russh::{Channel, ChannelMsg, Disconnect};
-use std::collections::HashMap;
+use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::{Channel, ChannelMsg, Disconnect, MethodKind, MethodSet};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -227,34 +229,49 @@ pub struct ConnectedSshSession {
     pub(crate) prev_cpu_sample: StdMutex<Option<(u64, u64)>>,
 }
 
-/// Fast Happy-Eyeballs-style TCP dialer with explicit TCP_NODELAY:
-/// avoids multi-second stalls when a hostname advertises an unreachable IPv6 AAAA record before IPv4.
-async fn connect_tcp_fast(host: &str, port: u16, timeout_dur: Duration) -> Result<TcpStream> {
-    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
-        timeout_dur,
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .map_err(|_| BastionError::Ssh(format!("解析主机 {host} 超时")))?
-    .map_err(|e| BastionError::Ssh(format!("无法解析主机 {host}: {e}")))?
-    .collect();
+/// True RFC 8305 Happy-Eyeballs TCP dialer with explicit TCP_NODELAY:
+/// - Skips DNS completely for IP literals.
+/// - Orders IPv4 ahead of IPv6 on mixed LANs where AAAA often blackholes.
+/// - Launches the next candidate immediately when an earlier address fails early (e.g. ECONNREFUSED)
+///   OR after 100ms stagger, avoiding unnecessary dead stalls.
+async fn connect_tcp_fast(
+    host: &str,
+    port: u16,
+    timeout_dur: Duration,
+    hooks: &ConnectHooks,
+) -> Result<TcpStream> {
+    let ordered: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        hooks.emit("resolving", Some(host.to_string()));
+        let addrs: Vec<SocketAddr> = tokio::time::timeout(
+            timeout_dur,
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| BastionError::Ssh(format!("解析主机 {host} 超时")))?
+        .map_err(|e| BastionError::Ssh(format!("无法解析主机 {host}: {e}")))?
+        .collect();
 
-    if addrs.is_empty() {
-        return Err(BastionError::Ssh(format!("无法解析主机 {host}")));
-    }
+        if addrs.is_empty() {
+            return Err(BastionError::Ssh(format!("无法解析主机 {host}")));
+        }
 
-    // Interleave IPv4 first on LAN/mixed networks where IPv6 often blackholes, falling back fast
-    let mut ordered = Vec::with_capacity(addrs.len());
-    for a in &addrs {
-        if a.is_ipv4() {
-            ordered.push(*a);
+        let mut ordered = Vec::with_capacity(addrs.len());
+        for a in &addrs {
+            if a.is_ipv4() {
+                ordered.push(*a);
+            }
         }
-    }
-    for a in &addrs {
-        if a.is_ipv6() {
-            ordered.push(*a);
+        for a in &addrs {
+            if a.is_ipv6() {
+                ordered.push(*a);
+            }
         }
-    }
+        ordered
+    };
+
+    hooks.emit("tcp_connecting", Some(format!("{host}:{port}")));
 
     if ordered.len() == 1 {
         let stream = tokio::time::timeout(timeout_dur, TcpStream::connect(ordered[0]))
@@ -265,74 +282,201 @@ async fn connect_tcp_fast(host: &str, port: u16, timeout_dur: Duration) -> Resul
         return Ok(stream);
     }
 
+    let candidates: Vec<SocketAddr> = ordered.into_iter().take(6).collect();
     let deadline = tokio::time::Instant::now() + timeout_dur;
     let mut join_set = tokio::task::JoinSet::new();
     let mut last_err: Option<std::io::Error> = None;
 
-    for (idx, addr) in ordered.into_iter().take(6).enumerate() {
-        join_set.spawn(async move {
-            if idx > 0 {
-                tokio::time::sleep(Duration::from_millis((idx as u64) * 150)).await;
-            }
-            TcpStream::connect(addr).await
-        });
-    }
+    join_set.spawn(TcpStream::connect(candidates[0]));
+    let mut next_idx = 1usize;
 
-    while let Ok(Some(res)) = tokio::time::timeout_at(deadline, join_set.join_next()).await {
-        match res {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                join_set.abort_all();
-                return Ok(stream);
+    loop {
+        if next_idx < candidates.len() {
+            let stagger = tokio::time::sleep(Duration::from_millis(100));
+            tokio::pin!(stagger);
+
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    join_set.abort_all();
+                    break;
+                }
+                _ = &mut stagger => {
+                    join_set.spawn(TcpStream::connect(candidates[next_idx]));
+                    next_idx += 1;
+                }
+                maybe_res = join_set.join_next() => {
+                    match maybe_res {
+                        Some(Ok(Ok(stream))) => {
+                            let _ = stream.set_nodelay(true);
+                            join_set.abort_all();
+                            return Ok(stream);
+                        }
+                        Some(Ok(Err(e))) => {
+                            last_err = Some(e);
+                            join_set.spawn(TcpStream::connect(candidates[next_idx]));
+                            next_idx += 1;
+                        }
+                        Some(Err(_)) => {
+                            join_set.spawn(TcpStream::connect(candidates[next_idx]));
+                            next_idx += 1;
+                        }
+                        None => {
+                            join_set.spawn(TcpStream::connect(candidates[next_idx]));
+                            next_idx += 1;
+                        }
+                    }
+                }
             }
-            Ok(Err(e)) => last_err = Some(e),
-            Err(_) => {}
+        } else {
+            match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                Ok(Some(Ok(Ok(stream)))) => {
+                    let _ = stream.set_nodelay(true);
+                    join_set.abort_all();
+                    return Ok(stream);
+                }
+                Ok(Some(Ok(Err(e)))) => last_err = Some(e),
+                Ok(Some(Err(_))) => {}
+                Ok(None) | Err(_) => {
+                    join_set.abort_all();
+                    break;
+                }
+            }
         }
     }
-    join_set.abort_all();
+
     match last_err {
         Some(e) => Err(BastionError::Ssh(format!("连接 {host}:{port} 失败: {e}"))),
         None => Err(BastionError::Ssh(format!("连接 {host}:{port} 超时"))),
     }
 }
 
-fn parse_jump_spec(spec: &str, default_user: &str) -> (String, u16, String, Option<String>) {
-    let trimmed = spec.trim();
-    // First check ~/.ssh/config aliases
-    for h in parse_default_ssh_config() {
-        if h.name.eq_ignore_ascii_case(trimmed) {
-            return (h.hostname, h.port, h.username, h.identity_file);
-        }
-    }
-    let (user, rest) = match trimmed.split_once('@') {
-        Some((u, r)) => (u.trim().to_string(), r.trim()),
-        None => (default_user.to_string(), trimmed),
-    };
-    let (host, port) = match rest.rsplit_once(':') {
-        Some((h, p)) => match p.parse::<u16>() {
-            Ok(port_num) if port_num > 0 => (h.trim().to_string(), port_num),
-            _ => (rest.to_string(), 22),
-        },
-        None => (rest.to_string(), 22),
-    };
-    (host, port, user, None)
+struct ResolvedJumpTarget {
+    hostname: String,
+    port: u16,
+    username: String,
+    identity_file: Option<String>,
+    nested_proxy_jump: Option<String>,
 }
 
-async fn authenticate_handle(
-    session: &mut Handle<BastionClientHandler>,
-    req: &ConnectRequest,
-) -> Result<()> {
-    let auth_kind = req.auth_kind.trim().to_ascii_lowercase();
-    let mut attempts: Vec<String> = Vec::new();
-    let best_rsa = session
+async fn resolve_jump_spec(spec: &str, default_user: &str) -> ResolvedJumpTarget {
+    let trimmed = spec.trim().to_string();
+    let fallback_user = default_user.to_string();
+    tokio::task::spawn_blocking(move || {
+        // Check Bastion vault hosts first, then ~/.ssh/config aliases
+        for h in load_vault().hosts {
+            if h.name.eq_ignore_ascii_case(&trimmed) {
+                return ResolvedJumpTarget {
+                    hostname: h.hostname,
+                    port: h.port,
+                    username: h.username,
+                    identity_file: h.identity_file,
+                    nested_proxy_jump: h.proxy_jump,
+                };
+            }
+        }
+        for h in parse_default_ssh_config() {
+            if h.name.eq_ignore_ascii_case(&trimmed) {
+                return ResolvedJumpTarget {
+                    hostname: h.hostname,
+                    port: h.port,
+                    username: h.username,
+                    identity_file: h.identity_file,
+                    nested_proxy_jump: h.proxy_jump,
+                };
+            }
+        }
+        let (user, rest) = match trimmed.split_once('@') {
+            Some((u, r)) => (u.trim().to_string(), r.trim()),
+            None => (fallback_user, trimmed.as_str()),
+        };
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(port_num) if port_num > 0 => (h.trim().to_string(), port_num),
+                _ => (rest.to_string(), 22),
+            },
+            None => (rest.to_string(), 22),
+        };
+        ResolvedJumpTarget {
+            hostname: host,
+            port,
+            username: user,
+            identity_file: None,
+            nested_proxy_jump: None,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| ResolvedJumpTarget {
+        hostname: spec.trim().to_string(),
+        port: 22,
+        username: default_user.to_string(),
+        identity_file: None,
+        nested_proxy_jump: None,
+    })
+}
+
+fn method_allowed(allowed: &Option<MethodSet>, kind: MethodKind) -> bool {
+    match allowed {
+        None => true,
+        Some(set) if set.is_empty() => true,
+        Some(set) => set.contains(&kind),
+    }
+}
+
+fn record_auth_failure(res: AuthResult, allowed: &mut Option<MethodSet>) {
+    if let AuthResult::Failure {
+        remaining_methods, ..
+    } = res
+    {
+        if !remaining_methods.is_empty() {
+            *allowed = Some(remaining_methods);
+        }
+    }
+}
+
+/// Lazily fetches `server-sig-algs` ONLY when an RSA key is actually being offered.
+/// Calling `best_supported_rsa_hash()` unconditionally can stall up to 1000ms per hop on
+/// servers that don't emit RFC 8308 `EXT_INFO` (older OpenSSH, Dropbear, routers, bastions).
+async fn resolve_rsa_hash(
+    session: &Handle<BastionClientHandler>,
+    cache: &mut Option<Option<HashAlg>>,
+) -> Option<HashAlg> {
+    if let Some(cached) = *cache {
+        return cached;
+    }
+    let best = session
         .best_supported_rsa_hash()
         .await
         .ok()
         .flatten()
         .flatten();
+    *cache = Some(best);
+    best
+}
 
-    // 1. If an explicit private key file is configured under "auto" or "key", try it first
-    //    so we never burn multiple RTTs offering unrelated ssh-agent keys before the host's own key.
+async fn load_secret_key_async(
+    key_path: PathBuf,
+    passphrase: Option<String>,
+) -> std::result::Result<russh::keys::PrivateKey, String> {
+    tokio::task::spawn_blocking(move || {
+        load_secret_key(&key_path, passphrase.as_deref()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn authenticate_handle(
+    session: &mut Handle<BastionClientHandler>,
+    req: &ConnectRequest,
+    hooks: &ConnectHooks,
+) -> Result<()> {
+    hooks.emit("authenticating", None);
+    let auth_kind = req.auth_kind.trim().to_ascii_lowercase();
+    let mut attempts: Vec<String> = Vec::new();
+    let mut rsa_hash_cache: Option<Option<HashAlg>> = None;
+    let mut tried_pubkeys: HashSet<String> = HashSet::new();
+    let mut allowed_methods: Option<MethodSet> = None;
+
+    // 1. Explicit private key file first (1-RTT direct auth, no redundant unsigned probe RTT)
     let explicit_key_path = req
         .identity_file
         .as_deref()
@@ -345,23 +489,44 @@ async fn authenticate_handle(
             if !key_path.is_file() {
                 attempts.push(format!("私钥不存在: {}", key_path.display()));
             } else {
-                match load_secret_key(key_path, req.passphrase.as_deref()) {
+                match load_secret_key_async(key_path.clone(), req.passphrase.clone()).await {
                     Ok(key_pair) => {
+                        tried_pubkeys.insert(fingerprint_sha256(key_pair.public_key()));
                         let hash_alg = if key_pair.algorithm().is_rsa() {
-                            best_rsa
+                            resolve_rsa_hash(session, &mut rsa_hash_cache).await
                         } else {
                             None
                         };
-                        match session
-                            .authenticate_publickey(
+                        let key_arc = Arc::new(key_pair);
+                        let direct_res = session
+                            .authenticate_publickey_direct(
                                 req.username.clone(),
-                                PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash_alg),
+                                PrivateKeyWithHashAlg::new(Arc::clone(&key_arc), hash_alg),
                             )
-                            .await
-                        {
-                            Ok(res) if res.success() => return Ok(()),
-                            Ok(_) => attempts.push(format!("私钥被拒绝: {}", key_path.display())),
-                            Err(e) => attempts.push(format!("私钥认证异常: {e}")),
+                            .await;
+                        match direct_res {
+                            Ok(AuthResult::Success) => return Ok(()),
+                            Ok(res) => {
+                                record_auth_failure(res, &mut allowed_methods);
+                                attempts.push(format!("私钥被拒绝: {}", key_path.display()));
+                            }
+                            Err(_) => {
+                                // Fallback to 2-step probe+sign for strict legacy servers
+                                match session
+                                    .authenticate_publickey(
+                                        req.username.clone(),
+                                        PrivateKeyWithHashAlg::new(key_arc, hash_alg),
+                                    )
+                                    .await
+                                {
+                                    Ok(AuthResult::Success) => return Ok(()),
+                                    Ok(res) => {
+                                        record_auth_failure(res, &mut allowed_methods);
+                                        attempts.push(format!("私钥被拒绝: {}", key_path.display()));
+                                    }
+                                    Err(e) => attempts.push(format!("私钥认证异常: {e}")),
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -375,37 +540,53 @@ async fn authenticate_handle(
         }
     }
 
-    // 2. SSH Agent (when auth_kind is "agent" or "auto")
-    if matches!(auth_kind.as_str(), "auto" | "agent") {
+    // 2. SSH Agent (when auth_kind is "agent" or "auto" and server still allows publickey)
+    if matches!(auth_kind.as_str(), "auto" | "agent")
+        && method_allowed(&allowed_methods, MethodKind::PublicKey)
+    {
         #[cfg(unix)]
         if let Ok(mut agent) = AgentClient::connect_env().await {
             if let Ok(identities) = agent.request_identities().await {
+                let mut tried_any_agent_key = false;
                 for ident in identities {
-                    let pubkey = ident.public_key();
+                    if !method_allowed(&allowed_methods, MethodKind::PublicKey) {
+                        break;
+                    }
+                    let pubkey = ident.public_key().into_owned();
+                    let fp = fingerprint_sha256(&pubkey);
+                    if !tried_pubkeys.insert(fp) {
+                        continue;
+                    }
+                    tried_any_agent_key = true;
                     let alg = if pubkey.algorithm().is_rsa() {
-                        best_rsa
+                        resolve_rsa_hash(session, &mut rsa_hash_cache).await
                     } else {
                         None
                     };
                     match session
-                        .authenticate_publickey_with(req.username.clone(), pubkey.into_owned(), alg, &mut agent)
+                        .authenticate_publickey_with(req.username.clone(), pubkey, alg, &mut agent)
                         .await
                     {
-                        Ok(res) if res.success() => return Ok(()),
-                        Ok(_) => {}
+                        Ok(AuthResult::Success) => return Ok(()),
+                        Ok(res) => record_auth_failure(res, &mut allowed_methods),
                         Err(e) => {
                             attempts.push(format!("ssh-agent: {e}"));
                             break;
                         }
                     }
                 }
-                attempts.push("ssh-agent 未匹配".into());
+                if tried_any_agent_key {
+                    attempts.push("ssh-agent 未匹配".into());
+                }
             }
         }
     }
 
-    // 3. Standard ~/.ssh default private key files (when "auto" or "key" and no explicit key was set)
-    if matches!(auth_kind.as_str(), "auto" | "key") && explicit_key_path.is_none() {
+    // 3. Standard ~/.ssh default private key files (deduplicated against ssh-agent keys)
+    if matches!(auth_kind.as_str(), "auto" | "key")
+        && explicit_key_path.is_none()
+        && method_allowed(&allowed_methods, MethodKind::PublicKey)
+    {
         let mut candidate_keys: Vec<PathBuf> = Vec::new();
         if let Some(home) = dirs::home_dir() {
             for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
@@ -417,10 +598,17 @@ async fn authenticate_handle(
         }
 
         for key_path in candidate_keys {
-            match load_secret_key(&key_path, req.passphrase.as_deref()) {
+            if !method_allowed(&allowed_methods, MethodKind::PublicKey) {
+                break;
+            }
+            match load_secret_key_async(key_path.clone(), req.passphrase.clone()).await {
                 Ok(key_pair) => {
+                    let fp = fingerprint_sha256(key_pair.public_key());
+                    if !tried_pubkeys.insert(fp) {
+                        continue;
+                    }
                     let hash_alg = if key_pair.algorithm().is_rsa() {
-                        best_rsa
+                        resolve_rsa_hash(session, &mut rsa_hash_cache).await
                     } else {
                         None
                     };
@@ -431,8 +619,11 @@ async fn authenticate_handle(
                         )
                         .await
                     {
-                        Ok(res) if res.success() => return Ok(()),
-                        Ok(_) => attempts.push(format!("私钥被拒绝: {}", key_path.display())),
+                        Ok(AuthResult::Success) => return Ok(()),
+                        Ok(res) => {
+                            record_auth_failure(res, &mut allowed_methods);
+                            attempts.push(format!("私钥被拒绝: {}", key_path.display()));
+                        }
                         Err(e) => attempts.push(format!("私钥认证异常: {e}")),
                     }
                 }
@@ -446,48 +637,81 @@ async fn authenticate_handle(
         }
     }
 
-    // 3. Password & keyboard-interactive fallback
-    if let Some(ref pwd) = req.password {
-        if !pwd.is_empty() {
-            match session
-                .authenticate_password(req.username.clone(), pwd.clone())
-                .await
-            {
-                Ok(res) if res.success() => return Ok(()),
-                Ok(_) => attempts.push("密码认证被拒绝".into()),
-                Err(e) => attempts.push(format!("密码认证异常: {e}")),
+    // 4. Password & keyboard-interactive fallback (with lazy Keychain resolution so key/agent
+    //    connections incur 0ms Keychain latency and password connections overlap Keychain with KEX)
+    let wants_password_auth = req.password.as_deref().is_some_and(|s| !s.is_empty())
+        || matches!(auth_kind.as_str(), "auto" | "password");
+    if wants_password_auth
+        && (method_allowed(&allowed_methods, MethodKind::Password)
+            || method_allowed(&allowed_methods, MethodKind::KeyboardInteractive))
+    {
+        let resolved_pwd: Option<String> = match req.password.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => Some(p.to_string()),
+            None => match hooks.resolve_password {
+                Some(ref resolver) => (resolver)().await.filter(|s| !s.is_empty()),
+                None => None,
+            },
+        };
+
+        if let Some(pwd) = resolved_pwd {
+            if method_allowed(&allowed_methods, MethodKind::Password) {
+                match session
+                    .authenticate_password(req.username.clone(), pwd.clone())
+                    .await
+                {
+                    Ok(AuthResult::Success) => return Ok(()),
+                    Ok(res) => {
+                        record_auth_failure(res, &mut allowed_methods);
+                        attempts.push("密码认证被拒绝".into());
+                    }
+                    Err(e) => attempts.push(format!("密码认证异常: {e}")),
+                }
             }
 
-            let mut kb_res = session
-                .authenticate_keyboard_interactive_start(req.username.clone(), None)
-                .await;
-            for _round in 0..4 {
-                match kb_res {
-                    Ok(russh::client::KeyboardInteractiveAuthResponse::Success) => return Ok(()),
-                    Ok(russh::client::KeyboardInteractiveAuthResponse::InfoRequest {
-                        prompts,
-                        ..
-                    }) => {
-                        let responses = if prompts.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![pwd.clone(); prompts.len()]
-                        };
-                        kb_res = session
-                            .authenticate_keyboard_interactive_respond(responses)
-                            .await;
+            if method_allowed(&allowed_methods, MethodKind::KeyboardInteractive) {
+                let mut kb_res = session
+                    .authenticate_keyboard_interactive_start(req.username.clone(), None)
+                    .await;
+                for _round in 0..4 {
+                    match kb_res {
+                        Ok(russh::client::KeyboardInteractiveAuthResponse::Success) => {
+                            return Ok(());
+                        }
+                        Ok(russh::client::KeyboardInteractiveAuthResponse::InfoRequest {
+                            prompts,
+                            ..
+                        }) => {
+                            let responses = if prompts.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![pwd.clone(); prompts.len()]
+                            };
+                            kb_res = session
+                                .authenticate_keyboard_interactive_respond(responses)
+                                .await;
+                        }
+                        Ok(russh::client::KeyboardInteractiveAuthResponse::Failure {
+                            remaining_methods,
+                            ..
+                        }) => {
+                            if !remaining_methods.is_empty() {
+                                allowed_methods = Some(remaining_methods);
+                            }
+                            break;
+                        }
+                        Err(_) => break,
                     }
-                    Ok(russh::client::KeyboardInteractiveAuthResponse::Failure { .. })
-                    | Err(_) => break,
                 }
             }
         }
     }
 
-    // 4. Try `none` auth (useful for restricted/local test servers)
-    if let Ok(res) = session.authenticate_none(req.username.clone()).await {
-        if res.success() {
-            return Ok(());
+    // 5. Try `none` auth only if the server hasn't already ruled it out
+    if method_allowed(&allowed_methods, MethodKind::None) {
+        if let Ok(res) = session.authenticate_none(req.username.clone()).await {
+            if res.success() {
+                return Ok(());
+            }
         }
     }
 
@@ -531,16 +755,24 @@ impl ConnectedSshSession {
     pub fn connect(
         req: &ConnectRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + '_>> {
+        Self::connect_with_hooks(req, ConnectHooks::default())
+    }
+
+    pub fn connect_with_hooks(
+        req: &ConnectRequest,
+        hooks: ConnectHooks,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + '_>> {
         Box::pin(async move {
-            let mut visited = std::collections::HashSet::new();
-            Self::connect_inner(req, 0, &mut visited).await
+            let mut visited = HashSet::new();
+            Self::connect_inner(req, 0, &mut visited, &hooks).await
         })
     }
 
     fn connect_inner<'a>(
         req: &'a ConnectRequest,
         depth: usize,
-        visited: &'a mut std::collections::HashSet<String>,
+        visited: &'a mut HashSet<String>,
+        hooks: &'a ConnectHooks,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + 'a>> {
         Box::pin(async move {
             const MAX_JUMP_DEPTH: usize = 5;
@@ -603,20 +835,28 @@ impl ConnectedSshSession {
                     None => (jump_spec, None),
                 };
 
-                let (j_host, j_port, j_user, j_key) = parse_jump_spec(immediate_hop, &req.username);
+                hooks.emit("proxy_jump", Some(immediate_hop.to_string()));
+                let resolved = resolve_jump_spec(immediate_hop, &req.username).await;
+                let effective_jump = remaining_jumps.or(resolved.nested_proxy_jump);
                 let jump_req = ConnectRequest {
-                    hostname: j_host,
-                    port: j_port,
-                    username: j_user,
-                    auth_kind: if j_key.is_some() { "key".into() } else { "auto".into() },
-                    identity_file: j_key,
-                    proxy_jump: remaining_jumps,
+                    hostname: resolved.hostname,
+                    port: resolved.port,
+                    username: resolved.username,
+                    auth_kind: if resolved.identity_file.is_some() {
+                        "key".into()
+                    } else {
+                        "auto".into()
+                    },
+                    identity_file: resolved.identity_file,
+                    proxy_jump: effective_jump,
                     keepalive_secs: keepalive,
                     host_key_policy: req.host_key_policy,
                     known_hosts_path: req.known_hosts_path.clone(),
                     ..Default::default()
                 };
-                let jump = Self::connect_inner(&jump_req, depth + 1, visited).await?;
+                let jump_hooks = hooks.for_jump();
+                let jump = Self::connect_inner(&jump_req, depth + 1, visited, &jump_hooks).await?;
+                hooks.emit("tcp_connecting", Some(format!("{host}:{port}")));
                 let tcpip_ch = tokio::time::timeout(
                     Duration::from_secs(15),
                     jump.handle
@@ -626,6 +866,7 @@ impl ConnectedSshSession {
                 .map_err(|_| BastionError::Ssh("跳板机建立转发通道超时".into()))?
                 .map_err(|e| BastionError::Ssh(format!("通过跳板机转发失败: {e}")))?;
 
+                hooks.emit("handshake", Some(format!("{host}:{port}")));
                 let res = tokio::time::timeout(
                     Duration::from_secs(15),
                     client::connect_stream(cfg, tcpip_ch.into_stream(), handler),
@@ -634,7 +875,8 @@ impl ConnectedSshSession {
                 .map_err(|_| BastionError::Ssh("连接目标主机超时".into()))?;
                 (res, Some(Box::new(jump)))
             } else {
-                let tcp = connect_tcp_fast(host, port, Duration::from_secs(12)).await?;
+                let tcp = connect_tcp_fast(host, port, Duration::from_secs(12), hooks).await?;
+                hooks.emit("handshake", Some(format!("{host}:{port}")));
                 let res = tokio::time::timeout(
                     Duration::from_secs(15),
                     client::connect_stream(cfg, tcp, handler),
@@ -656,7 +898,7 @@ impl ConnectedSshSession {
                 }
             };
 
-            authenticate_handle(&mut handle, req).await?;
+            authenticate_handle(&mut handle, req, hooks).await?;
 
             Ok(Self {
                 handle: Arc::new(handle),

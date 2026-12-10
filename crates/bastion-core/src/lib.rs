@@ -1,3 +1,4 @@
+pub mod desktop;
 pub mod keychain;
 pub mod known_hosts;
 pub mod local_pty;
@@ -22,6 +23,9 @@ pub enum BastionError {
 
     #[error("SFTP error: {0}")]
     Sftp(String),
+
+    #[error("远程桌面错误: {0}")]
+    Desktop(String),
 
     #[error("认证失败: {0}")]
     AuthFailed(String),

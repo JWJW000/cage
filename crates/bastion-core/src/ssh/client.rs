@@ -234,7 +234,7 @@ pub struct ConnectedSshSession {
 /// - Orders IPv4 ahead of IPv6 on mixed LANs where AAAA often blackholes.
 /// - Launches the next candidate immediately when an earlier address fails early (e.g. ECONNREFUSED)
 ///   OR after 100ms stagger, avoiding unnecessary dead stalls.
-async fn connect_tcp_fast(
+pub(crate) async fn connect_tcp_fast(
     host: &str,
     port: u16,
     timeout_dur: Duration,
@@ -350,15 +350,16 @@ async fn connect_tcp_fast(
     }
 }
 
-struct ResolvedJumpTarget {
-    hostname: String,
-    port: u16,
-    username: String,
-    identity_file: Option<String>,
-    nested_proxy_jump: Option<String>,
+pub(crate) struct ResolvedJumpTarget {
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub identity_file: Option<String>,
+    pub nested_proxy_jump: Option<String>,
+    pub keychain_account: Option<String>,
 }
 
-async fn resolve_jump_spec(spec: &str, default_user: &str) -> ResolvedJumpTarget {
+pub(crate) async fn resolve_jump_spec(spec: &str, default_user: &str) -> ResolvedJumpTarget {
     let trimmed = spec.trim().to_string();
     let fallback_user = default_user.to_string();
     tokio::task::spawn_blocking(move || {
@@ -371,6 +372,7 @@ async fn resolve_jump_spec(spec: &str, default_user: &str) -> ResolvedJumpTarget
                     username: h.username,
                     identity_file: h.identity_file,
                     nested_proxy_jump: h.proxy_jump,
+                    keychain_account: Some(h.id),
                 };
             }
         }
@@ -382,6 +384,7 @@ async fn resolve_jump_spec(spec: &str, default_user: &str) -> ResolvedJumpTarget
                     username: h.username,
                     identity_file: h.identity_file,
                     nested_proxy_jump: h.proxy_jump,
+                    keychain_account: Some(format!("sshcfg:{}", h.name)),
                 };
             }
         }
@@ -402,6 +405,7 @@ async fn resolve_jump_spec(spec: &str, default_user: &str) -> ResolvedJumpTarget
             username: user,
             identity_file: None,
             nested_proxy_jump: None,
+            keychain_account: None,
         }
     })
     .await
@@ -411,6 +415,24 @@ async fn resolve_jump_spec(spec: &str, default_user: &str) -> ResolvedJumpTarget
         username: default_user.to_string(),
         identity_file: None,
         nested_proxy_jump: None,
+        keychain_account: None,
+    })
+}
+
+pub(crate) fn lazy_keychain_resolver(
+    account: Option<String>,
+) -> Option<crate::ssh::LazyPasswordResolver> {
+    account.map(|acct| {
+        Arc::new(move || {
+            let a = acct.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || crate::keychain::get_host_password(&a))
+                    .await
+                    .ok()
+                    .flatten()
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        }) as crate::ssh::LazyPasswordResolver
     })
 }
 
@@ -854,7 +876,8 @@ impl ConnectedSshSession {
                     known_hosts_path: req.known_hosts_path.clone(),
                     ..Default::default()
                 };
-                let jump_hooks = hooks.for_jump();
+                let mut jump_hooks = hooks.for_jump();
+                jump_hooks.resolve_password = lazy_keychain_resolver(resolved.keychain_account);
                 let jump = Self::connect_inner(&jump_req, depth + 1, visited, &jump_hooks).await?;
                 hooks.emit("tcp_connecting", Some(format!("{host}:{port}")));
                 let tcpip_ch = tokio::time::timeout(

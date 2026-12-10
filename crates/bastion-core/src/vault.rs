@@ -8,18 +8,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn default_protocol() -> String {
+    "ssh".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostProfile {
     pub id: String,
     pub name: String,
+    /// "ssh" | "rdp" | "vnc"
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
     pub hostname: String,
     pub port: u16,
     pub username: String,
+    #[serde(default)]
+    pub domain: Option<String>,
     /// "auto" | "agent" | "key" | "password"
     pub auth_kind: String,
     pub identity_file: Option<String>,
     pub proxy_jump: Option<String>,
+    #[serde(default)]
+    pub desktop_width: Option<u16>,
+    #[serde(default)]
+    pub desktop_height: Option<u16>,
     pub group: String,
     pub tags: Vec<String>,
     /// Optional color accent token: "blue" | "emerald" | "amber" | "coral" | "indigo" | "teal"
@@ -42,12 +55,16 @@ impl Default for HostProfile {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: String::new(),
+            protocol: "ssh".into(),
             hostname: String::new(),
             port: 22,
             username: "root".into(),
+            domain: None,
             auth_kind: "auto".into(),
             identity_file: None,
             proxy_jump: None,
+            desktop_width: None,
+            desktop_height: None,
             group: "默认".into(),
             tags: Vec::new(),
             color: "blue".into(),
@@ -334,17 +351,36 @@ pub fn validate_host(host: &mut HostProfile) -> Result<()> {
     host.name = host.name.trim().to_string();
     host.hostname = host.hostname.trim().to_string();
     host.username = host.username.trim().to_string();
+    host.protocol = match host.protocol.trim().to_ascii_lowercase().as_str() {
+        "rdp" => "rdp".into(),
+        "vnc" => "vnc".into(),
+        _ => "ssh".into(),
+    };
+    host.domain = host
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if host.hostname.is_empty() || host.hostname.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(BastionError::InvalidInput("主机地址不能为空或包含空白字符".into()));
     }
     if host.port == 0 {
-        host.port = 22;
+        host.port = match host.protocol.as_str() {
+            "rdp" => 3389,
+            "vnc" => 5900,
+            _ => 22,
+        };
     }
     if host.name.is_empty() {
         host.name = host.hostname.clone();
     }
-    if host.username.is_empty() {
-        host.username = std::env::var("USER").unwrap_or_else(|_| "root".into());
+    if host.username.is_empty() && host.protocol != "vnc" {
+        host.username = if host.protocol == "rdp" {
+            "Administrator".into()
+        } else {
+            std::env::var("USER").unwrap_or_else(|_| "root".into())
+        };
     }
     if host.id.trim().is_empty() {
         host.id = uuid::Uuid::new_v4().to_string();
@@ -354,7 +390,13 @@ pub fn validate_host(host: &mut HostProfile) -> Result<()> {
     }
     host.auth_kind = match host.auth_kind.trim().to_ascii_lowercase().as_str() {
         "agent" | "key" | "password" => host.auth_kind.trim().to_ascii_lowercase(),
-        _ => "auto".into(),
+        _ => {
+            if host.protocol == "rdp" || host.protocol == "vnc" {
+                "password".into()
+            } else {
+                "auto".into()
+            }
+        }
     };
     host.source = "vault".into();
     host.keepalive_secs = host.keepalive_secs.clamp(5, 300);

@@ -107,7 +107,12 @@ pub struct SessionSummary {
     pub port: u16,
     pub username: String,
     pub connected_at: DateTime<Utc>,
-    pub kind: String, // "ssh" | "local"
+    /// "ssh" | "local" | "rdp" | "vnc"
+    pub kind: String,
+    #[serde(default)]
+    pub desktop_width: Option<u16>,
+    #[serde(default)]
+    pub desktop_height: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +232,8 @@ impl SshSessionRegistry {
             username: req.username.clone(),
             connected_at: Utc::now(),
             kind: "ssh".into(),
+            desktop_width: None,
+            desktop_height: None,
         };
 
         if let Some(hid) = req.host_id.clone() {

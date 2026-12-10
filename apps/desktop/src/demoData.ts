@@ -1,20 +1,25 @@
-import type {
-  ActiveTunnelInfo,
-  BastionSettings,
-  CommandSnippet,
-  ConnectRequest,
-  HostProfile,
-  LocalSshKeyInfo,
-  ServerTelemetry,
-  SessionSummary,
-  SftpDirListing,
-  SftpEntry,
-  SshConfigHostInput,
-  SshConfigRawDoc,
-  TunnelSpec,
-  UpdateCheckResult,
-  UpdateProgressEvent,
-  WorkspaceBootstrap,
+import {
+  DESKTOP_FRAME_CLIPBOARD,
+  DESKTOP_FRAME_RESIZE,
+  DESKTOP_FRAME_RGBA_RECT,
+  type ActiveTunnelInfo,
+  type BastionSettings,
+  type CommandSnippet,
+  type ConnectRequest,
+  type DesktopConnectRequest,
+  type DesktopInputEvent,
+  type HostProfile,
+  type LocalSshKeyInfo,
+  type ServerTelemetry,
+  type SessionSummary,
+  type SftpDirListing,
+  type SftpEntry,
+  type SshConfigHostInput,
+  type SshConfigRawDoc,
+  type TunnelSpec,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+  type WorkspaceBootstrap,
 } from "./types";
 
 export interface DemoFileNode {
@@ -65,6 +70,7 @@ const DEMO_HOSTS: HostProfile[] = [
   {
     id: "demo-gpu",
     name: "gpu-train-a100",
+    protocol: "ssh",
     hostname: "192.168.50.12",
     port: 22,
     username: "mlops",
@@ -78,6 +84,49 @@ const DEMO_HOSTS: HostProfile[] = [
     keepalive_secs: 20,
     source: "vault",
     last_connected_at: new Date(Date.now() - 86400_000).toISOString(),
+    has_saved_password: true,
+  },
+  {
+    id: "demo-win-rdp",
+    name: "win-build-01",
+    protocol: "rdp",
+    hostname: "10.24.8.50",
+    port: 3389,
+    username: "Administrator",
+    domain: "CORP",
+    auth_kind: "password",
+    identity_file: null,
+    proxy_jump: "bastion-edge",
+    desktop_width: 1280,
+    desktop_height: 800,
+    group: "桌面主机",
+    tags: ["windows", "rdp"],
+    color: "blue",
+    startup_command: null,
+    keepalive_secs: 20,
+    source: "vault",
+    last_connected_at: new Date(Date.now() - 42 * 60_000).toISOString(),
+    has_saved_password: true,
+  },
+  {
+    id: "demo-linux-vnc",
+    name: "lab-ubuntu-gui",
+    protocol: "vnc",
+    hostname: "117.161.16.45",
+    port: 5900,
+    username: "ubuntu22",
+    auth_kind: "password",
+    identity_file: null,
+    proxy_jump: "bastion-edge",
+    desktop_width: 1280,
+    desktop_height: 800,
+    group: "桌面主机",
+    tags: ["ubuntu", "vnc"],
+    color: "amber",
+    startup_command: null,
+    keepalive_secs: 20,
+    source: "vault",
+    last_connected_at: new Date(Date.now() - 3 * 3600_000).toISOString(),
     has_saved_password: true,
   },
 ];
@@ -282,6 +331,23 @@ export class DemoBackend {
     auto_check_updates: false,
   };
   sessions: Map<string, SessionSummary> = new Map();
+  desktopStates: Map<
+    string,
+    {
+      protocol: string;
+      label: string;
+      hostname: string;
+      username: string;
+      width: number;
+      height: number;
+      cursorX: number;
+      cursorY: number;
+      clicks: number;
+      typedText: string;
+      cadTriggered: boolean;
+      onFrame: (bytes: Uint8Array) => void;
+    }
+  > = new Map();
   activeTunnels: Map<string, ActiveTunnelInfo> = new Map();
   fs: Map<string, DemoFileNode> = createDemoFs();
   lineBuffers: Map<string, string> = new Map();
@@ -497,8 +563,286 @@ export class DemoBackend {
     this.onTermData?.(sessionId, text);
   }
 
+  private encodeResizeFrame(w: number, h: number): Uint8Array {
+    const out = new Uint8Array(5);
+    const dv = new DataView(out.buffer);
+    out[0] = DESKTOP_FRAME_RESIZE;
+    dv.setUint16(1, w, true);
+    dv.setUint16(3, h, true);
+    return out;
+  }
+
+  private encodeRgbaRectFrame(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    rgba: Uint8ClampedArray,
+  ): Uint8Array {
+    const out = new Uint8Array(9 + rgba.byteLength);
+    const dv = new DataView(out.buffer);
+    out[0] = DESKTOP_FRAME_RGBA_RECT;
+    dv.setUint16(1, x, true);
+    dv.setUint16(3, y, true);
+    dv.setUint16(5, w, true);
+    dv.setUint16(7, h, true);
+    out.set(rgba, 9);
+    return out;
+  }
+
+  private renderDemoDesktop(sessionId: string) {
+    const st = this.desktopStates.get(sessionId);
+    if (!st) return;
+    const { width, height, protocol } = st;
+    const isRdp = protocol === "rdp";
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    // Wallpaper gradient
+    const bg = ctx.createLinearGradient(0, 0, width, height);
+    if (isRdp) {
+      bg.addColorStop(0, "#0b1c36");
+      bg.addColorStop(0.55, "#11325f");
+      bg.addColorStop(1, "#0d2140");
+    } else {
+      bg.addColorStop(0, "#241126");
+      bg.addColorStop(0.55, "#3d1838");
+      bg.addColorStop(1, "#1e162e");
+    }
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, width, height);
+
+    // Subtle geometric desktop accent
+    ctx.fillStyle = isRdp ? "rgba(76, 154, 255, 0.14)" : "rgba(233, 84, 32, 0.16)";
+    ctx.beginPath();
+    ctx.arc(width * 0.78, height * 0.34, Math.min(width, height) * 0.32, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Top bar (Ubuntu GNOME) or bottom taskbar (Windows 11)
+    if (isRdp) {
+      ctx.fillStyle = "rgba(15, 22, 34, 0.9)";
+      ctx.fillRect(0, height - 44, width, 44);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.12)";
+      ctx.fillRect(0, height - 44, width, 1);
+      // Centered taskbar icons
+      const cx = Math.floor(width / 2);
+      ctx.fillStyle = "#38bdf8";
+      ctx.fillRect(cx - 58, height - 31, 18, 18);
+      ctx.fillStyle = "#fbbf24";
+      ctx.fillRect(cx - 28, height - 31, 18, 18);
+      ctx.fillStyle = "#4ade80";
+      ctx.fillRect(cx + 2, height - 31, 18, 18);
+      ctx.fillStyle = "#a78bfa";
+      ctx.fillRect(cx + 32, height - 31, 18, 18);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = '500 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+      ctx.fillText("Windows 11 Pro · RDP", 16, height - 18);
+      ctx.fillText(`${width}×${height}`, width - 86, height - 18);
+    } else {
+      ctx.fillStyle = "rgba(18, 18, 22, 0.92)";
+      ctx.fillRect(0, 0, width, 30);
+      ctx.fillStyle = "#f4f4f5";
+      ctx.font = '500 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+      ctx.fillText("Activities", 14, 19);
+      ctx.fillText("Ubuntu 22.04 LTS · GNOME", Math.floor(width / 2) - 80, 19);
+      ctx.fillText(`${width}×${height}`, width - 84, 19);
+      // Left Ubuntu dock
+      ctx.fillStyle = "rgba(18, 18, 22, 0.65)";
+      ctx.fillRect(0, 30, 52, height - 30);
+      const dockColors = ["#e95420", "#38bdf8", "#4ade80", "#facc15"];
+      dockColors.forEach((c, idx) => {
+        ctx.fillStyle = c;
+        ctx.fillRect(12, 48 + idx * 46, 28, 28);
+      });
+    }
+
+    // Main desktop app window
+    const winW = Math.min(620, width - 140);
+    const winH = Math.min(340, height - 150);
+    const winX = Math.floor((width - winW) / 2);
+    const winY = Math.floor((height - winH) / 2) - 10;
+
+    ctx.fillStyle = "rgba(17, 20, 28, 0.94)";
+    ctx.fillRect(winX, winY, winW, winH);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(winX + 0.5, winY + 0.5, winW - 1, winH - 1);
+
+    // Window title bar
+    ctx.fillStyle = isRdp ? "#17263c" : "#281e2c";
+    ctx.fillRect(winX, winY, winW, 34);
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = '600 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+    ctx.fillText(
+      isRdp ? `${st.label} · Windows Remote Desktop` : `${st.label} · Ubuntu Desktop`,
+      winX + 14,
+      winY + 21,
+    );
+
+    // Window body telemetry & interactive echo
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = '13px ui-monospace, "SF Mono", Menlo, monospace';
+    ctx.fillText(`Host: ${st.username}@${st.hostname}`, winX + 18, winY + 64);
+    ctx.fillText(`Protocol: ${protocol.toUpperCase()} · ${width}×${height}`, winX + 18, winY + 88);
+    ctx.fillText(
+      `Pointer: (${st.cursorX}, ${st.cursorY}) · Clicks: ${st.clicks}`,
+      winX + 18,
+      winY + 112,
+    );
+
+    // Interactive input echo box
+    ctx.fillStyle = "#0b0f17";
+    ctx.fillRect(winX + 18, winY + 134, winW - 36, 94);
+    ctx.strokeStyle = "rgba(122, 162, 247, 0.35)";
+    ctx.strokeRect(winX + 18.5, winY + 134.5, winW - 37, 93);
+    ctx.fillStyle = "#7aa2f7";
+    ctx.fillText("> Remote Input Echo", winX + 30, winY + 158);
+    ctx.fillStyle = "#e2e8f0";
+    const echoLine = st.typedText ? st.typedText.slice(-46) : "(click & type to test input)";
+    ctx.fillText(echoLine, winX + 30, winY + 186);
+
+    if (st.cadTriggered) {
+      ctx.fillStyle = "rgba(239, 68, 68, 0.22)";
+      ctx.fillRect(winX + 18, winY + 244, winW - 36, 36);
+      ctx.strokeStyle = "rgba(239, 68, 68, 0.6)";
+      ctx.strokeRect(winX + 18.5, winY + 244.5, winW - 37, 35);
+      ctx.fillStyle = "#fca5a5";
+      ctx.fillText("Ctrl+Alt+Del security attention sent", winX + 30, winY + 267);
+    }
+
+    // Cursor marker
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "#0f172a";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(st.cursorX, st.cursorY);
+    ctx.lineTo(st.cursorX, st.cursorY + 14);
+    ctx.lineTo(st.cursorX + 4, st.cursorY + 10);
+    ctx.lineTo(st.cursorX + 10, st.cursorY + 11);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    const img = ctx.getImageData(0, 0, width, height);
+    st.onFrame(this.encodeRgbaRectFrame(0, 0, width, height, img.data));
+  }
+
+  connectDesktop(
+    req: DesktopConnectRequest,
+    onFrame: (bytes: Uint8Array) => void,
+  ): SessionSummary {
+    const proto = req.protocol.toLowerCase() === "vnc" ? "vnc" : "rdp";
+    const width = Math.max(640, Math.min(2560, (req.width || 1280) & ~1));
+    const height = Math.max(480, Math.min(1600, (req.height || 800) & ~1));
+    const sid = `demo-${proto}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const summary: SessionSummary = {
+      session_id: sid,
+      host_id: req.host_id ?? null,
+      label: req.name || `${req.username}@${req.hostname}`,
+      hostname: req.hostname,
+      port: req.port || (proto === "vnc" ? 5900 : 3389),
+      username: req.username,
+      connected_at: new Date().toISOString(),
+      kind: proto,
+      desktop_width: width,
+      desktop_height: height,
+    };
+    this.sessions.set(sid, summary);
+    this.desktopStates.set(sid, {
+      protocol: proto,
+      label: summary.label,
+      hostname: summary.hostname,
+      username: summary.username,
+      width,
+      height,
+      cursorX: Math.floor(width / 2),
+      cursorY: Math.floor(height / 2),
+      clicks: 0,
+      typedText: "",
+      cadTriggered: false,
+      onFrame,
+    });
+
+    onFrame(this.encodeResizeFrame(width, height));
+    this.renderDemoDesktop(sid);
+    return summary;
+  }
+
+  sendDesktopInput(sessionId: string, event: DesktopInputEvent) {
+    const st = this.desktopStates.get(sessionId);
+    if (!st) return;
+    switch (event.type) {
+      case "mouse_move":
+        st.cursorX = Math.max(0, Math.min(st.width - 1, event.x));
+        st.cursorY = Math.max(0, Math.min(st.height - 1, event.y));
+        break;
+      case "mouse_button":
+        st.cursorX = Math.max(0, Math.min(st.width - 1, event.x));
+        st.cursorY = Math.max(0, Math.min(st.height - 1, event.y));
+        if (event.pressed) {
+          st.clicks += 1;
+          this.renderDemoDesktop(sessionId);
+        }
+        break;
+      case "key":
+        if (event.pressed) {
+          if (event.key === "Backspace") {
+            st.typedText = st.typedText.slice(0, -1);
+          } else if (event.key === "Enter") {
+            st.typedText += " ↵ ";
+          } else if (event.key.length === 1) {
+            st.typedText += event.key;
+          }
+          this.renderDemoDesktop(sessionId);
+        }
+        break;
+      case "unicode_text":
+        st.typedText += event.text;
+        this.renderDemoDesktop(sessionId);
+        break;
+      case "clipboard_text": {
+        st.typedText += event.text;
+        this.renderDemoDesktop(sessionId);
+        const bytes = new TextEncoder().encode(event.text);
+        const out = new Uint8Array(1 + bytes.length);
+        out[0] = DESKTOP_FRAME_CLIPBOARD;
+        out.set(bytes, 1);
+        st.onFrame(out);
+        break;
+      }
+      case "send_ctrl_alt_del":
+        st.cadTriggered = !st.cadTriggered;
+        this.renderDemoDesktop(sessionId);
+        break;
+      case "resize": {
+        const w = Math.max(640, Math.min(2560, event.width & ~1));
+        const h = Math.max(480, Math.min(1600, event.height & ~1));
+        if (w !== st.width || h !== st.height) {
+          st.width = w;
+          st.height = h;
+          st.onFrame(this.encodeResizeFrame(w, h));
+          this.renderDemoDesktop(sessionId);
+        }
+        break;
+      }
+      case "refresh":
+        this.renderDemoDesktop(sessionId);
+        break;
+      case "close":
+        this.desktopStates.delete(sessionId);
+        break;
+      default:
+        break;
+    }
+  }
+
   disconnect(sessionId: string) {
     this.sessions.delete(sessionId);
+    this.desktopStates.delete(sessionId);
     for (const [tid, t] of this.activeTunnels) {
       if (t.session_id === sessionId) {
         this.activeTunnels.delete(tid);

@@ -1,5 +1,6 @@
 use crate::AppState;
 use base64::Engine as _;
+use bastion_core::desktop::{DesktopConnectRequest, DesktopFrameSender, DesktopInputEvent};
 use bastion_core::keychain;
 use bastion_core::ssh::sftp::{self, SftpDirListing};
 use bastion_core::ssh::telemetry::{self, ServerTelemetry};
@@ -388,6 +389,117 @@ pub async fn connect_ssh(
 }
 
 #[tauri::command]
+pub async fn connect_desktop(
+    app: AppHandle,
+    req: DesktopConnectRequest,
+    save_password_to_keychain: Option<bool>,
+    connect_id: Option<String>,
+    on_frame: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+    state: State<'_, AppState>,
+) -> Result<SessionSummary, String> {
+    let keychain_key = req.host_id.clone();
+    let has_inline_password = !req.password.as_deref().unwrap_or("").is_empty();
+
+    if has_inline_password && save_password_to_keychain.unwrap_or(false) {
+        if let (Some(kid), Some(pw)) = (keychain_key.clone(), req.password.clone()) {
+            tokio::task::spawn_blocking(move || {
+                let _ = keychain::save_host_password(&kid, &pw);
+            });
+        }
+    }
+
+    let resolve_password: Option<LazyPasswordResolver> = if !has_inline_password {
+        keychain_key.map(|kid| {
+            let prefetch = tokio::task::spawn_blocking(move || keychain::get_host_password(&kid));
+            let slot = Arc::new(tokio::sync::Mutex::new(Some(prefetch)));
+            Arc::new(move || {
+                let slot = Arc::clone(&slot);
+                Box::pin(async move {
+                    let handle = slot.lock().await.take();
+                    match handle {
+                        Some(h) => h.await.ok().flatten(),
+                        None => None,
+                    }
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+            }) as LazyPasswordResolver
+        })
+    } else {
+        None
+    };
+
+    let on_phase = connect_id.as_ref().map(|cid| {
+        let app_handle = app.clone();
+        let cid = cid.clone();
+        Arc::new(move |evt: bastion_core::ssh::ConnectPhaseEvent| {
+            let _ = app_handle.emit(
+                "bastion://connect-phase",
+                &ConnectPhasePayload {
+                    connect_id: cid.clone(),
+                    phase: evt.phase,
+                    detail: evt.detail,
+                },
+            );
+        }) as bastion_core::ssh::ConnectPhaseCallback
+    });
+
+    let hooks = ConnectHooks {
+        on_phase,
+        resolve_password,
+    };
+
+    let frame_tx: DesktopFrameSender = Arc::new(move |bytes: Vec<u8>| {
+        on_frame
+            .send(tauri::ipc::InvokeResponseBody::Raw(bytes))
+            .is_ok()
+    });
+
+    let desktop_reg = Arc::clone(&state.desktop);
+    let exit_tx = state.exit_tx.clone();
+    let task = tokio::spawn(async move {
+        desktop_reg
+            .connect_with_hooks(req, frame_tx, exit_tx, hooks)
+            .await
+    });
+
+    if let Some(ref cid) = connect_id {
+        let mut map = state.active_connects.lock().await;
+        if let Some(prev) = map.insert(cid.clone(), task.abort_handle()) {
+            prev.abort();
+        }
+    }
+
+    let join_res = task.await;
+
+    if let Some(ref cid) = connect_id {
+        state.active_connects.lock().await.remove(cid);
+    }
+
+    match join_res {
+        Ok(Ok(summary)) => Ok(summary),
+        Ok(Err(e)) => Err(err_to_ipc(e)),
+        Err(e) if e.is_cancelled() => Err(serde_json::json!({
+            "code": "CANCELLED",
+            "message": "已取消连接",
+        })
+        .to_string()),
+        Err(e) => Err(err_to_ipc(BastionError::Desktop(format!("连接任务异常: {e}")))),
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_send_input(
+    session_id: String,
+    event: DesktopInputEvent,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .desktop
+        .send_input(&session_id, event)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
 pub async fn open_local_shell(
     cols: u16,
     rows: u16,
@@ -412,7 +524,13 @@ pub async fn disconnect_session(
     session_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    if state.local_pty.has(&session_id).await {
+    if state.desktop.has(&session_id).await {
+        state
+            .desktop
+            .disconnect(&session_id)
+            .await
+            .map_err(err_to_ipc)
+    } else if state.local_pty.has(&session_id).await {
         state
             .local_pty
             .close(&session_id)
@@ -483,6 +601,7 @@ pub async fn terminal_resize(
 pub async fn list_active_sessions(state: State<'_, AppState>) -> Result<Vec<SessionSummary>, String> {
     let mut list = state.ssh.list().await;
     list.extend(state.local_pty.list().await);
+    list.extend(state.desktop.list().await);
     list.sort_by_key(|s| s.connected_at);
     Ok(list)
 }

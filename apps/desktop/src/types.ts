@@ -1,12 +1,18 @@
+export type HostProtocol = "ssh" | "rdp" | "vnc" | string;
+
 export interface HostProfile {
   id: string;
   name: string;
+  protocol?: HostProtocol;
   hostname: string;
   port: number;
   username: string;
+  domain?: string | null;
   auth_kind: "auto" | "agent" | "key" | "password" | string;
   identity_file?: string | null;
   proxy_jump?: string | null;
+  desktop_width?: number | null;
+  desktop_height?: number | null;
   group: string;
   tags: string[];
   color: string;
@@ -149,6 +155,40 @@ export interface ConnectRequest {
   host_key_policy: HostKeyPolicy;
 }
 
+export interface DesktopConnectRequest {
+  host_id?: string | null;
+  name?: string | null;
+  protocol: "rdp" | "vnc" | string;
+  hostname: string;
+  port: number;
+  username: string;
+  domain?: string | null;
+  password?: string | null;
+  proxy_jump?: string | null;
+  width: number;
+  height: number;
+  host_key_policy: HostKeyPolicy;
+}
+
+export type DesktopInputEvent =
+  | { type: "mouse_move"; x: number; y: number }
+  | { type: "mouse_button"; x: number; y: number; button: number; pressed: boolean }
+  | { type: "mouse_wheel"; x: number; y: number; delta_x: number; delta_y: number }
+  | { type: "key"; code: string; key: string; pressed: boolean }
+  | { type: "unicode_text"; text: string }
+  | { type: "clipboard_text"; text: string }
+  | { type: "resize"; width: number; height: number }
+  | { type: "send_ctrl_alt_del" }
+  | { type: "refresh" }
+  | { type: "close" };
+
+export const DESKTOP_FRAME_RESIZE = 0x01;
+export const DESKTOP_FRAME_RGBA_RECT = 0x02;
+export const DESKTOP_FRAME_COPY_RECT = 0x03;
+export const DESKTOP_FRAME_CLIPBOARD = 0x04;
+export const DESKTOP_FRAME_STATUS = 0x05;
+export const DESKTOP_FRAME_JPEG_RECT = 0x06;
+
 export interface SessionSummary {
   session_id: string;
   host_id?: string | null;
@@ -157,7 +197,9 @@ export interface SessionSummary {
   port: number;
   username: string;
   connected_at: string;
-  kind: "ssh" | "local" | string;
+  kind: "ssh" | "local" | "rdp" | "vnc" | string;
+  desktop_width?: number | null;
+  desktop_height?: number | null;
 }
 
 export interface TerminalOutputChunk {

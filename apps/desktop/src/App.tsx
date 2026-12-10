@@ -2,10 +2,15 @@ import {
   AlertCircle,
   ArrowLeftRight,
   Check,
+  ClipboardPaste,
   Code2,
   Columns2,
+  Eye,
   FolderOpen,
+  Keyboard,
   Loader2,
+  Maximize2,
+  Minimize2,
   Plus,
   Radio,
   RotateCw,
@@ -20,6 +25,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   cancelConnect,
   checkForUpdates,
+  connectDesktop,
   connectSsh,
   deleteHost,
   deleteSshConfigHost,
@@ -49,6 +55,10 @@ import {
   SettingsModal,
   SshConfigEditorModal,
 } from "./components/Modals";
+import {
+  RemoteDesktopPane,
+  type RemoteDesktopController,
+} from "./components/RemoteDesktopPane";
 import { SftpBrowser } from "./components/SftpBrowser";
 import { SnippetsDrawer } from "./components/SnippetsDrawer";
 import { TerminalPane, type TerminalController } from "./components/TerminalPane";
@@ -60,6 +70,7 @@ import {
   type BastionSettings,
   type ConnectPhase,
   type ConnectRequest,
+  type DesktopConnectRequest,
   type HostKeyPolicy,
   type HostProfile,
   type ServerTelemetry,
@@ -73,25 +84,37 @@ import {
 
 type RightTool = "none" | "sftp" | "tunnels" | "snippets";
 
-interface PendingConnectFlow {
-  req: ConnectRequest;
-  hostKey?: string;
-  pendingId?: string;
-  openTool?: "sftp";
-  replaceSessionId?: string;
-  error: StructuredIpcError;
-}
+type PendingConnectFlow =
+  | {
+      kind: "ssh";
+      req: ConnectRequest;
+      hostKey?: string;
+      pendingId?: string;
+      openTool?: "sftp";
+      replaceSessionId?: string;
+      error: StructuredIpcError;
+    }
+  | {
+      kind: "desktop";
+      req: DesktopConnectRequest;
+      hostKey?: string;
+      pendingId?: string;
+      replaceSessionId?: string;
+      error: StructuredIpcError;
+    };
 
 interface PendingConnection {
   id: string;
   hostKey: string;
+  protocol: "ssh" | "rdp" | "vnc";
   label: string;
   username: string;
   hostname: string;
   port: number;
   proxyJump?: string | null;
   startedAt: number;
-  req: ConnectRequest;
+  req?: ConnectRequest;
+  desktopReq?: DesktopConnectRequest;
   openTool?: "sftp";
   status: "connecting" | "error";
   phase: ConnectPhase;
@@ -99,7 +122,11 @@ interface PendingConnection {
   errorMessage?: string;
 }
 
-function formatConnectPhase(phase?: ConnectPhase | null): string {
+function isDesktopSession(s?: SessionSummary | null): boolean {
+  return s?.kind === "rdp" || s?.kind === "vnc";
+}
+
+function formatConnectPhase(phase?: ConnectPhase | null, isDesktop = false): string {
   switch (phase) {
     case "resolving":
       return "解析地址";
@@ -112,18 +139,21 @@ function formatConnectPhase(phase?: ConnectPhase | null): string {
     case "authenticating":
       return "身份验证";
     case "opening_shell":
-      return "启动终端";
+      return isDesktop ? "启动桌面" : "启动终端";
     default:
       return "正在连接";
   }
 }
 
-function connectStepsFor(hasProxyJump: boolean): Array<{ key: string; label: string }> {
+function connectStepsFor(
+  hasProxyJump: boolean,
+  isDesktop = false,
+): Array<{ key: string; label: string }> {
   return [
     { key: "connect", label: hasProxyJump ? "跳板机" : "连接" },
     { key: "handshake", label: "握手" },
     { key: "auth", label: "认证" },
-    { key: "shell", label: "终端" },
+    { key: "shell", label: isDesktop ? "桌面" : "终端" },
   ];
 }
 
@@ -197,22 +227,48 @@ function metricLevelClass(pct: number): string {
   return "";
 }
 
+function estimateDesktopSize(): { width: number; height: number } {
+  const usableW = Math.max(800, Math.min(1920, (window.innerWidth - 24) & ~1));
+  const usableH = Math.max(600, Math.min(1200, (window.innerHeight - 96) & ~1));
+  return { width: usableW, height: usableH };
+}
+
 function parseQuickSpec(
   raw: string,
   defaultUser: string,
-): { username: string; hostname: string; port: number } {
-  const trimmed = raw.trim();
+): { protocol: "ssh" | "rdp" | "vnc"; username: string; hostname: string; port: number } {
+  let trimmed = raw.trim();
+  let protocol: "ssh" | "rdp" | "vnc" = "ssh";
+  if (/^rdp:\/\//i.test(trimmed)) {
+    protocol = "rdp";
+    trimmed = trimmed.slice(6);
+  } else if (/^vnc:\/\//i.test(trimmed)) {
+    protocol = "vnc";
+    trimmed = trimmed.slice(6);
+  } else if (/^ssh:\/\//i.test(trimmed)) {
+    protocol = "ssh";
+    trimmed = trimmed.slice(6);
+  }
+  trimmed = trimmed.replace(/\/+$/, "");
+  const defaultPort = protocol === "rdp" ? 3389 : protocol === "vnc" ? 5900 : 22;
   const atIdx = trimmed.indexOf("@");
-  const username = atIdx > 0 ? trimmed.slice(0, atIdx) : defaultUser;
+  const username =
+    atIdx > 0
+      ? trimmed.slice(0, atIdx)
+      : protocol === "rdp"
+        ? "Administrator"
+        : protocol === "vnc"
+          ? ""
+          : defaultUser;
   const hostPort = atIdx > 0 ? trimmed.slice(atIdx + 1) : trimmed;
   const colonIdx = hostPort.lastIndexOf(":");
   if (colonIdx > 0) {
     const p = Number.parseInt(hostPort.slice(colonIdx + 1), 10);
     if (!Number.isNaN(p) && p > 0 && p <= 65535) {
-      return { username, hostname: hostPort.slice(0, colonIdx), port: p };
+      return { protocol, username, hostname: hostPort.slice(0, colonIdx), port: p };
     }
   }
-  return { username, hostname: hostPort, port: 22 };
+  return { protocol, username, hostname: hostPort, port: defaultPort };
 }
 
 export function App() {
@@ -260,7 +316,19 @@ export function App() {
   const autoCheckedRef = useRef(false);
 
   const controllersRef = useRef<Map<string, TerminalController>>(new Map());
+  const desktopControllersRef = useRef<Map<string, RemoteDesktopController>>(new Map());
+  const pendingDesktopFramesRef = useRef<Map<string, Uint8Array[]>>(new Map());
   const connectReqsRef = useRef<Map<string, ConnectRequest>>(new Map());
+  const desktopReqsRef = useRef<Map<string, DesktopConnectRequest>>(new Map());
+  const [desktopScaleBySession, setDesktopScaleBySession] = useState<
+    Record<string, "fit" | "actual">
+  >({});
+  const [desktopViewOnlyBySession, setDesktopViewOnlyBySession] = useState<
+    Record<string, boolean>
+  >({});
+  const [desktopResBySession, setDesktopResBySession] = useState<
+    Record<string, { width: number; height: number }>
+  >({});
   const pendingConnectsRef = useRef<PendingConnection[]>([]);
   pendingConnectsRef.current = pendingConnects;
   const cancelledPendingIdsRef = useRef<Set<string>>(new Set());
@@ -279,7 +347,14 @@ export function App() {
     (explicitId?: string | null) => {
       const target = explicitId ?? focusedPaneId ?? (activeTab !== "hosts" ? activeTab : null);
       if (!target) return;
-      requestAnimationFrame(() => controllersRef.current.get(target)?.focus());
+      requestAnimationFrame(() => {
+        const termCtrl = controllersRef.current.get(target);
+        if (termCtrl) {
+          termCtrl.focus();
+          return;
+        }
+        desktopControllersRef.current.get(target)?.focus();
+      });
     },
     [focusedPaneId, activeTab],
   );
@@ -374,6 +449,24 @@ export function App() {
     [],
   );
 
+  const registerDesktopController = useCallback(
+    (sessionId: string, ctrl: RemoteDesktopController | null) => {
+      if (ctrl) {
+        desktopControllersRef.current.set(sessionId, ctrl);
+        const queued = pendingDesktopFramesRef.current.get(sessionId);
+        if (queued && queued.length > 0) {
+          pendingDesktopFramesRef.current.delete(sessionId);
+          for (const frame of queued) {
+            ctrl.pushFrame(frame);
+          }
+        }
+      } else {
+        desktopControllersRef.current.delete(sessionId);
+      }
+    },
+    [],
+  );
+
   const flushPending = useCallback((sessionId: string) => {
     setPendingChunks((prev) => {
       if (!prev[sessionId]) return prev;
@@ -423,7 +516,9 @@ export function App() {
           return;
         }
         if (isCleanExitReason(evt.reason)) return;
-        if (!connectReqsRef.current.has(evt.session_id)) return;
+        if (!connectReqsRef.current.has(evt.session_id) && !desktopReqsRef.current.has(evt.session_id)) {
+          return;
+        }
         setReconnectBySession((prev) => {
           if (prev[evt.session_id]) return prev;
           return {
@@ -611,6 +706,7 @@ export function App() {
         const item: PendingConnection = {
           id: pendingId,
           hostKey,
+          protocol: "ssh",
           label: req.name?.trim() || `${req.username}@${req.hostname}`,
           username: req.username,
           hostname: req.hostname,
@@ -703,9 +799,25 @@ export function App() {
           return;
         }
         if (err.code === "HOST_KEY_UNKNOWN" || err.code === "HOST_KEY_MISMATCH") {
-          setHostKeyFlow({ req, hostKey, pendingId, openTool, replaceSessionId, error: err });
+          setHostKeyFlow({
+            kind: "ssh",
+            req,
+            hostKey,
+            pendingId,
+            openTool,
+            replaceSessionId,
+            error: err,
+          });
         } else if (err.code === "AUTH_FAILED") {
-          setAuthFlow({ req, hostKey, pendingId, openTool, replaceSessionId, error: err });
+          setAuthFlow({
+            kind: "ssh",
+            req,
+            hostKey,
+            pendingId,
+            openTool,
+            replaceSessionId,
+            error: err,
+          });
         } else if (pendingId) {
           const updated = pendingConnectsRef.current.map((p) =>
             p.id === pendingId ? { ...p, status: "error" as const, errorMessage: err.message } : p,
@@ -736,6 +848,218 @@ export function App() {
     [notify, refreshBootstrap],
   );
 
+  const makeDesktopFrameHandler = useCallback(() => {
+    let resolvedSessionId: string | null = null;
+    const earlyFrames: Uint8Array[] = [];
+    const onFrame = (bytes: Uint8Array) => {
+      if (resolvedSessionId) {
+        const ctrl = desktopControllersRef.current.get(resolvedSessionId);
+        if (ctrl) {
+          ctrl.pushFrame(bytes);
+          return;
+        }
+        const q = pendingDesktopFramesRef.current.get(resolvedSessionId) ?? [];
+        if (q.length >= 512) q.shift();
+        q.push(bytes);
+        pendingDesktopFramesRef.current.set(resolvedSessionId, q);
+      } else {
+        if (earlyFrames.length >= 256) earlyFrames.shift();
+        earlyFrames.push(bytes);
+      }
+    };
+    const bindSession = (sessionId: string) => {
+      resolvedSessionId = sessionId;
+      if (earlyFrames.length === 0) return;
+      const ctrl = desktopControllersRef.current.get(sessionId);
+      if (ctrl) {
+        for (const f of earlyFrames) ctrl.pushFrame(f);
+      } else {
+        const existing = pendingDesktopFramesRef.current.get(sessionId) ?? [];
+        pendingDesktopFramesRef.current.set(sessionId, [...earlyFrames, ...existing]);
+      }
+      earlyFrames.length = 0;
+    };
+    return { onFrame, bindSession };
+  }, []);
+
+  const executeDesktopConnect = useCallback(
+    async (
+      req: DesktopConnectRequest,
+      savePasswordToKeychain = false,
+      replaceSessionId?: string,
+      hostKeyOverride?: string,
+      reusePendingId?: string,
+    ) => {
+      const proto: "rdp" | "vnc" = req.protocol.toLowerCase() === "vnc" ? "vnc" : "rdp";
+      const hostKey =
+        hostKeyOverride ??
+        req.host_id ??
+        `__quick__:${proto}://${req.username}@${req.hostname}:${req.port}`;
+
+      let pendingId: string | undefined;
+      if (!replaceSessionId) {
+        if (!reusePendingId) {
+          const dup = pendingConnectsRef.current.find(
+            (p) => p.hostKey === hostKey && p.status === "connecting",
+          );
+          if (dup) {
+            setActiveTab(dup.id);
+            return;
+          }
+        }
+        pendingId =
+          reusePendingId ?? `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        cancelledPendingIdsRef.current.delete(pendingId);
+        const initialPhase: ConnectPhase = req.proxy_jump ? "proxy_jump" : "tcp_connecting";
+        const item: PendingConnection = {
+          id: pendingId,
+          hostKey,
+          protocol: proto,
+          label:
+            req.name?.trim() ||
+            (req.username ? `${req.username}@${req.hostname}` : req.hostname),
+          username: req.username,
+          hostname: req.hostname,
+          port: req.port,
+          proxyJump: req.proxy_jump ?? null,
+          startedAt: Date.now(),
+          desktopReq: { ...req, password: null },
+          status: "connecting",
+          phase: initialPhase,
+          phaseDetail: null,
+        };
+        const nextList = reusePendingId
+          ? pendingConnectsRef.current.some((p) => p.id === reusePendingId)
+            ? pendingConnectsRef.current.map((p) => (p.id === reusePendingId ? item : p))
+            : [...pendingConnectsRef.current, item]
+          : [...pendingConnectsRef.current, item];
+        pendingConnectsRef.current = nextList;
+        setPendingConnects(nextList);
+        setActiveTab(pendingId);
+      } else {
+        setConnectingId(replaceSessionId);
+        setReconnectStartedAtBySession((prev) => ({
+          ...prev,
+          [replaceSessionId]: prev[replaceSessionId] ?? Date.now(),
+        }));
+        setReconnectPhaseBySession((prev) => ({
+          ...prev,
+          [replaceSessionId]: req.proxy_jump ? "proxy_jump" : "tcp_connecting",
+        }));
+      }
+
+      const connectId = pendingId ?? (replaceSessionId ? `reconnect:${replaceSessionId}` : undefined);
+      const { onFrame, bindSession } = makeDesktopFrameHandler();
+
+      try {
+        const summary = await connectDesktop(req, onFrame, savePasswordToKeychain, connectId);
+
+        if (pendingId && cancelledPendingIdsRef.current.has(pendingId)) {
+          cancelledPendingIdsRef.current.delete(pendingId);
+          void disconnectSession(summary.session_id).catch(() => {});
+          return;
+        }
+
+        bindSession(summary.session_id);
+        desktopReqsRef.current.set(summary.session_id, { ...req, password: null });
+        if (summary.desktop_width && summary.desktop_height) {
+          setDesktopResBySession((prev) => ({
+            ...prev,
+            [summary.session_id]: {
+              width: summary.desktop_width || req.width,
+              height: summary.desktop_height || req.height,
+            },
+          }));
+        }
+
+        if (pendingId) {
+          const remaining = pendingConnectsRef.current.filter((p) => p.id !== pendingId);
+          pendingConnectsRef.current = remaining;
+          setPendingConnects(remaining);
+        }
+
+        if (replaceSessionId) {
+          desktopReqsRef.current.delete(replaceSessionId);
+          pendingDesktopFramesRef.current.delete(replaceSessionId);
+          setReconnectBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
+          setExitedIds((prev) => {
+            const next = new Set(prev);
+            next.delete(replaceSessionId);
+            return next;
+          });
+          setSessions((prev) =>
+            prev.map((s) => (s.session_id === replaceSessionId ? summary : s)),
+          );
+          setActiveTab((cur) => (cur === replaceSessionId ? summary.session_id : cur));
+          setFocusedPaneId((cur) => (cur === replaceSessionId ? summary.session_id : cur));
+        } else {
+          setSessions((prev) => [...prev, summary]);
+          setActiveTab((cur) => (cur === pendingId || cur === "hosts" ? summary.session_id : cur));
+          setFocusedPaneId(summary.session_id);
+          setSplitSecondId(null);
+          setRightTool("none");
+        }
+        void refreshBootstrap();
+      } catch (rawErr) {
+        if (pendingId && cancelledPendingIdsRef.current.has(pendingId)) {
+          cancelledPendingIdsRef.current.delete(pendingId);
+          return;
+        }
+        const err = parseIpcError(rawErr);
+        if (err.code === "CANCELLED") return;
+        if (err.code === "HOST_KEY_UNKNOWN" || err.code === "HOST_KEY_MISMATCH") {
+          setHostKeyFlow({
+            kind: "desktop",
+            req,
+            hostKey,
+            pendingId,
+            replaceSessionId,
+            error: err,
+          });
+        } else if (err.code === "AUTH_FAILED") {
+          setAuthFlow({
+            kind: "desktop",
+            req,
+            hostKey,
+            pendingId,
+            replaceSessionId,
+            error: err,
+          });
+        } else if (pendingId) {
+          const updated = pendingConnectsRef.current.map((p) =>
+            p.id === pendingId ? { ...p, status: "error" as const, errorMessage: err.message } : p,
+          );
+          pendingConnectsRef.current = updated;
+          setPendingConnects(updated);
+        } else {
+          notify(err.message, true);
+        }
+      } finally {
+        if (replaceSessionId) {
+          setConnectingId((cur) => (cur === replaceSessionId ? null : cur));
+          setReconnectPhaseBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
+          setReconnectStartedAtBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
+        }
+      }
+    },
+    [makeDesktopFrameHandler, notify, refreshBootstrap],
+  );
+
   const handleConnectHost = useCallback(
     async (
       host: HostProfile,
@@ -745,6 +1069,39 @@ export function App() {
     ) => {
       const policy: HostKeyPolicy =
         boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
+      const proto = (host.protocol || "ssh").toLowerCase();
+
+      if (proto === "rdp" || proto === "vnc") {
+        const est = estimateDesktopSize();
+        const width = host.desktop_width || est.width;
+        const height = host.desktop_height || est.height;
+        const desktopReq: DesktopConnectRequest = {
+          host_id: host.source === "vault" ? host.id : null,
+          name: host.name,
+          protocol: proto,
+          hostname: host.hostname,
+          port: host.port || (proto === "rdp" ? 3389 : 5900),
+          username: host.username,
+          domain: host.domain ?? null,
+          password: transientPassword || null,
+          proxy_jump: host.proxy_jump ?? null,
+          width,
+          height,
+          host_key_policy: policy,
+        };
+        if (proto === "rdp" && !host.has_saved_password && !transientPassword) {
+          setAuthFlow({
+            kind: "desktop",
+            req: desktopReq,
+            hostKey: host.id,
+            error: { code: "AUTH_FAILED", message: "请输入登录密码" },
+          });
+          return;
+        }
+        await executeDesktopConnect(desktopReq, false, undefined, host.id);
+        return;
+      }
+
       const { cols, rows } = estimateTerminalSize(openTool === "sftp" || rightTool !== "none");
       const req: ConnectRequest = {
         host_id: host.source === "vault" ? host.id : null,
@@ -766,6 +1123,7 @@ export function App() {
       };
       if (host.auth_kind === "password" && !host.has_saved_password && !transientPassword) {
         setAuthFlow({
+          kind: "ssh",
           req,
           hostKey: host.id,
           openTool,
@@ -775,7 +1133,7 @@ export function App() {
       }
       await executeConnect(req, openTool, false, undefined, host.id);
     },
-    [boot?.settings, executeConnect, rightTool],
+    [boot?.settings, executeConnect, executeDesktopConnect, rightTool],
   );
 
   const handleQuickConnect = useCallback(
@@ -789,6 +1147,25 @@ export function App() {
       const parsed = parseQuickSpec(spec, boot?.default_user ?? "root");
       const policy: HostKeyPolicy =
         boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
+      if (parsed.protocol === "rdp" || parsed.protocol === "vnc") {
+        const est = estimateDesktopSize();
+        const desktopReq: DesktopConnectRequest = {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port,
+          username: parsed.username,
+          width: est.width,
+          height: est.height,
+          host_key_policy: policy,
+        };
+        await executeDesktopConnect(
+          desktopReq,
+          false,
+          undefined,
+          `__quick__:${parsed.protocol}://${parsed.username}@${parsed.hostname}:${parsed.port}`,
+        );
+        return;
+      }
       const { cols, rows } = estimateTerminalSize(rightTool !== "none");
       const req: ConnectRequest = {
         hostname: parsed.hostname,
@@ -800,9 +1177,15 @@ export function App() {
         rows,
         host_key_policy: policy,
       };
-      await executeConnect(req, undefined, false, undefined, `__quick__:${parsed.username}@${parsed.hostname}:${parsed.port}`);
+      await executeConnect(
+        req,
+        undefined,
+        false,
+        undefined,
+        `__quick__:${parsed.username}@${parsed.hostname}:${parsed.port}`,
+      );
     },
-    [boot, executeConnect, handleConnectHost, rightTool],
+    [boot, executeConnect, executeDesktopConnect, handleConnectHost, rightTool],
   );
 
   const handleCloseSession = useCallback(
@@ -820,6 +1203,26 @@ export function App() {
         // Ignore already closed
       }
       connectReqsRef.current.delete(sessionId);
+      desktopReqsRef.current.delete(sessionId);
+      pendingDesktopFramesRef.current.delete(sessionId);
+      setDesktopScaleBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      setDesktopViewOnlyBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      setDesktopResBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
       setSessions((prev) => {
         const next = prev.filter((s) => s.session_id !== sessionId);
         if (activeTab === sessionId) {
@@ -866,6 +1269,20 @@ export function App() {
   const handleReconnectSession = useCallback(
     async (sessionId: string) => {
       if (connectingId === sessionId) return;
+      const savedDesktopReq = desktopReqsRef.current.get(sessionId);
+      if (savedDesktopReq) {
+        setConnectingId(sessionId);
+        setReconnectStartedAtBySession((prev) => ({ ...prev, [sessionId]: Date.now() }));
+        setReconnectPhaseBySession((prev) => ({
+          ...prev,
+          [sessionId]: savedDesktopReq.proxy_jump ? "proxy_jump" : "tcp_connecting",
+        }));
+        cancelAutoReconnect(sessionId);
+        closingIdsRef.current.add(sessionId);
+        void disconnectSession(sessionId).catch(() => {});
+        await executeDesktopConnect(savedDesktopReq, false, sessionId);
+        return;
+      }
       const savedReq = connectReqsRef.current.get(sessionId);
       if (!savedReq) return;
       // Show 0ms visual feedback BEFORE disconnecting old socket so click never feels dead
@@ -880,13 +1297,14 @@ export function App() {
       void disconnectSession(sessionId).catch(() => {});
       await executeConnect(savedReq, undefined, false, sessionId);
     },
-    [cancelAutoReconnect, connectingId, executeConnect],
+    [cancelAutoReconnect, connectingId, executeConnect, executeDesktopConnect],
   );
 
   const attemptAutoReconnect = useCallback(
     async (sessionId: string, attempt: number) => {
+      const savedDesktopReq = desktopReqsRef.current.get(sessionId);
       const savedReq = connectReqsRef.current.get(sessionId);
-      if (!savedReq) {
+      if (!savedReq && !savedDesktopReq) {
         cancelAutoReconnect(sessionId);
         return;
       }
@@ -898,16 +1316,27 @@ export function App() {
       setReconnectStartedAtBySession((prev) => ({ ...prev, [sessionId]: Date.now() }));
       setReconnectPhaseBySession((prev) => ({
         ...prev,
-        [sessionId]: savedReq.proxy_jump ? "proxy_jump" : "tcp_connecting",
+        [sessionId]: (savedDesktopReq?.proxy_jump ?? savedReq?.proxy_jump)
+          ? "proxy_jump"
+          : "tcp_connecting",
       }));
       try {
-        const summary = await connectSsh(savedReq, false, `reconnect:${sessionId}`);
-        connectReqsRef.current.delete(sessionId);
-        connectReqsRef.current.set(summary.session_id, {
-          ...savedReq,
-          password: null,
-          passphrase: null,
-        });
+        let summary: SessionSummary;
+        if (savedDesktopReq) {
+          const { onFrame, bindSession } = makeDesktopFrameHandler();
+          summary = await connectDesktop(savedDesktopReq, onFrame, false, `reconnect:${sessionId}`);
+          bindSession(summary.session_id);
+          desktopReqsRef.current.delete(sessionId);
+          desktopReqsRef.current.set(summary.session_id, { ...savedDesktopReq, password: null });
+        } else {
+          summary = await connectSsh(savedReq!, false, `reconnect:${sessionId}`);
+          connectReqsRef.current.delete(sessionId);
+          connectReqsRef.current.set(summary.session_id, {
+            ...savedReq!,
+            password: null,
+            passphrase: null,
+          });
+        }
         setReconnectBySession((prev) => {
           if (!(sessionId in prev)) return prev;
           const next = { ...prev };
@@ -930,10 +1359,38 @@ export function App() {
         const err = parseIpcError(rawErr);
         if (err.code === "HOST_KEY_UNKNOWN" || err.code === "HOST_KEY_MISMATCH") {
           cancelAutoReconnect(sessionId);
-          setHostKeyFlow({ req: savedReq, replaceSessionId: sessionId, error: err });
+          if (savedDesktopReq) {
+            setHostKeyFlow({
+              kind: "desktop",
+              req: savedDesktopReq,
+              replaceSessionId: sessionId,
+              error: err,
+            });
+          } else if (savedReq) {
+            setHostKeyFlow({
+              kind: "ssh",
+              req: savedReq,
+              replaceSessionId: sessionId,
+              error: err,
+            });
+          }
         } else if (err.code === "AUTH_FAILED") {
           cancelAutoReconnect(sessionId);
-          setAuthFlow({ req: savedReq, replaceSessionId: sessionId, error: err });
+          if (savedDesktopReq) {
+            setAuthFlow({
+              kind: "desktop",
+              req: savedDesktopReq,
+              replaceSessionId: sessionId,
+              error: err,
+            });
+          } else if (savedReq) {
+            setAuthFlow({
+              kind: "ssh",
+              req: savedReq,
+              replaceSessionId: sessionId,
+              error: err,
+            });
+          }
         } else if (attempt < RECONNECT_BACKOFF_SECS.length) {
           const nextAttempt = attempt + 1;
           setReconnectBySession((prev) => {
@@ -961,7 +1418,7 @@ export function App() {
         }
       }
     },
-    [cancelAutoReconnect, refreshBootstrap],
+    [cancelAutoReconnect, makeDesktopFrameHandler, refreshBootstrap],
   );
 
   const attemptAutoReconnectRef = useRef(attemptAutoReconnect);
@@ -1035,12 +1492,15 @@ export function App() {
   );
 
   const handleToggleSplit = useCallback(async () => {
+    if (isDesktopSession(activeSession)) return;
     if (splitSecondId) {
       setSplitSecondId(null);
       setBroadcastMode(false);
       return;
     }
-    const other = sessions.find((s) => s.session_id !== activeTab);
+    const other = sessions.find(
+      (s) => s.session_id !== activeTab && !isDesktopSession(s),
+    );
     if (other) {
       setSplitSecondId(other.session_id);
     } else {
@@ -1048,7 +1508,7 @@ export function App() {
       setSessions((prev) => [...prev, local]);
       setSplitSecondId(local.session_id);
     }
-  }, [splitSecondId, sessions, activeTab]);
+  }, [activeSession, splitSecondId, sessions, activeTab]);
 
   const handleSaveSettings = useCallback(async (next: BastionSettings) => {
     const saved = await saveSettings(next);
@@ -1201,7 +1661,7 @@ export function App() {
   const activeHostIds = useMemo(() => {
     const ids = new Set<string>();
     for (const s of sessions) {
-      if (s.kind !== "ssh" || exitedIds.has(s.session_id)) continue;
+      if (s.kind === "local" || exitedIds.has(s.session_id)) continue;
       if (s.host_id) ids.add(s.host_id);
       if (s.label) ids.add(`sshcfg:${s.label}`);
     }
@@ -1281,6 +1741,8 @@ export function App() {
     if (reconnectBySession[s.session_id]) return "tab-dot reconnecting";
     if (exitedIds.has(s.session_id)) return "tab-dot exited";
     if (s.kind === "local") return "tab-dot local";
+    if (s.kind === "rdp") return "tab-dot rdp";
+    if (s.kind === "vnc") return "tab-dot vnc";
     return "tab-dot";
   };
 
@@ -1318,7 +1780,8 @@ export function App() {
                 onClick={() => {
                   setActiveTab(s.session_id);
                   setFocusedPaneId(s.session_id);
-                  if (splitSecondId === s.session_id) setSplitSecondId(null);
+                  if (splitSecondId === s.session_id || isDesktopSession(s)) setSplitSecondId(null);
+                  if (isDesktopSession(s)) setRightTool("none");
                   focusActiveTerminal(s.session_id);
                 }}
                 onKeyDown={(e) => {
@@ -1475,8 +1938,14 @@ export function App() {
 
               <div className="connect-card-title">{activePending.label}</div>
               {(() => {
-                const endpoint = `${activePending.username}@${activePending.hostname}${
-                  activePending.port !== 22 ? `:${activePending.port}` : ""
+                const defPort =
+                  activePending.protocol === "rdp"
+                    ? 3389
+                    : activePending.protocol === "vnc"
+                      ? 5900
+                      : 22;
+                const endpoint = `${activePending.username ? `${activePending.username}@` : ""}${activePending.hostname}${
+                  activePending.port !== defPort ? `:${activePending.port}` : ""
                 }`;
                 if (endpoint === activePending.label && !activePending.proxyJump) return null;
                 return (
@@ -1492,7 +1961,11 @@ export function App() {
               {activePending.status === "connecting" ? (
                 <>
                   {(() => {
-                    const steps = connectStepsFor(Boolean(activePending.proxyJump));
+                    const isDesktopPending = activePending.protocol !== "ssh";
+                    const steps = connectStepsFor(
+                      Boolean(activePending.proxyJump),
+                      isDesktopPending,
+                    );
                     const curIdx = connectStepIndex(activePending.phase);
                     const elapsedMs = Math.max(0, connectClock - activePending.startedAt);
                     return (
@@ -1518,7 +1991,7 @@ export function App() {
                           <div className="connect-progress-bar" />
                         </div>
                         <div className="connect-card-status mono" data-testid="connect-phase-status">
-                          {formatConnectPhase(activePending.phase)}
+                          {formatConnectPhase(activePending.phase, isDesktopPending)}
                           {elapsedMs >= 300 ? ` · ${(elapsedMs / 1000).toFixed(1)}s` : ""}
                         </div>
                       </>
@@ -1549,16 +2022,26 @@ export function App() {
                     <Button
                       variant="primary"
                       data-testid="retry-connect-btn"
-                      onClick={() =>
-                        void executeConnect(
-                          activePending.req,
-                          activePending.openTool,
-                          false,
-                          undefined,
-                          activePending.hostKey,
-                          activePending.id,
-                        )
-                      }
+                      onClick={() => {
+                        if (activePending.desktopReq) {
+                          void executeDesktopConnect(
+                            activePending.desktopReq,
+                            false,
+                            undefined,
+                            activePending.hostKey,
+                            activePending.id,
+                          );
+                        } else if (activePending.req) {
+                          void executeConnect(
+                            activePending.req,
+                            activePending.openTool,
+                            false,
+                            undefined,
+                            activePending.hostKey,
+                            activePending.id,
+                          );
+                        }
+                      }}
                     >
                       <RotateCw size={13} />
                       重试
@@ -1579,6 +2062,11 @@ export function App() {
               <div className="session-toolbar">
                 <div className="session-toolbar-left">
                   <span className={sessionDotClass(activeSession)} />
+                  {isDesktopSession(activeSession) && (
+                    <span className={`host-proto-pill mono is-${activeSession.kind}`}>
+                      {activeSession.kind.toUpperCase()}
+                    </span>
+                  )}
                   <span className="session-toolbar-title">{activeSession.label}</span>
                   {activeSession.kind === "ssh" && (
                     <span className="session-toolbar-endpoint mono">
@@ -1586,133 +2074,288 @@ export function App() {
                       {activeSession.port !== 22 ? `:${activeSession.port}` : ""}
                     </span>
                   )}
+                  {isDesktopSession(activeSession) && (
+                    <span className="session-toolbar-endpoint mono" data-testid="desktop-toolbar-meta">
+                      {activeSession.username ? `${activeSession.username}@` : ""}
+                      {activeSession.hostname}
+                      {activeSession.port !== (activeSession.kind === "rdp" ? 3389 : 5900)
+                        ? `:${activeSession.port}`
+                        : ""}
+                      {(() => {
+                        const res = desktopResBySession[activeSession.session_id];
+                        const w = res?.width ?? activeSession.desktop_width;
+                        const h = res?.height ?? activeSession.desktop_height;
+                        return w && h ? ` · ${w}×${h}` : "";
+                      })()}
+                    </span>
+                  )}
                 </div>
 
                 <div className="session-toolbar-right">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    title="查找 (⌘F)"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => controllersRef.current.get(activeSession.session_id)?.openSearch()}
-                  >
-                    <Search size={13} />
-                    查找
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    active={Boolean(splitSecondId)}
-                    data-testid="toggle-split-btn"
-                    title="分屏 (⌘D)"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      void handleToggleSplit();
-                      focusActiveTerminal(activeSession.session_id);
-                    }}
-                  >
-                    <Columns2 size={13} />
-                    分屏
-                  </Button>
-                  {splitSecondId && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      active={broadcastMode}
-                      data-testid="toggle-broadcast-btn"
-                      title="向两个分屏同步输入"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        setBroadcastMode((v) => !v);
-                        focusActiveTerminal(activeSession.session_id);
-                      }}
-                    >
-                      <Radio size={13} />
-                      广播
-                    </Button>
-                  )}
+                  {isDesktopSession(activeSession) ? (
+                    <>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        active={(desktopScaleBySession[activeSession.session_id] ?? "fit") === "actual"}
+                        data-testid="desktop-scale-toggle"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setDesktopScaleBySession((prev) => ({
+                            ...prev,
+                            [activeSession.session_id]:
+                              (prev[activeSession.session_id] ?? "fit") === "fit" ? "actual" : "fit",
+                          }));
+                          focusActiveTerminal(activeSession.session_id);
+                        }}
+                      >
+                        {(desktopScaleBySession[activeSession.session_id] ?? "fit") === "fit" ? (
+                          <>
+                            <Minimize2 size={13} />
+                            自适应
+                          </>
+                        ) : (
+                          <>
+                            <Maximize2 size={13} />
+                            1:1
+                          </>
+                        )}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-testid="desktop-cad-btn"
+                        disabled={
+                          Boolean(desktopViewOnlyBySession[activeSession.session_id]) ||
+                          exitedIds.has(activeSession.session_id)
+                        }
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          desktopControllersRef.current
+                            .get(activeSession.session_id)
+                            ?.sendCtrlAltDel();
+                          focusActiveTerminal(activeSession.session_id);
+                        }}
+                      >
+                        <Keyboard size={13} />
+                        Ctrl+Alt+Del
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-testid="desktop-paste-btn"
+                        title="粘贴剪贴板文本"
+                        disabled={
+                          Boolean(desktopViewOnlyBySession[activeSession.session_id]) ||
+                          exitedIds.has(activeSession.session_id)
+                        }
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          void desktopControllersRef.current
+                            .get(activeSession.session_id)
+                            ?.pasteClipboardText();
+                          focusActiveTerminal(activeSession.session_id);
+                        }}
+                      >
+                        <ClipboardPaste size={13} />
+                        粘贴
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        active={Boolean(desktopViewOnlyBySession[activeSession.session_id])}
+                        data-testid="desktop-viewonly-btn"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setDesktopViewOnlyBySession((prev) => ({
+                            ...prev,
+                            [activeSession.session_id]: !prev[activeSession.session_id],
+                          }));
+                          focusActiveTerminal(activeSession.session_id);
+                        }}
+                      >
+                        <Eye size={13} />
+                        仅查看
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-testid="desktop-fullscreen-btn"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() =>
+                          desktopControllersRef.current
+                            .get(activeSession.session_id)
+                            ?.requestFullscreen()
+                        }
+                      >
+                        <Maximize2 size={13} />
+                        全屏
+                      </Button>
 
-                  <span className="toolbar-sep" />
+                      <span className="toolbar-sep" />
 
-                  <div className="toolbar-drawer-group">
-                    {activeSession.kind === "ssh" && (
-                      <>
+                      {exitedIds.has(activeSession.session_id) &&
+                        !reconnectBySession[activeSession.session_id] && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            data-testid="reconnect-session-btn"
+                            disabled={connectingId === activeSession.session_id}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => void handleReconnectSession(activeSession.session_id)}
+                          >
+                            <RotateCw
+                              size={13}
+                              className={
+                                connectingId === activeSession.session_id ? "ui-spin" : undefined
+                              }
+                            />
+                            {connectingId === activeSession.session_id ? "重连中" : "重连"}
+                          </Button>
+                        )}
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="toolbar-disconnect-btn"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => void handleCloseSession(activeSession.session_id)}
+                      >
+                        <Unplug size={13} />
+                        断开
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        title="查找 (⌘F)"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() =>
+                          controllersRef.current.get(activeSession.session_id)?.openSearch()
+                        }
+                      >
+                        <Search size={13} />
+                        查找
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        active={Boolean(splitSecondId)}
+                        data-testid="toggle-split-btn"
+                        title="分屏 (⌘D)"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          void handleToggleSplit();
+                          focusActiveTerminal(activeSession.session_id);
+                        }}
+                      >
+                        <Columns2 size={13} />
+                        分屏
+                      </Button>
+                      {splitSecondId && (
                         <Button
                           variant="ghost"
                           size="sm"
-                          active={rightTool === "sftp"}
-                          data-testid="toggle-sftp-btn"
+                          active={broadcastMode}
+                          data-testid="toggle-broadcast-btn"
+                          title="向两个分屏同步输入"
                           onMouseDown={(e) => e.preventDefault()}
                           onClick={() => {
-                            setRightTool((t) => (t === "sftp" ? "none" : "sftp"));
+                            setBroadcastMode((v) => !v);
                             focusActiveTerminal(activeSession.session_id);
                           }}
                         >
-                          <FolderOpen size={13} />
-                          SFTP
+                          <Radio size={13} />
+                          广播
                         </Button>
+                      )}
+
+                      <span className="toolbar-sep" />
+
+                      <div className="toolbar-drawer-group">
+                        {activeSession.kind === "ssh" && (
+                          <>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              active={rightTool === "sftp"}
+                              data-testid="toggle-sftp-btn"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => {
+                                setRightTool((t) => (t === "sftp" ? "none" : "sftp"));
+                                focusActiveTerminal(activeSession.session_id);
+                              }}
+                            >
+                              <FolderOpen size={13} />
+                              SFTP
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              active={rightTool === "tunnels"}
+                              data-testid="toggle-tunnels-btn"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => {
+                                setRightTool((t) => (t === "tunnels" ? "none" : "tunnels"));
+                                focusActiveTerminal(activeSession.session_id);
+                              }}
+                            >
+                              <ArrowLeftRight size={13} />
+                              端口转发{sessionTunnelCount > 0 ? ` · ${sessionTunnelCount}` : ""}
+                            </Button>
+                          </>
+                        )}
                         <Button
                           variant="ghost"
                           size="sm"
-                          active={rightTool === "tunnels"}
-                          data-testid="toggle-tunnels-btn"
+                          active={rightTool === "snippets"}
+                          data-testid="toggle-snippets-btn"
                           onMouseDown={(e) => e.preventDefault()}
                           onClick={() => {
-                            setRightTool((t) => (t === "tunnels" ? "none" : "tunnels"));
+                            setRightTool((t) => (t === "snippets" ? "none" : "snippets"));
                             focusActiveTerminal(activeSession.session_id);
                           }}
                         >
-                          <ArrowLeftRight size={13} />
-                          端口转发{sessionTunnelCount > 0 ? ` · ${sessionTunnelCount}` : ""}
+                          <Code2 size={13} />
+                          命令片段
                         </Button>
-                      </>
-                    )}
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      active={rightTool === "snippets"}
-                      data-testid="toggle-snippets-btn"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        setRightTool((t) => (t === "snippets" ? "none" : "snippets"));
-                        focusActiveTerminal(activeSession.session_id);
-                      }}
-                    >
-                      <Code2 size={13} />
-                      命令片段
-                    </Button>
-                  </div>
+                      </div>
 
-                  <span className="toolbar-sep" />
+                      <span className="toolbar-sep" />
 
-                  {activeSession.kind === "ssh" &&
-                    exitedIds.has(activeSession.session_id) &&
-                    !reconnectBySession[activeSession.session_id] && (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      data-testid="reconnect-session-btn"
-                      disabled={connectingId === activeSession.session_id}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => void handleReconnectSession(activeSession.session_id)}
-                    >
-                      <RotateCw
-                        size={13}
-                        className={connectingId === activeSession.session_id ? "ui-spin" : undefined}
-                      />
-                      {connectingId === activeSession.session_id ? "重连中" : "重连"}
-                    </Button>
+                      {activeSession.kind === "ssh" &&
+                        exitedIds.has(activeSession.session_id) &&
+                        !reconnectBySession[activeSession.session_id] && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            data-testid="reconnect-session-btn"
+                            disabled={connectingId === activeSession.session_id}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => void handleReconnectSession(activeSession.session_id)}
+                          >
+                            <RotateCw
+                              size={13}
+                              className={
+                                connectingId === activeSession.session_id ? "ui-spin" : undefined
+                              }
+                            />
+                            {connectingId === activeSession.session_id ? "重连中" : "重连"}
+                          </Button>
+                        )}
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="toolbar-disconnect-btn"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => void handleCloseSession(activeSession.session_id)}
+                      >
+                        <Unplug size={13} />
+                        断开
+                      </Button>
+                    </>
                   )}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="toolbar-disconnect-btn"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => void handleCloseSession(activeSession.session_id)}
-                  >
-                    <Unplug size={13} />
-                    断开
-                  </Button>
                 </div>
               </div>
             )}
@@ -1838,40 +2481,62 @@ export function App() {
                         </div>
                       )}
                       <div className="terminal-pane-body">
-                        <TerminalPane
-                          sessionId={s.session_id}
-                          settings={boot?.settings ?? DEFAULT_SETTINGS}
-                          visible={isVis}
-                          focusedSplit={isSplitFocused}
-                          broadcastActive={Boolean(broadcastMode && splitSecondId && isVis)}
-                          onFocus={() => setFocusedPaneId(s.session_id)}
-                          onUserInput={markUserInput}
-                          onBroadcastInput={
-                            broadcastMode && splitSecondId && activeSession && isVis
-                              ? (data) => {
-                                  const siblingId =
-                                    s.session_id === activeSession.session_id
-                                      ? splitSecondId
-                                      : activeSession.session_id;
-                                  if (
-                                    siblingId &&
-                                    siblingId !== s.session_id &&
-                                    !exitedIds.has(siblingId)
-                                  ) {
-                                    controllersRef.current.get(siblingId)?.writeInput(data);
+                        {isDesktopSession(s) ? (
+                          <RemoteDesktopPane
+                            sessionId={s.session_id}
+                            protocol={s.kind}
+                            initialWidth={s.desktop_width}
+                            initialHeight={s.desktop_height}
+                            visible={isVis}
+                            scaleMode={desktopScaleBySession[s.session_id] ?? "fit"}
+                            viewOnly={Boolean(desktopViewOnlyBySession[s.session_id])}
+                            exited={exitedIds.has(s.session_id)}
+                            onResolutionChange={(width, height) =>
+                              setDesktopResBySession((prev) => {
+                                const cur = prev[s.session_id];
+                                if (cur && cur.width === width && cur.height === height) return prev;
+                                return { ...prev, [s.session_id]: { width, height } };
+                              })
+                            }
+                            onFocus={() => setFocusedPaneId(s.session_id)}
+                            registerController={registerDesktopController}
+                          />
+                        ) : (
+                          <TerminalPane
+                            sessionId={s.session_id}
+                            settings={boot?.settings ?? DEFAULT_SETTINGS}
+                            visible={isVis}
+                            focusedSplit={isSplitFocused}
+                            broadcastActive={Boolean(broadcastMode && splitSecondId && isVis)}
+                            onFocus={() => setFocusedPaneId(s.session_id)}
+                            onUserInput={markUserInput}
+                            onBroadcastInput={
+                              broadcastMode && splitSecondId && activeSession && isVis
+                                ? (data) => {
+                                    const siblingId =
+                                      s.session_id === activeSession.session_id
+                                        ? splitSecondId
+                                        : activeSession.session_id;
+                                    if (
+                                      siblingId &&
+                                      siblingId !== s.session_id &&
+                                      !exitedIds.has(siblingId)
+                                    ) {
+                                      controllersRef.current.get(siblingId)?.writeInput(data);
+                                    }
                                   }
-                                }
-                              : undefined
-                          }
-                          onOpenSftp={
-                            s.kind === "ssh"
-                              ? () => setRightTool("sftp")
-                              : undefined
-                          }
-                          registerController={registerController}
-                          pendingChunks={pendingChunks[s.session_id]}
-                          onFlushedPending={flushPending}
-                        />
+                                : undefined
+                            }
+                            onOpenSftp={
+                              s.kind === "ssh"
+                                ? () => setRightTool("sftp")
+                                : undefined
+                            }
+                            registerController={registerController}
+                            pendingChunks={pendingChunks[s.session_id]}
+                            onFlushedPending={flushPending}
+                          />
+                        )}
                       </div>
                     </div>
                   );
@@ -1892,7 +2557,10 @@ export function App() {
                           <div className="connect-progress-bar" />
                         </div>
                         <div className="connect-card-status mono">
-                          {formatConnectPhase(reconnectPhaseBySession[activeSession.session_id])}
+                          {formatConnectPhase(
+                            reconnectPhaseBySession[activeSession.session_id],
+                            isDesktopSession(activeSession),
+                          )}
                           {reconnectStartedAtBySession[activeSession.session_id] &&
                           connectClock - reconnectStartedAtBySession[activeSession.session_id] >= 300
                             ? ` · ${(
@@ -1918,6 +2586,7 @@ export function App() {
               </div>
 
               {activeSession &&
+                !isDesktopSession(activeSession) &&
                 (rightTool === "snippets" ||
                   (activeSession.kind === "ssh" &&
                     (rightTool === "sftp" || rightTool === "tunnels"))) && (
@@ -1961,7 +2630,7 @@ export function App() {
                 />
               )}
 
-              {activeSession && rightTool === "snippets" && (
+              {activeSession && !isDesktopSession(activeSession) && rightTool === "snippets" && (
                 <SnippetsDrawer
                   snippets={boot?.snippets ?? []}
                   width={drawerWidth}
@@ -2128,26 +2797,46 @@ export function App() {
           onTrustAndSave={() => {
             const flow = hostKeyFlow;
             setHostKeyFlow(null);
-            void executeConnect(
-              { ...flow.req, host_key_policy: "trust_and_save" },
-              flow.openTool,
-              false,
-              flow.replaceSessionId,
-              flow.hostKey,
-              flow.pendingId,
-            );
+            if (flow.kind === "desktop") {
+              void executeDesktopConnect(
+                { ...flow.req, host_key_policy: "trust_and_save" },
+                false,
+                flow.replaceSessionId,
+                flow.hostKey,
+                flow.pendingId,
+              );
+            } else {
+              void executeConnect(
+                { ...flow.req, host_key_policy: "trust_and_save" },
+                flow.openTool,
+                false,
+                flow.replaceSessionId,
+                flow.hostKey,
+                flow.pendingId,
+              );
+            }
           }}
           onAcceptOnce={() => {
             const flow = hostKeyFlow;
             setHostKeyFlow(null);
-            void executeConnect(
-              { ...flow.req, host_key_policy: "accept_once" },
-              flow.openTool,
-              false,
-              flow.replaceSessionId,
-              flow.hostKey,
-              flow.pendingId,
-            );
+            if (flow.kind === "desktop") {
+              void executeDesktopConnect(
+                { ...flow.req, host_key_policy: "accept_once" },
+                false,
+                flow.replaceSessionId,
+                flow.hostKey,
+                flow.pendingId,
+              );
+            } else {
+              void executeConnect(
+                { ...flow.req, host_key_policy: "accept_once" },
+                flow.openTool,
+                false,
+                flow.replaceSessionId,
+                flow.hostKey,
+                flow.pendingId,
+              );
+            }
           }}
           onCancel={() => {
             const pid = hostKeyFlow.pendingId;
@@ -2161,30 +2850,50 @@ export function App() {
         <AuthPromptModal
           targetLabel={authFlow.req.name || authFlow.req.hostname}
           initialUsername={authFlow.req.username}
-          initialMethod={authFlow.req.auth_kind === "key" ? "key" : "password"}
-          initialIdentityFile={authFlow.req.identity_file ?? ""}
+          initialMethod={
+            authFlow.kind === "ssh" && authFlow.req.auth_kind === "key" ? "key" : "password"
+          }
+          initialIdentityFile={authFlow.kind === "ssh" ? authFlow.req.identity_file ?? "" : ""}
           localKeys={boot?.local_keys ?? []}
           canSaveKeychain={Boolean(authFlow.req.host_id || authFlow.req.name)}
+          passwordOnly={authFlow.kind === "desktop"}
+          allowEmptyUsername={
+            authFlow.kind === "desktop" && authFlow.req.protocol.toLowerCase() === "vnc"
+          }
           onKeysChanged={refreshBootstrap}
           onSubmit={(payload) => {
             const flow = authFlow;
             setAuthFlow(null);
-            void executeConnect(
-              {
-                ...flow.req,
-                username: payload.username,
-                auth_kind: payload.method,
-                password: payload.method === "password" ? payload.password : null,
-                identity_file:
-                  payload.method === "key" ? payload.identityFile || flow.req.identity_file : null,
-                passphrase: payload.method === "key" ? payload.passphrase || null : null,
-              },
-              flow.openTool,
-              payload.saveToKeychain,
-              flow.replaceSessionId,
-              flow.hostKey,
-              flow.pendingId,
-            );
+            if (flow.kind === "desktop") {
+              void executeDesktopConnect(
+                {
+                  ...flow.req,
+                  username: payload.username,
+                  password: payload.password,
+                },
+                payload.saveToKeychain,
+                flow.replaceSessionId,
+                flow.hostKey,
+                flow.pendingId,
+              );
+            } else {
+              void executeConnect(
+                {
+                  ...flow.req,
+                  username: payload.username,
+                  auth_kind: payload.method,
+                  password: payload.method === "password" ? payload.password : null,
+                  identity_file:
+                    payload.method === "key" ? payload.identityFile || flow.req.identity_file : null,
+                  passphrase: payload.method === "key" ? payload.passphrase || null : null,
+                },
+                flow.openTool,
+                payload.saveToKeychain,
+                flow.replaceSessionId,
+                flow.hostKey,
+                flow.pendingId,
+              );
+            }
           }}
           onCancel={() => {
             const pid = authFlow.pendingId;

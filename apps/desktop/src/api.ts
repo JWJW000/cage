@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { demoBackend } from "./demoData";
 import type {
@@ -7,6 +7,8 @@ import type {
   CommandSnippet,
   ConnectPhaseEvent,
   ConnectRequest,
+  DesktopConnectRequest,
+  DesktopInputEvent,
   HostProfile,
   LocalSshKeyInfo,
   MonoFontOption,
@@ -290,6 +292,74 @@ export async function subscribeConnectPhases(
   return () => {
     un();
   };
+}
+
+export async function connectDesktop(
+  req: DesktopConnectRequest,
+  onFrame: (bytes: Uint8Array) => void,
+  savePasswordToKeychain = false,
+  connectId?: string,
+): Promise<SessionSummary> {
+  if (!isTauriRuntime()) {
+    const stages: Array<[string, number]> = [
+      [req.proxy_jump ? "proxy_jump" : "tcp_connecting", 70],
+      ["handshake", 70],
+      ["authenticating", 70],
+      ["opening_shell", 40],
+    ];
+    let aborted = false;
+    await new Promise<void>((resolve, reject) => {
+      let timer: number | null = null;
+      let idx = 0;
+      const cancel = () => {
+        aborted = true;
+        if (timer !== null) window.clearTimeout(timer);
+        if (connectId) demoActiveCancels.delete(connectId);
+        reject(JSON.stringify({ code: "CANCELLED", message: "已取消连接" }));
+      };
+      if (connectId) demoActiveCancels.set(connectId, cancel);
+      const step = () => {
+        if (aborted) return;
+        if (idx >= stages.length) {
+          if (connectId) demoActiveCancels.delete(connectId);
+          resolve();
+          return;
+        }
+        const [phase, delay] = stages[idx++];
+        emitDemoPhase(connectId, phase, `${req.hostname}:${req.port}`);
+        timer = window.setTimeout(step, delay);
+      };
+      step();
+    });
+    return demoBackend.connectDesktop(req, onFrame);
+  }
+  const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
+  channel.onmessage = (payload) => {
+    if (payload instanceof Uint8Array) {
+      onFrame(payload);
+    } else if (payload instanceof ArrayBuffer) {
+      onFrame(new Uint8Array(payload));
+    } else if (Array.isArray(payload)) {
+      onFrame(new Uint8Array(payload));
+    }
+  };
+  return invoke<SessionSummary>("connect_desktop", {
+    req,
+    savePasswordToKeychain,
+    connectId: connectId ?? null,
+    onFrame: channel,
+  });
+}
+
+export async function desktopSendInput(
+  sessionId: string,
+  event: DesktopInputEvent,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    demoBackend.sendDesktopInput(sessionId, event);
+    return;
+  }
+  return invoke("desktop_send_input", { sessionId, event });
 }
 
 export async function openLocalShell(

@@ -1,0 +1,351 @@
+pub mod certs;
+pub mod keymap;
+pub mod rdp;
+pub mod transport;
+pub mod vnc;
+
+use crate::ssh::{ConnectHooks, HostKeyPolicy, SessionSummary, TerminalExitEvent};
+use crate::{BastionError, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{mpsc, RwLock};
+
+/// Binary frame tags streamed directly from Rust to the frontend `<canvas>` via Tauri binary Channel.
+pub const FRAME_TYPE_RESIZE: u8 = 0x01;
+pub const FRAME_TYPE_RGBA_RECT: u8 = 0x02;
+pub const FRAME_TYPE_COPY_RECT: u8 = 0x03;
+pub const FRAME_TYPE_CLIPBOARD: u8 = 0x04;
+pub const FRAME_TYPE_STATUS: u8 = 0x05;
+pub const FRAME_TYPE_JPEG_RECT: u8 = 0x06;
+
+pub fn encode_resize_frame(width: u16, height: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    out.push(FRAME_TYPE_RESIZE);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out
+}
+
+pub fn encode_rgba_rect_frame(x: u16, y: u16, width: u16, height: u16, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + rgba.len());
+    out.push(FRAME_TYPE_RGBA_RECT);
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&y.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(rgba);
+    out
+}
+
+pub fn encode_copy_rect_frame(
+    src_x: u16,
+    src_y: u16,
+    dst_x: u16,
+    dst_y: u16,
+    width: u16,
+    height: u16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13);
+    out.push(FRAME_TYPE_COPY_RECT);
+    out.extend_from_slice(&src_x.to_le_bytes());
+    out.extend_from_slice(&src_y.to_le_bytes());
+    out.extend_from_slice(&dst_x.to_le_bytes());
+    out.extend_from_slice(&dst_y.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out
+}
+
+pub fn encode_jpeg_rect_frame(x: u16, y: u16, width: u16, height: u16, jpeg: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + jpeg.len());
+    out.push(FRAME_TYPE_JPEG_RECT);
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&y.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(jpeg);
+    out
+}
+
+pub fn encode_clipboard_frame(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(1 + bytes.len());
+    out.push(FRAME_TYPE_CLIPBOARD);
+    out.extend_from_slice(bytes);
+    out
+}
+
+pub fn encode_status_frame(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(1 + bytes.len());
+    out.push(FRAME_TYPE_STATUS);
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Callback that delivers encoded binary desktop frames to the UI layer.
+/// Returning `false` signals that the receiver was dropped and the session should stop.
+pub type DesktopFrameSender = Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConnectRequest {
+    pub host_id: Option<String>,
+    pub name: Option<String>,
+    /// "rdp" | "vnc"
+    pub protocol: String,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub domain: Option<String>,
+    pub password: Option<String>,
+    pub proxy_jump: Option<String>,
+    pub width: u16,
+    pub height: u16,
+    pub host_key_policy: HostKeyPolicy,
+    pub known_hosts_path: Option<PathBuf>,
+    pub known_rdp_certs_path: Option<PathBuf>,
+}
+
+impl Default for DesktopConnectRequest {
+    fn default() -> Self {
+        Self {
+            host_id: None,
+            name: None,
+            protocol: "rdp".into(),
+            hostname: String::new(),
+            port: 3389,
+            username: String::new(),
+            domain: None,
+            password: None,
+            proxy_jump: None,
+            width: 1440,
+            height: 900,
+            host_key_policy: HostKeyPolicy::Strict,
+            known_hosts_path: None,
+            known_rdp_certs_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DesktopInputEvent {
+    MouseMove { x: u16, y: u16 },
+    MouseButton { x: u16, y: u16, button: u8, pressed: bool },
+    MouseWheel { x: u16, y: u16, delta_x: i16, delta_y: i16 },
+    Key { code: String, key: String, pressed: bool },
+    UnicodeText { text: String },
+    ClipboardText { text: String },
+    Resize { width: u16, height: u16 },
+    SendCtrlAltDel,
+    Refresh,
+    Close,
+}
+
+pub struct ManagedDesktopEntry {
+    pub summary: SessionSummary,
+    input_tx: mpsc::UnboundedSender<DesktopInputEvent>,
+    task_abort: tokio::task::AbortHandle,
+}
+
+impl ManagedDesktopEntry {
+    pub fn send_input(&self, ev: DesktopInputEvent) -> Result<()> {
+        self.input_tx
+            .send(ev)
+            .map_err(|_| BastionError::Desktop("远程桌面会话已关闭".into()))
+    }
+
+    pub fn close(&self) {
+        let _ = self.input_tx.send(DesktopInputEvent::Close);
+        // Give the session loop a brief grace window to send protocol disconnect PDUs
+        // and emit TerminalExitEvent before force-aborting a stuck socket.
+        let abort = self.task_abort.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                abort.abort();
+            });
+        } else {
+            abort.abort();
+        }
+    }
+}
+
+/// Thread-safe registry of active built-in RDP and VNC remote desktop sessions.
+#[derive(Default)]
+pub struct DesktopSessionRegistry {
+    sessions: RwLock<HashMap<String, Arc<ManagedDesktopEntry>>>,
+}
+
+impl DesktopSessionRegistry {
+    pub fn new() -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub async fn connect_with_hooks(
+        &self,
+        mut req: DesktopConnectRequest,
+        frame_tx: DesktopFrameSender,
+        exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
+        hooks: ConnectHooks,
+    ) -> Result<SessionSummary> {
+        let proto = req.protocol.trim().to_ascii_lowercase();
+        let proto = match proto.as_str() {
+            "vnc" => "vnc",
+            "rdp" => "rdp",
+            other => {
+                return Err(BastionError::InvalidInput(format!(
+                    "不支持的远程桌面协议: {other}"
+                )));
+            }
+        };
+        if req.port == 0 {
+            req.port = if proto == "vnc" { 5900 } else { 3389 };
+        }
+        req.protocol = proto.to_string();
+
+        // Clamp requested desktop size to safe even dimensions
+        req.width = (req.width.clamp(640, 3840) / 2) * 2;
+        req.height = (req.height.clamp(480, 2160) / 2) * 2;
+
+        let session_id = format!("{proto}-{}", uuid::Uuid::new_v4().simple());
+
+        // Resolve lazy Keychain password concurrently or on-demand before authenticating
+        if req.password.as_deref().unwrap_or("").is_empty() {
+            if let Some(ref resolver) = hooks.resolve_password {
+                if let Some(pw) = (resolver)().await.filter(|s| !s.is_empty()) {
+                    req.password = Some(pw);
+                }
+            }
+        }
+
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<DesktopInputEvent>();
+
+        let (actual_w, actual_h, task_abort) = if proto == "vnc" {
+            vnc::connect_and_spawn(
+                session_id.clone(),
+                &req,
+                Arc::clone(&frame_tx),
+                input_rx,
+                exit_tx,
+                &hooks,
+            )
+            .await?
+        } else {
+            rdp::connect_and_spawn(
+                session_id.clone(),
+                &req,
+                Arc::clone(&frame_tx),
+                input_rx,
+                exit_tx,
+                &hooks,
+            )
+            .await?
+        };
+
+        let label = req
+            .name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if req.username.trim().is_empty() {
+                    format!("{}:{}", req.hostname, req.port)
+                } else {
+                    format!("{}@{}", req.username, req.hostname)
+                }
+            });
+
+        let summary = SessionSummary {
+            session_id: session_id.clone(),
+            host_id: req.host_id.clone(),
+            label,
+            hostname: req.hostname.clone(),
+            port: req.port,
+            username: req.username.clone(),
+            connected_at: Utc::now(),
+            kind: proto.into(),
+            desktop_width: Some(actual_w),
+            desktop_height: Some(actual_h),
+        };
+
+        if let Some(hid) = req.host_id.clone() {
+            tokio::task::spawn_blocking(move || crate::vault::touch_host_connected(&hid));
+        }
+
+        let entry = Arc::new(ManagedDesktopEntry {
+            summary: summary.clone(),
+            input_tx,
+            task_abort,
+        });
+        self.sessions.write().await.insert(session_id, entry);
+        Ok(summary)
+    }
+
+    pub async fn has(&self, session_id: &str) -> bool {
+        self.sessions.read().await.contains_key(session_id)
+    }
+
+    pub async fn list(&self) -> Vec<SessionSummary> {
+        self.sessions
+            .read()
+            .await
+            .values()
+            .map(|e| e.summary.clone())
+            .collect()
+    }
+
+    pub async fn send_input(&self, session_id: &str, ev: DesktopInputEvent) -> Result<()> {
+        let entry = self
+            .sessions
+            .read()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| BastionError::NotFound(format!("远程桌面会话不存在: {session_id}")))?;
+        entry.send_input(ev)
+    }
+
+    pub async fn disconnect(&self, session_id: &str) -> Result<()> {
+        if let Some(entry) = self.sessions.write().await.remove(session_id) {
+            entry.close();
+        }
+        Ok(())
+    }
+
+    pub async fn disconnect_all(&self) {
+        let entries: Vec<Arc<ManagedDesktopEntry>> =
+            self.sessions.write().await.drain().map(|(_, v)| v).collect();
+        for entry in entries {
+            entry.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_frame_encoders_produce_expected_layouts() {
+        let r = encode_resize_frame(1920, 1080);
+        assert_eq!(r, vec![0x01, 0x80, 0x07, 0x38, 0x04]);
+
+        let px = vec![255, 0, 128, 255];
+        let rect = encode_rgba_rect_frame(10, 20, 1, 1, &px);
+        assert_eq!(rect.len(), 13);
+        assert_eq!(rect[0], FRAME_TYPE_RGBA_RECT);
+        assert_eq!(u16::from_le_bytes([rect[1], rect[2]]), 10);
+        assert_eq!(u16::from_le_bytes([rect[3], rect[4]]), 20);
+        assert_eq!(&rect[9..], px.as_slice());
+
+        let cp = encode_copy_rect_frame(1, 2, 3, 4, 50, 60);
+        assert_eq!(cp.len(), 13);
+        assert_eq!(cp[0], FRAME_TYPE_COPY_RECT);
+    }
+}

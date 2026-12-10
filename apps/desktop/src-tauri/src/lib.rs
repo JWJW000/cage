@@ -3,6 +3,7 @@ mod tray;
 mod updater;
 
 use base64::Engine as _;
+use bastion_core::desktop::DesktopSessionRegistry;
 use bastion_core::local_pty::LocalPtyRegistry;
 use bastion_core::ssh::{SshSessionRegistry, TerminalExitEvent, TerminalOutputChunk};
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ const FLOOD_BYTE_THRESHOLD: usize = 4 * 1024;
 pub struct AppState {
     pub ssh: Arc<SshSessionRegistry>,
     pub local_pty: Arc<LocalPtyRegistry>,
+    pub desktop: Arc<DesktopSessionRegistry>,
     pub output_tx: mpsc::UnboundedSender<TerminalOutputChunk>,
     pub exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
     pub active_connects: Arc<tokio::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>>,
@@ -173,11 +175,13 @@ pub fn run() {
 
     let ssh_reg = Arc::new(SshSessionRegistry::new());
     let local_pty_reg = Arc::new(LocalPtyRegistry::new());
+    let desktop_reg = Arc::new(DesktopSessionRegistry::new());
     let active_connects = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
     let state = AppState {
         ssh: Arc::clone(&ssh_reg),
         local_pty: Arc::clone(&local_pty_reg),
+        desktop: Arc::clone(&desktop_reg),
         output_tx,
         exit_tx,
         active_connects: Arc::clone(&active_connects),
@@ -224,6 +228,8 @@ pub fn run() {
             commands::delete_snippet,
             commands::save_settings,
             commands::connect_ssh,
+            commands::connect_desktop,
+            commands::desktop_send_input,
             commands::cancel_connect,
             commands::open_local_shell,
             commands::disconnect_session,
@@ -265,12 +271,14 @@ pub fn run() {
         if matches!(event, RunEvent::Exit) {
             let ssh = Arc::clone(&ssh_reg);
             let pty = Arc::clone(&local_pty_reg);
+            let desktop = Arc::clone(&desktop_reg);
             let connects = Arc::clone(&active_connects);
             tauri::async_runtime::block_on(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(2), async {
                     for (_, abort_handle) in connects.lock().await.drain() {
                         abort_handle.abort();
                     }
+                    desktop.disconnect_all().await;
                     pty.close_all().await;
                     ssh.disconnect_all().await;
                 })

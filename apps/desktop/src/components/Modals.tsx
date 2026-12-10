@@ -35,6 +35,7 @@ import {
   type BastionSettings,
   type CommandSnippet,
   type HostProfile,
+  type HostProtocol,
   type LocalSshKeyInfo,
   type MonoFontOption,
   type SessionSummary,
@@ -348,15 +349,30 @@ export function HostModal({
   onClose: () => void;
 }) {
   const isEditing = Boolean(initial);
+  const initialProto: "ssh" | "rdp" | "vnc" =
+    initial?.protocol?.toLowerCase() === "rdp"
+      ? "rdp"
+      : initial?.protocol?.toLowerCase() === "vnc"
+        ? "vnc"
+        : "ssh";
+  const initialRes =
+    initial?.desktop_width && initial?.desktop_height
+      ? `${initial.desktop_width}x${initial.desktop_height}`
+      : "";
   const [section, setSection] = useState<HostPropsTab>("connection");
+  const [protocol, setProtocol] = useState<"ssh" | "rdp" | "vnc">(initialProto);
   const [target, setTarget] = useState<"vault" | "ssh_config">(
     initial?.source === "ssh_config" ? "ssh_config" : defaultTarget,
   );
   const [name, setName] = useState(initial?.name ?? "");
   const [group, setGroup] = useState(initial?.group ?? "默认");
   const [hostname, setHostname] = useState(initial?.hostname ?? "");
-  const [port, setPort] = useState(String(initial?.port ?? 22));
+  const [port, setPort] = useState(
+    String(initial?.port ?? (initialProto === "rdp" ? 3389 : initialProto === "vnc" ? 5900 : 22)),
+  );
   const [username, setUsername] = useState(initial?.username ?? defaultUser);
+  const [domain, setDomain] = useState(initial?.domain ?? "");
+  const [resolution, setResolution] = useState(initialRes);
   const [authKind, setAuthKind] = useState(initial?.auth_kind ?? "auto");
   const [identityFile, setIdentityFile] = useState(initial?.identity_file ?? "");
   const [proxyJump, setProxyJump] = useState(initial?.proxy_jump ?? "");
@@ -371,10 +387,16 @@ export function HostModal({
   const [clearPassword, setClearPassword] = useState(false);
   const [savingMode, setSavingMode] = useState<null | "save" | "connect">(null);
 
-  const isSshConfig = target === "ssh_config";
+  const isDesktop = protocol === "rdp" || protocol === "vnc";
+  const isSshConfig = !isDesktop && target === "ssh_config";
   const jumpCandidates = useMemo(
     () =>
-      existingHosts.filter((h) => h.id !== initial?.id && h.name !== initial?.name),
+      existingHosts.filter(
+        (h) =>
+          h.id !== initial?.id &&
+          h.name !== initial?.name &&
+          (!h.protocol || h.protocol.toLowerCase() === "ssh"),
+      ),
     [existingHosts, initial],
   );
   const existingGroups = useMemo(() => {
@@ -385,11 +407,26 @@ export function HostModal({
     return Array.from(set);
   }, [existingHosts]);
 
+  const handleProtocolChange = (next: "ssh" | "rdp" | "vnc") => {
+    const defaultPorts = new Set(["", "22", "3389", "5900"]);
+    const nextDefaultPort = next === "rdp" ? "3389" : next === "vnc" ? "5900" : "22";
+    if (defaultPorts.has(port.trim())) {
+      setPort(nextDefaultPort);
+    }
+    if (next !== "ssh") {
+      setTarget("vault");
+      if (next === "rdp" && (!username.trim() || username === defaultUser)) {
+        setUsername(initial?.username || "Administrator");
+      }
+    }
+    setProtocol(next);
+  };
+
   const jumpMatchesCandidate = jumpCandidates.some((h) => h.name === proxyJump);
   const showCustomJumpInput = customJumpMode || Boolean(proxyJump && !jumpMatchesCandidate);
-  const showPassword = authKind === "auto" || authKind === "password";
-  const showKeyPicker = authKind === "auto" || authKind === "key";
-  const showPassphrase = authKind === "key";
+  const showPassword = isDesktop || authKind === "auto" || authKind === "password";
+  const showKeyPicker = !isDesktop && (authKind === "auto" || authKind === "key");
+  const showPassphrase = !isDesktop && authKind === "key";
 
   const canSubmit = Boolean(hostname.trim()) && savingMode === null;
 
@@ -397,14 +434,30 @@ export function HostModal({
     if (!hostname.trim()) return;
     setSavingMode(andConnect ? "connect" : "save");
     try {
+      const defaultPortNum = protocol === "rdp" ? 3389 : protocol === "vnc" ? 5900 : 22;
       const parsedPort = Number.parseInt(port, 10);
-      const effectivePort = Number.isNaN(parsedPort) ? 22 : Math.max(1, Math.min(65535, parsedPort));
+      const effectivePort = Number.isNaN(parsedPort)
+        ? defaultPortNum
+        : Math.max(1, Math.min(65535, parsedPort));
       const parsedKa = Number.parseInt(keepaliveSecs, 10);
       const effectiveKa = Number.isNaN(parsedKa) ? 20 : Math.max(5, Math.min(300, parsedKa));
       const effectiveIdentity =
-        authKind === "password" || authKind === "agent" ? null : identityFile.trim() || null;
+        isDesktop || authKind === "password" || authKind === "agent"
+          ? null
+          : identityFile.trim() || null;
       const passwordToSave = showPassword && rememberPassword && password ? password : null;
       const transientPassword = showPassword && !rememberPassword && password ? password : null;
+      let desktopWidth: number | null = null;
+      let desktopHeight: number | null = null;
+      if (isDesktop && resolution.includes("x")) {
+        const [wStr, hStr] = resolution.split("x");
+        const w = Number.parseInt(wStr, 10);
+        const h = Number.parseInt(hStr, 10);
+        if (!Number.isNaN(w) && !Number.isNaN(h)) {
+          desktopWidth = w;
+          desktopHeight = h;
+        }
+      }
 
       let savedHost: HostProfile;
       if (isSshConfig) {
@@ -427,21 +480,29 @@ export function HostModal({
         );
         savedHost = { ...savedHost, auth_kind: authKind };
       } else {
+        const effectiveUsername =
+          protocol === "vnc"
+            ? username.trim()
+            : username.trim() || (protocol === "rdp" ? "Administrator" : defaultUser);
         const profile: HostProfile = {
           id: initial?.id ?? `host-${Date.now()}`,
           name: name.trim() || hostname.trim(),
+          protocol: protocol as HostProtocol,
           hostname: hostname.trim(),
           port: effectivePort,
-          username: username.trim() || defaultUser,
-          auth_kind: authKind,
+          username: effectiveUsername,
+          domain: protocol === "rdp" ? domain.trim() || null : null,
+          auth_kind: isDesktop ? "password" : authKind,
           identity_file: effectiveIdentity,
           proxy_jump: proxyJump.trim() || null,
+          desktop_width: desktopWidth,
+          desktop_height: desktopHeight,
           group: group.trim() || "默认",
           tags: initial?.tags ?? [],
           color,
-          startup_command: startupCommand.trim() || null,
+          startup_command: isDesktop ? null : startupCommand.trim() || null,
           keepalive_secs: effectiveKa,
-          forward_agent: forwardAgent,
+          forward_agent: isDesktop ? false : forwardAgent,
           source: "vault",
           config_file: null,
           last_connected_at: initial?.last_connected_at ?? null,
@@ -548,6 +609,22 @@ export function HostModal({
         <div className="props-content">
           {section === "connection" && (
             <>
+              {(!isEditing || initial?.source !== "ssh_config") && (
+                <Field label="协议">
+                  <SegmentedControl
+                    fullWidth
+                    testId="host-protocol-segment"
+                    value={protocol}
+                    onChange={handleProtocolChange}
+                    options={[
+                      { value: "ssh", label: "SSH" },
+                      { value: "rdp", label: "RDP" },
+                      { value: "vnc", label: "VNC" },
+                    ]}
+                  />
+                </Field>
+              )}
+
               <Field label={isSshConfig ? "别名" : "名称"}>
                 <TextInput
                   autoFocus
@@ -555,7 +632,7 @@ export function HostModal({
                   data-testid="host-input-name"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="prod-api"
+                  placeholder={protocol === "rdp" ? "win-server" : protocol === "vnc" ? "ubuntu-gui" : "prod-api"}
                 />
               </Field>
 
@@ -600,7 +677,7 @@ export function HostModal({
                 </div>
               )}
 
-              {!isEditing && (
+              {!isEditing && !isDesktop && (
                 <Field label="保存位置">
                   <SegmentedControl
                     fullWidth
@@ -619,20 +696,22 @@ export function HostModal({
 
           {section === "auth" && (
             <>
-              <Field label="方法">
-                <SegmentedControl
-                  fullWidth
-                  testId="host-auth-method"
-                  value={authKind}
-                  onChange={setAuthKind}
-                  options={[
-                    { value: "auto", label: "自动" },
-                    { value: "password", label: "密码" },
-                    { value: "key", label: "私钥" },
-                    { value: "agent", label: "Agent" },
-                  ]}
-                />
-              </Field>
+              {!isDesktop && (
+                <Field label="方法">
+                  <SegmentedControl
+                    fullWidth
+                    testId="host-auth-method"
+                    value={authKind}
+                    onChange={setAuthKind}
+                    options={[
+                      { value: "auto", label: "自动" },
+                      { value: "password", label: "密码" },
+                      { value: "key", label: "私钥" },
+                      { value: "agent", label: "Agent" },
+                    ]}
+                  />
+                </Field>
+              )}
 
               <Field label="用户名">
                 <TextInput
@@ -640,8 +719,21 @@ export function HostModal({
                   data-testid="host-input-username"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
+                  placeholder={protocol === "vnc" ? "可选" : protocol === "rdp" ? "Administrator" : ""}
                 />
               </Field>
+
+              {protocol === "rdp" && (
+                <Field label="域">
+                  <TextInput
+                    mono
+                    data-testid="host-input-domain"
+                    value={domain}
+                    onChange={(e) => setDomain(e.target.value)}
+                    placeholder="可选"
+                  />
+                </Field>
+              )}
 
               {showPassword && (
                 <>
@@ -741,35 +833,54 @@ export function HostModal({
                 </div>
               </Field>
 
-              <Field label="保活间隔">
-                <TextInput
-                  type="number"
-                  min={5}
-                  max={300}
-                  mono
-                  value={keepaliveSecs}
-                  onChange={(e) => setKeepaliveSecs(e.target.value)}
-                />
-              </Field>
-
-              <div className="switch-row">
-                <span>转发 SSH Agent</span>
-                <Switch
-                  checked={forwardAgent}
-                  onChange={setForwardAgent}
-                  ariaLabel="转发 SSH Agent"
-                  testId="host-forward-agent-switch"
-                />
-              </div>
-
-              {!isSshConfig && (
-                <Field label="登录后执行">
-                  <TextInput
-                    mono
-                    value={startupCommand}
-                    onChange={(e) => setStartupCommand(e.target.value)}
-                  />
+              {isDesktop ? (
+                <Field label="画面分辨率">
+                  <select
+                    className="ui-select"
+                    data-testid="host-resolution-select"
+                    value={resolution}
+                    onChange={(e) => setResolution(e.target.value)}
+                  >
+                    <option value="">自适应</option>
+                    <option value="1920x1080">1920×1080</option>
+                    <option value="1440x900">1440×900</option>
+                    <option value="1280x800">1280×800</option>
+                    <option value="1280x720">1280×720</option>
+                  </select>
                 </Field>
+              ) : (
+                <>
+                  <Field label="保活间隔">
+                    <TextInput
+                      type="number"
+                      min={5}
+                      max={300}
+                      mono
+                      value={keepaliveSecs}
+                      onChange={(e) => setKeepaliveSecs(e.target.value)}
+                    />
+                  </Field>
+
+                  <div className="switch-row">
+                    <span>转发 SSH Agent</span>
+                    <Switch
+                      checked={forwardAgent}
+                      onChange={setForwardAgent}
+                      ariaLabel="转发 SSH Agent"
+                      testId="host-forward-agent-switch"
+                    />
+                  </div>
+
+                  {!isSshConfig && (
+                    <Field label="登录后执行">
+                      <TextInput
+                        mono
+                        value={startupCommand}
+                        onChange={(e) => setStartupCommand(e.target.value)}
+                      />
+                    </Field>
+                  )}
+                </>
               )}
             </>
           )}
@@ -872,6 +983,7 @@ export function HostKeyModal({
   onCancel: () => void;
 }) {
   const isMismatch = error.code === "HOST_KEY_MISMATCH";
+  const isTlsCert = error.key_type === "TLS-X509";
 
   return (
     <Dialog
@@ -883,7 +995,15 @@ export function HostKeyModal({
           <ShieldCheck size={16} style={{ color: "var(--amber)" }} />
         )
       }
-      title={isMismatch ? "主机密钥不匹配" : "确认主机指纹"}
+      title={
+        isMismatch
+          ? isTlsCert
+            ? "证书指纹不匹配"
+            : "主机密钥不匹配"
+          : isTlsCert
+            ? "确认远程证书"
+            : "确认主机指纹"
+      }
       testId="host-key-modal"
       footer={
         <>
@@ -937,6 +1057,8 @@ export function AuthPromptModal({
   initialIdentityFile,
   localKeys,
   canSaveKeychain,
+  passwordOnly = false,
+  allowEmptyUsername = false,
   onKeysChanged,
   onSubmit,
   onCancel,
@@ -947,6 +1069,8 @@ export function AuthPromptModal({
   initialIdentityFile: string;
   localKeys: LocalSshKeyInfo[];
   canSaveKeychain: boolean;
+  passwordOnly?: boolean;
+  allowEmptyUsername?: boolean;
   onKeysChanged: () => Promise<void>;
   onSubmit: (payload: {
     username: string;
@@ -958,26 +1082,27 @@ export function AuthPromptModal({
   }) => void;
   onCancel: () => void;
 }) {
-  const [method, setMethod] = useState<"password" | "key">(initialMethod);
+  const [method, setMethod] = useState<"password" | "key">(passwordOnly ? "password" : initialMethod);
   const [username, setUsername] = useState(initialUsername);
   const [password, setPassword] = useState("");
   const [identityFile, setIdentityFile] = useState(initialIdentityFile);
   const [passphrase, setPassphrase] = useState("");
   const [saveKeychain, setSaveKeychain] = useState(canSaveKeychain);
 
+  const effectiveMethod = passwordOnly ? "password" : method;
   const canConnect =
-    Boolean(username.trim()) &&
-    (method === "password" ? Boolean(password) : Boolean(identityFile.trim()));
+    (allowEmptyUsername || Boolean(username.trim())) &&
+    (effectiveMethod === "password" ? Boolean(password) : Boolean(identityFile.trim()));
 
   const submit = () => {
     if (!canConnect) return;
     onSubmit({
       username: username.trim(),
-      method,
+      method: effectiveMethod,
       password,
       identityFile: identityFile.trim(),
       passphrase,
-      saveToKeychain: method === "password" && saveKeychain,
+      saveToKeychain: effectiveMethod === "password" && saveKeychain,
     });
   };
 
@@ -999,17 +1124,19 @@ export function AuthPromptModal({
         </>
       }
     >
-      <Field label="方法">
-        <SegmentedControl
-          fullWidth
-          value={method}
-          onChange={setMethod}
-          options={[
-            { value: "password", label: "密码" },
-            { value: "key", label: "私钥" },
-          ]}
-        />
-      </Field>
+      {!passwordOnly && (
+        <Field label="方法">
+          <SegmentedControl
+            fullWidth
+            value={method}
+            onChange={setMethod}
+            options={[
+              { value: "password", label: "密码" },
+              { value: "key", label: "私钥" },
+            ]}
+          />
+        </Field>
+      )}
 
       <Field label="用户名">
         <TextInput
@@ -1017,13 +1144,14 @@ export function AuthPromptModal({
           data-testid="auth-prompt-username"
           value={username}
           onChange={(e) => setUsername(e.target.value)}
+          placeholder={allowEmptyUsername ? "可选" : ""}
           onKeyDown={(e) => {
             if (e.key === "Enter") submit();
           }}
         />
       </Field>
 
-      {method === "password" ? (
+      {effectiveMethod === "password" ? (
         <>
           <Field label="密码">
             <PasswordInput
@@ -1105,11 +1233,17 @@ export function QuickConnectModal({
       run: () => void;
     }> = [];
 
-    if (q.includes("@") || q.includes(".")) {
+    if (
+      q.includes("@") ||
+      q.includes(".") ||
+      q.startsWith("rdp://") ||
+      q.startsWith("vnc://") ||
+      q.startsWith("ssh://")
+    ) {
       list.push({
         id: "__quick__",
         title: query.trim(),
-        right: "直连",
+        right: q.startsWith("rdp://") ? "RDP" : q.startsWith("vnc://") ? "VNC" : "直连",
         run: () => onQuickConnect(query.trim()),
       });
     }
@@ -1134,16 +1268,20 @@ export function QuickConnectModal({
     }
 
     for (const h of hosts) {
+      const proto = (h.protocol || "ssh").toLowerCase();
       if (
         !q ||
         h.name.toLowerCase().includes(q) ||
         h.hostname.toLowerCase().includes(q) ||
-        h.username.toLowerCase().includes(q)
+        h.username.toLowerCase().includes(q) ||
+        proto.includes(q)
       ) {
+        const prefix = proto === "rdp" ? "RDP · " : proto === "vnc" ? "VNC · " : "";
+        const target = h.username ? `${h.username}@${h.hostname}` : h.hostname;
         list.push({
           id: `host:${h.id}`,
           title: h.name,
-          right: `${h.username}@${h.hostname}`,
+          right: `${prefix}${target}`,
           run: () => onSelectHost(h),
         });
       }

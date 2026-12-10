@@ -5,6 +5,7 @@ import {
   KeyRound,
   Layers,
   Loader2,
+  Monitor,
   Pencil,
   Plus,
   Search,
@@ -29,7 +30,26 @@ function formatRelativeTime(iso?: string | null): string | null {
   return `${Math.floor(days / 30)} 个月前`;
 }
 
-function buildSshCommand(host: HostProfile): string {
+function hostProto(host: HostProfile): "ssh" | "rdp" | "vnc" {
+  const p = (host.protocol || "ssh").toLowerCase();
+  if (p === "rdp") return "rdp";
+  if (p === "vnc") return "vnc";
+  return "ssh";
+}
+
+function defaultPortForProto(proto: "ssh" | "rdp" | "vnc"): number {
+  if (proto === "rdp") return 3389;
+  if (proto === "vnc") return 5900;
+  return 22;
+}
+
+function buildCopyCommand(host: HostProfile): string {
+  const proto = hostProto(host);
+  if (proto === "rdp" || proto === "vnc") {
+    const auth = host.username ? `${host.username}@` : "";
+    const portPart = host.port !== defaultPortForProto(proto) ? `:${host.port}` : "";
+    return `${proto}://${auth}${host.hostname}${portPart}`;
+  }
   const parts = ["ssh"];
   if (host.forward_agent) parts.push("-A");
   if (host.port && host.port !== 22) parts.push("-p", String(host.port));
@@ -136,10 +156,12 @@ export function HostsDashboard({
         return false;
       }
       if (!q) return true;
+      const proto = hostProto(h);
       return (
         h.name.toLowerCase().includes(q) ||
         h.hostname.toLowerCase().includes(q) ||
-        h.username.toLowerCase().includes(q)
+        h.username.toLowerCase().includes(q) ||
+        proto.includes(q)
       );
     });
   }, [allHosts, selectedGroup, search]);
@@ -204,13 +226,19 @@ export function HostsDashboard({
       <div className="hosts-main">
         <div className="hosts-main-inner">
           <div className="quick-connect-bar">
-            <span className="quick-connect-prefix mono">ssh</span>
+            <span className="quick-connect-prefix mono">
+              {quickSpec.trim().toLowerCase().startsWith("rdp://")
+                ? "rdp"
+                : quickSpec.trim().toLowerCase().startsWith("vnc://")
+                  ? "vnc"
+                  : "ssh"}
+            </span>
             <input
               className="quick-connect-input mono"
               data-testid="quick-connect-input"
               value={quickSpec}
               onChange={(e) => setQuickSpec(e.target.value)}
-              placeholder="user@host"
+              placeholder="user@host · rdp:// · vnc://"
               onKeyDown={(e) => {
                 if (e.key === "Enter") submitQuick();
               }}
@@ -293,6 +321,9 @@ export function HostsDashboard({
           ) : (
             <div className="host-list">
               {filtered.map((host) => {
+                const proto = hostProto(host);
+                const isDesktop = proto === "rdp" || proto === "vnc";
+                const defPort = defaultPortForProto(proto);
                 const isBusy = connectingHostIds.has(host.id);
                 const isSftpBusy = Boolean(connectingSftpHostIds?.has(host.id));
                 const accentHex = ACCENT_COLORS[host.color] ?? ACCENT_COLORS.blue;
@@ -328,7 +359,9 @@ export function HostsDashboard({
                           borderColor: `color-mix(in srgb, ${accentHex} 26%, transparent)`,
                         }}
                       >
-                        {host.source === "ssh_config" ? (
+                        {isDesktop ? (
+                          <Monitor size={13} />
+                        ) : host.source === "ssh_config" ? (
                           <FileCode2 size={13} />
                         ) : (
                           <Server size={13} />
@@ -339,12 +372,17 @@ export function HostsDashboard({
                       <div className="host-title-stack">
                         <div className="host-name-line">
                           <span className="host-name">{host.name}</span>
+                          {isDesktop && (
+                            <span className={`host-proto-pill mono is-${proto}`}>
+                              {proto.toUpperCase()}
+                            </span>
+                          )}
                           {host.proxy_jump && (
                             <span className="host-meta-pill mono" title={`跳板机 ${host.proxy_jump}`}>
                               ↳ {host.proxy_jump}
                             </span>
                           )}
-                          {host.forward_agent && (
+                          {!isDesktop && host.forward_agent && (
                             <span className="host-meta-pill" title="已启用 Agent 转发">
                               <KeyRound size={10} />
                             </span>
@@ -355,8 +393,9 @@ export function HostsDashboard({
                         </div>
                         <div className="host-endpoint mono">
                           <span>
-                            {host.username}@{host.hostname}
-                            {host.port !== 22 ? `:${host.port}` : ""}
+                            {host.username ? `${host.username}@` : ""}
+                            {host.hostname}
+                            {host.port !== defPort ? `:${host.port}` : ""}
                           </span>
                           {relTime && <span className="host-rel-time"> · {relTime}</span>}
                         </div>
@@ -365,23 +404,25 @@ export function HostsDashboard({
 
                     <div className="host-row-right">
                       <div className="host-row-tools">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title="SFTP"
-                          aria-busy={isSftpBusy}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (isBusy) onFocusPendingHost?.(host.id);
-                            else void onConnectHost(host, "sftp");
-                          }}
-                        >
-                          {isSftpBusy ? (
-                            <Loader2 size={14} className="ui-spin" />
-                          ) : (
-                            <FolderOpen size={14} />
-                          )}
-                        </Button>
+                        {!isDesktop && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="SFTP"
+                            aria-busy={isSftpBusy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isBusy) onFocusPendingHost?.(host.id);
+                              else void onConnectHost(host, "sftp");
+                            }}
+                          >
+                            {isSftpBusy ? (
+                              <Loader2 size={14} className="ui-spin" />
+                            ) : (
+                              <FolderOpen size={14} />
+                            )}
+                          </Button>
+                        )}
                         <Button
                           variant="ghost"
                           size="icon"
@@ -453,24 +494,26 @@ export function HostsDashboard({
             }}
           >
             <span className="ctx-menu-label">
-              <Terminal size={13} />
+              {hostProto(ctxMenu.host) === "ssh" ? <Terminal size={13} /> : <Monitor size={13} />}
               <span>连接</span>
             </span>
           </button>
-          <button
-            type="button"
-            className="ctx-menu-item"
-            onClick={() => {
-              const target = ctxMenu.host;
-              setCtxMenu(null);
-              void onConnectHost(target, "sftp");
-            }}
-          >
-            <span className="ctx-menu-label">
-              <FolderOpen size={13} />
-              <span>打开 SFTP</span>
-            </span>
-          </button>
+          {hostProto(ctxMenu.host) === "ssh" && (
+            <button
+              type="button"
+              className="ctx-menu-item"
+              onClick={() => {
+                const target = ctxMenu.host;
+                setCtxMenu(null);
+                void onConnectHost(target, "sftp");
+              }}
+            >
+              <span className="ctx-menu-label">
+                <FolderOpen size={13} />
+                <span>打开 SFTP</span>
+              </span>
+            </button>
+          )}
           <div className="ctx-menu-sep" />
           <button
             type="button"
@@ -490,14 +533,14 @@ export function HostsDashboard({
             type="button"
             className="ctx-menu-item"
             onClick={() => {
-              const cmd = buildSshCommand(ctxMenu.host);
+              const cmd = buildCopyCommand(ctxMenu.host);
               setCtxMenu(null);
               void navigator.clipboard?.writeText(cmd).catch(() => {});
             }}
           >
             <span className="ctx-menu-label">
               <Copy size={13} />
-              <span>拷贝 SSH 命令</span>
+              <span>{hostProto(ctxMenu.host) === "ssh" ? "拷贝 SSH 命令" : "拷贝连接地址"}</span>
             </span>
           </button>
           <div className="ctx-menu-sep" />

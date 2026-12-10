@@ -106,6 +106,8 @@ impl LocalPtyRegistry {
             username: user,
             connected_at: Utc::now(),
             kind: "local".into(),
+            desktop_width: None,
+            desktop_height: None,
         };
 
         // Dedicated bounded FIFO writer thread prevents blocking Tokio worker threads during paste bursts

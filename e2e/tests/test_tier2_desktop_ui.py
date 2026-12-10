@@ -322,3 +322,119 @@ class TestBastionDesktopUi(unittest.TestCase):
             self.assertEqual(self.session.page_errors, [])
         finally:
             context.close()
+
+    def test_remote_desktop_rdp_and_vnc_workbench_flow(self):
+        self.session.reset_errors()
+        context, page = self.session.open_page("?demo=1", viewport={"width": 1280, "height": 800})
+        try:
+            page.get_by_test_id("hosts-dashboard").wait_for(state="visible", timeout=5000)
+
+            # 1. Verify demo RDP & VNC hosts appear with clean protocol badges and no SFTP button
+            win_card = page.get_by_test_id("host-card-win-build-01")
+            vnc_card = page.get_by_test_id("host-card-lab-ubuntu-gui")
+            win_card.wait_for(state="visible")
+            vnc_card.wait_for(state="visible")
+            self.assertIn("RDP", win_card.inner_text())
+            self.assertIn("VNC", vnc_card.inner_text())
+            self.assertEqual(win_card.locator('button[title="SFTP"]').count(), 0)
+            self.assertEqual(vnc_card.locator('button[title="SFTP"]').count(), 0)
+
+            # 2. Create a new RDP host via HostModal: protocol switcher updates port -> 3389,
+            #    shows Domain in Auth tab and Resolution in Advanced tab, with zero parenthetical labels
+            page.get_by_test_id("new-host-btn").click()
+            modal = page.get_by_test_id("host-modal")
+            modal.wait_for(state="visible")
+            modal.get_by_test_id("host-protocol-segment").get_by_role("tab", name="RDP").click()
+            self.assertEqual(modal.get_by_test_id("host-input-port").input_value(), "3389")
+            modal.get_by_test_id("host-input-name").fill("win-gpu-dev")
+            modal.get_by_test_id("host-input-hostname").fill("10.24.9.10")
+            page.wait_for_timeout(160)
+            self._snap(page, "07_host_modal_rdp_dark")
+
+            bad_modal_copy = page.evaluate("""() => {
+                const els = Array.from(document.querySelectorAll('button, label, h1, h2, h3, .ui-drawer-title'));
+                return els
+                  .map(e => (e.textContent || '').trim())
+                  .filter(t => /[（(][^）)]{2,}[）)]/.test(t));
+            }""")
+            self.assertEqual(bad_modal_copy, [], f"Found parenthetical UI copy in RDP modal: {bad_modal_copy}")
+
+            modal.get_by_test_id("host-tab-auth").click()
+            modal.get_by_test_id("host-input-domain").wait_for(state="visible")
+            modal.get_by_test_id("host-input-domain").fill("ACME")
+            modal.get_by_test_id("host-input-password").fill("win-secret-pass")
+
+            modal.get_by_test_id("host-tab-advanced").click()
+            modal.get_by_test_id("host-resolution-select").wait_for(state="visible")
+            modal.get_by_test_id("host-resolution-select").select_option("1440x900")
+            modal.get_by_test_id("host-save-btn").click()
+            page.get_by_test_id("host-card-win-gpu-dev").wait_for(state="visible")
+
+            # 3. Connect to demo Windows RDP host -> binary RGBA canvas renders & reacts to input
+            win_card.get_by_role("button", name="连接").click()
+            canvas = page.locator("canvas.desktop-canvas").first
+            canvas.wait_for(state="visible", timeout=5000)
+            page.wait_for_timeout(200)
+
+            meta_text = page.get_by_test_id("desktop-toolbar-meta").inner_text()
+            self.assertIn("1280×800", meta_text)
+
+            before_img = page.evaluate("""() => {
+                const c = document.querySelector('canvas.desktop-canvas');
+                if (!c) return { w: 0, h: 0, nonZero: 0, hash: '' };
+                const ctx = c.getContext('2d');
+                const data = ctx.getImageData(0, 0, c.width, c.height).data;
+                let nonZero = 0;
+                for (let i = 0; i < data.length; i += 400) {
+                    if (data[i] !== 0 || data[i + 1] !== 0 || data[i + 2] !== 0) nonZero++;
+                }
+                return { w: c.width, h: c.height, nonZero, hash: c.toDataURL('image/png') };
+            }""")
+            self.assertEqual((before_img["w"], before_img["h"]), (1280, 800))
+            self.assertGreater(before_img["nonZero"], 100, "RDP canvas appears blank")
+
+            # Click, type, and send Ctrl+Alt+Del -> canvas pixels must update
+            canvas.click()
+            page.keyboard.type("hello rdp")
+            page.get_by_test_id("desktop-cad-btn").click()
+            page.wait_for_timeout(160)
+
+            after_hash = page.evaluate("() => document.querySelector('canvas.desktop-canvas').toDataURL('image/png')")
+            self.assertNotEqual(before_img["hash"], after_hash, "RDP canvas did not update after input")
+            self._snap(page, "08_rdp_desktop_dark")
+
+            # Toggle scale mode (自适应 <-> 1:1) & View-Only mode
+            page.get_by_test_id("desktop-scale-toggle").click()
+            self.assertIn("1:1", page.get_by_test_id("desktop-scale-toggle").inner_text())
+            page.get_by_test_id("desktop-scale-toggle").click()
+            self.assertIn("自适应", page.get_by_test_id("desktop-scale-toggle").inner_text())
+
+            page.get_by_test_id("desktop-viewonly-btn").click()
+            page.get_by_test_id("desktop-view-only-pill").wait_for(state="visible")
+            page.get_by_test_id("desktop-viewonly-btn").click()
+            page.get_by_test_id("desktop-view-only-pill").wait_for(state="detached")
+
+            bad_desktop_copy = page.evaluate("""() => {
+                const els = Array.from(document.querySelectorAll('button, label, h1, h2, h3, .ui-drawer-title'));
+                return els
+                  .map(e => (e.textContent || '').trim())
+                  .filter(t => /[（(][^）)]{2,}[）)]/.test(t));
+            }""")
+            self.assertEqual(bad_desktop_copy, [], f"Found parenthetical UI copy in desktop toolbar: {bad_desktop_copy}")
+
+            # 4. Connect to Linux VNC host (lab-ubuntu-gui) and verify Ubuntu desktop canvas renders
+            page.get_by_test_id("tab-hosts").click()
+            vnc_card.get_by_role("button", name="连接").click()
+            page.wait_for_timeout(450)
+            visible_canvases = page.locator("canvas.desktop-canvas:visible")
+            visible_canvases.first.wait_for(state="visible", timeout=5000)
+            visible_canvases.first.click()
+            page.keyboard.type("ubuntu-vnc-ok")
+            page.wait_for_timeout(150)
+            self._snap(page, "09_vnc_desktop_dark")
+
+            self.assertFalse(self.session.has_horizontal_overflow(page))
+            self.assertEqual(self.session.console_errors, [])
+            self.assertEqual(self.session.page_errors, [])
+        finally:
+            context.close()

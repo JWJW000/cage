@@ -28,16 +28,27 @@ pub struct PeerConnectRequest {
 }
 
 async fn try_direct_lan_connect(lan_addrs: &[String]) -> Option<(TcpStream, String)> {
+    let mut set = tokio::task::JoinSet::new();
     for addr in lan_addrs {
         let trimmed = addr.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(Ok(stream)) =
-            tokio::time::timeout(Duration::from_millis(900), TcpStream::connect(trimmed)).await
-        {
+        let target = trimmed.to_string();
+        set.spawn(async move {
+            let stream =
+                tokio::time::timeout(Duration::from_millis(700), TcpStream::connect(&target))
+                    .await
+                    .ok()?
+                    .ok()?;
             let _ = stream.set_nodelay(true);
-            return Some((stream, trimmed.to_string()));
+            Some((stream, target))
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(hit)) = res {
+            set.abort_all();
+            return Some(hit);
         }
     }
     None
@@ -117,13 +128,13 @@ pub async fn connect_peer_and_spawn(
         }
     }
 
-    // 1. Direct-first LAN TCP
-    let (mut tcp, transport_label, target_bitrate) =
+    // 1. Direct-first LAN TCP race
+    let (mut tcp, transport_label, target_fps, target_bitrate, max_w_cap, max_h_cap) =
         if let Some((stream, endpoint)) = try_direct_lan_connect(&lan_candidates).await {
             hooks.emit("handshake", Some(format!("局域网直连 {endpoint}")));
-            (stream, "局域网直连", 12_000_000u32)
+            (stream, "局域网直连", 60u16, 10_000_000u32, 1920u16, 1200u16)
         } else if let Some(ref r_addr) = relay_addr {
-            // 2. Seamless public relay fallback (zero-trust E2E encrypted)
+            // 2. Seamless public relay fallback (zero-trust E2E encrypted, WAN-tuned BDP profile)
             hooks.emit("tcp_connecting", Some("正在通过公网中继建立隧道".into()));
             let stream = relay_open_peer_stream(
                 r_addr,
@@ -133,7 +144,7 @@ pub async fn connect_peer_and_spawn(
             )
             .await?;
             hooks.emit("handshake", Some("公网中继加密握手".into()));
-            (stream, "公网中继", 6_000_000u32)
+            (stream, "公网中继", 45u16, 2_400_000u32, 1440u16, 900u16)
         } else {
             return Err(BastionError::Desktop(format!(
                 "未能在局域网连接到设备 {}：请确认对方已开启「允许远程控制」，或在设置中配置公网中继以跨网连接",
@@ -141,8 +152,8 @@ pub async fn connect_peer_and_spawn(
             )));
         };
 
-    let req_w = (req.width.clamp(640, 3840) / 2) * 2;
-    let req_h = (req.height.clamp(480, 2160) / 2) * 2;
+    let req_w = (req.width.clamp(640, max_w_cap) / 2) * 2;
+    let req_h = (req.height.clamp(480, max_h_cap) / 2) * 2;
     let outcome = client_handshake(
         &mut tcp,
         &my_identity,
@@ -151,7 +162,7 @@ pub async fn connect_peer_and_spawn(
         req.request_trust,
         req_w,
         req_h,
-        60,
+        target_fps,
         target_bitrate,
         hooks,
     )

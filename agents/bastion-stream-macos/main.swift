@@ -9,7 +9,7 @@ import Foundation
 import ScreenCaptureKit
 import VideoToolbox
 
-let AGENT_VERSION = "1.0.2"
+let AGENT_VERSION = "1.1.0"
 
 // Wire frame tags (encrypted inside AES-256-GCM envelopes)
 let TAG_HELLO: UInt8 = 0x00
@@ -25,6 +25,7 @@ let TAG_KEY: UInt8 = 0x13
 let TAG_UNICODE_TEXT: UInt8 = 0x14
 let TAG_CLIPBOARD_SET: UInt8 = 0x15
 let TAG_REQUEST_KEYFRAME: UInt8 = 0x16
+let TAG_FRAME_ACK: UInt8 = 0x17
 
 let DIR_CLIENT_TO_SERVER: UInt8 = 0x01
 let DIR_SERVER_TO_CLIENT: UInt8 = 0x02
@@ -103,7 +104,8 @@ func configureSocket(_ fd: Int32) {
     var one: Int32 = 1
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-    var bufSize: Int32 = 512 * 1024
+    // Keep socket buffers tight (64 KB) so backpressure propagates immediately without multi-second bufferbloat
+    var bufSize: Int32 = 64 * 1024
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
 }
@@ -187,6 +189,12 @@ final class EncryptedChannel: @unchecked Sendable {
         return closed
     }
 
+    var pendingVideoCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingVideoFrames
+    }
+
     func close() {
         stateLock.lock()
         let wasClosed = closed
@@ -207,17 +215,14 @@ final class EncryptedChannel: @unchecked Sendable {
     }
 
     func sendVideo(_ payload: Data, isKeyframe: Bool) {
+        let _ = isKeyframe
         stateLock.lock()
         if closed {
             stateLock.unlock()
             return
         }
-        // Drop stale delta frames when the socket queue backs up to keep latency < 25ms
-        if !isKeyframe && pendingVideoFrames >= 2 {
-            stateLock.unlock()
-            onNeedsKeyframe?()
-            return
-        }
+        // Never drop an already-encoded H.264 frame (which breaks the P-frame chain and triggers keyframe storms).
+        // Backpressure is enforced BEFORE VideoToolbox encoding via pendingVideoCount + E2E TAG_FRAME_ACK.
         pendingVideoFrames += 1
         stateLock.unlock()
 
@@ -461,11 +466,31 @@ final class H264Encoder: @unchecked Sendable {
     private let configLock = NSLock()
     private var lastAvcc: Data?
     private var forceNextKeyframe: Bool = true
+    private var currentBitrate: Int
+    private let minBitrate: Int
+    private let maxBitrate: Int
+    private var inFlight: [(tsUs: UInt64, bytes: Int)] = []
+    private var inFlightBytes: Int = 0
+    private var hasReceivedAck: Bool = false
+    private var ewmaRttMs: Double = 40.0
+    private var minRttMs: Double = 10_000.0
+    private var lastEncodeUs: UInt64 = 0
+    private var lastAdaptUs: UInt64 = 0
+    private var skippedInWindow: Int = 0
+    private var encodedInWindow: Int = 0
+
+    private static func nowMonotonicUs() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds / 1_000
+    }
 
     init?(width: Int, height: Int, fps: Int, bitrate: Int, channel: EncryptedChannel) {
         self.width = Int32(width)
         self.height = Int32(height)
         self.channel = channel
+        self.currentBitrate = bitrate
+        self.minBitrate = max(600_000, bitrate / 3)
+        self.maxBitrate = min(14_000_000, max(bitrate * 2, 6_000_000))
+        self.lastAdaptUs = H264Encoder.nowMonotonicUs()
 
         var vtSession: VTCompressionSession?
         let encoderSpec: [CFString: Any] = [
@@ -494,18 +519,24 @@ final class H264Encoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+        // On reliable ordered TCP, avoid periodic 2s IDR keyframes that cause multi-hundred-KB WAN spikes
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 30))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 30.0))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
-        let byteLimit = max(bitrate / 4, 2_000_000)
+        H264Encoder.applyBitrate(session: s, bitrate: bitrate)
+        VTCompressionSessionPrepareToEncodeFrames(s)
+        self.session = s
+    }
+
+    private static func applyBitrate(session: VTCompressionSession, bitrate: Int) {
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+        // Cap 1-second burst strictly to ~1.15x target bitrate (bytes/sec) to prevent cross-border TCP bufferbloat
+        let byteLimit = max(bitrate / 7, 120_000)
         VTSessionSetProperty(
-            s,
+            session,
             key: kVTCompressionPropertyKey_DataRateLimits,
             value: [NSNumber(value: byteLimit), NSNumber(value: 1.0)] as CFArray
         )
-        VTCompressionSessionPrepareToEncodeFrames(s)
-        self.session = s
     }
 
     func requestKeyframe() {
@@ -515,11 +546,87 @@ final class H264Encoder: @unchecked Sendable {
         configLock.unlock()
     }
 
+    func handleFrameAck(ackedTsUs: UInt64) {
+        let nowUs = H264Encoder.nowMonotonicUs()
+        configLock.lock()
+        var poppedBytes = 0
+        while let first = inFlight.first, first.tsUs <= ackedTsUs {
+            poppedBytes += first.bytes
+            inFlight.removeFirst()
+        }
+        inFlightBytes = max(0, inFlightBytes - poppedBytes)
+        if nowUs >= ackedTsUs {
+            let sampleMs = max(1.0, min(5000.0, Double(nowUs - ackedTsUs) / 1000.0))
+            if !hasReceivedAck {
+                ewmaRttMs = sampleMs
+                minRttMs = sampleMs
+            } else {
+                ewmaRttMs = ewmaRttMs * 0.8 + sampleMs * 0.2
+                minRttMs = min(minRttMs, sampleMs)
+            }
+            hasReceivedAck = true
+        }
+        configLock.unlock()
+    }
+
+    private func maybeAdaptBitrateLocked(nowUs: UInt64, session: VTCompressionSession) {
+        guard nowUs >= lastAdaptUs + 1_000_000 else { return }
+        lastAdaptUs = nowUs
+        let skipped = skippedInWindow
+        let encoded = encodedInWindow
+        skippedInWindow = 0
+        encodedInWindow = 0
+        guard hasReceivedAck, encoded + skipped > 0 else { return }
+
+        let queueDelayMs = max(0.0, ewmaRttMs - minRttMs)
+        var nextBitrate = currentBitrate
+        if skipped >= 3 || queueDelayMs > 90.0 {
+            nextBitrate = max(minBitrate, Int(Double(currentBitrate) * 0.75))
+        } else if skipped == 0 && queueDelayMs < 35.0 && encoded >= 10 {
+            nextBitrate = min(maxBitrate, currentBitrate + 300_000)
+        }
+        if abs(nextBitrate - currentBitrate) >= 150_000 {
+            currentBitrate = nextBitrate
+            H264Encoder.applyBitrate(session: session, bitrate: nextBitrate)
+        }
+    }
+
     func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime) {
         guard let s = session, !channel.isClosed else { return }
+        let nowUs = H264Encoder.nowMonotonicUs()
+        let sockQueued = channel.pendingVideoCount
+
         configLock.lock()
+        maybeAdaptBitrateLocked(nowUs: nowUs, session: s)
+
         let forceKey = forceNextKeyframe
+        let staleProbe = lastEncodeUs == 0 || (nowUs > lastEncodeUs + 400_000)
+        if !forceKey && !staleProbe {
+            if sockQueued >= 2 {
+                skippedInWindow += 1
+                configLock.unlock()
+                return
+            }
+            if hasReceivedAck {
+                let targetRtt = max(16.0, ewmaRttMs)
+                let maxFrames = max(3, min(10, Int(ceil(targetRtt / 22.0)) + 2))
+                let bdpBytes = Int(Double(currentBitrate) / 8.0 * (targetRtt / 1000.0) * 1.8)
+                let maxBytes = max(120_000, bdpBytes)
+                if inFlight.count >= maxFrames || inFlightBytes >= maxBytes {
+                    skippedInWindow += 1
+                    configLock.unlock()
+                    return
+                }
+            } else if inFlight.count >= 12 {
+                skippedInWindow += 1
+                configLock.unlock()
+                return
+            }
+        }
+
         forceNextKeyframe = false
+        lastEncodeUs = nowUs
+        encodedInWindow += 1
         configLock.unlock()
 
         var props: CFDictionary? = nil
@@ -574,10 +681,7 @@ final class H264Encoder: @unchecked Sendable {
         let totalLen = CMBlockBufferGetDataLength(blockBuffer)
         guard totalLen > 0 else { return }
 
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let tsUs: UInt64 = pts.isValid && pts.timescale > 0
-            ? UInt64(max(0.0, CMTimeGetSeconds(pts) * 1_000_000.0))
-            : UInt64(Date().timeIntervalSinceReferenceDate * 1_000_000.0)
+        let tsUs = H264Encoder.nowMonotonicUs()
 
         var payload = Data(capacity: 10 + totalLen)
         payload.append(TAG_VIDEO_CHUNK)
@@ -591,6 +695,15 @@ final class H264Encoder: @unchecked Sendable {
         }
         guard copyStatus == kCMBlockBufferNoErr else { return }
         payload.append(rawData)
+
+        configLock.lock()
+        inFlight.append((tsUs: tsUs, bytes: totalLen))
+        inFlightBytes += totalLen
+        if inFlight.count > 64 {
+            let dropped = inFlight.removeFirst()
+            inFlightBytes = max(0, inFlightBytes - dropped.bytes)
+        }
+        configLock.unlock()
 
         channel.sendVideo(payload, isKeyframe: isKeyframe)
     }
@@ -650,7 +763,7 @@ func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bit
         switch k {
         case "KEY": keyHex = v
         case "FPS": if let n = Int(v) { fps = max(15, min(60, n)) }
-        case "BITRATE": if let n = Int(v) { bitrate = max(2_000_000, min(40_000_000, n)) }
+        case "BITRATE": if let n = Int(v) { bitrate = max(500_000, min(40_000_000, n)) }
         case "WIDTH": if let n = Int(v) { maxW = max(640, min(3840, n)) }
         case "HEIGHT": if let n = Int(v) { maxH = max(480, min(2160, n)) }
         default: break
@@ -916,6 +1029,12 @@ struct BastionStreamMain {
                         }
                     case TAG_REQUEST_KEYFRAME:
                         encoder.requestKeyframe()
+                    case TAG_FRAME_ACK where frame.count >= 9:
+                        var ackTs: UInt64 = 0
+                        for i in 0..<8 {
+                            ackTs |= UInt64(frame[1 + i]) << (UInt64(i) * 8)
+                        }
+                        encoder.handleFrameAck(ackedTsUs: ackTs)
                     default:
                         break
                     }

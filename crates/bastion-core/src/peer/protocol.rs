@@ -626,7 +626,7 @@ where
         requested_width: client_auth.width.clamp(640, 3840),
         requested_height: client_auth.height.clamp(480, 2160),
         requested_fps: client_auth.fps.clamp(15, 60),
-        requested_bitrate: client_auth.bitrate.clamp(1_000_000, 30_000_000),
+        requested_bitrate: client_auth.bitrate.clamp(500_000, 30_000_000),
     };
 
     Ok(Some((approved, ServerHandshakeResponder { ctrl_aead, tx_seq })))

@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 
 pub(crate) const EMBEDDED_MACOS_AGENT_SWIFT: &str =
     include_str!("../../../../agents/bastion-stream-macos/main.swift");
-pub(crate) const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.0.2";
+pub(crate) const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.1.0";
 pub(crate) const REMOTE_APP_REL: &str = ".local/share/bastion/BastionStream.app";
 pub(crate) const REMOTE_BIN_REL: &str =
     ".local/share/bastion/BastionStream.app/Contents/MacOS/bastion-stream";
@@ -35,6 +35,7 @@ const TAG_KEY: u8 = 0x13;
 const TAG_UNICODE_TEXT: u8 = 0x14;
 const TAG_CLIPBOARD_SET: u8 = 0x15;
 const TAG_REQUEST_KEYFRAME: u8 = 0x16;
+const TAG_FRAME_ACK: u8 = 0x17;
 
 const DIR_CLIENT_TO_SERVER: u8 = 0x01;
 const DIR_SERVER_TO_CLIENT: u8 = 0x02;
@@ -53,7 +54,7 @@ pub(crate) const AGENT_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.2</string>
+  <string>1.1.0</string>
   <key>LSUIElement</key>
   <true/>
 </dict>
@@ -144,7 +145,7 @@ pub(crate) fn format_stream_session_config(
     max_h: u16,
 ) -> String {
     let fps = fps.clamp(15, 60);
-    let bitrate = bitrate.clamp(2_000_000, 40_000_000);
+    let bitrate = bitrate.clamp(500_000, 40_000_000);
     let w = max_w.clamp(640, 3840);
     let h = max_h.clamp(480, 2160);
     format!("KEY={key_hex} FPS={fps} BITRATE={bitrate} WIDTH={w} HEIGHT={h}\n")
@@ -549,6 +550,9 @@ where
             return;
         }
 
+        let mut frames_since_ack: u32 = 0;
+        let mut last_ack_at = std::time::Instant::now();
+
         'session: loop {
             tokio::select! {
                 biased;
@@ -621,7 +625,22 @@ where
                                 payload[2], payload[3], payload[4], payload[5],
                                 payload[6], payload[7], payload[8], payload[9],
                             ]);
-                            (frame_tx)(encode_h264_chunk_frame(is_key, ts_us, &payload[10..]))
+                            let ok = (frame_tx)(encode_h264_chunk_frame(is_key, ts_us, &payload[10..]));
+                            frames_since_ack = frames_since_ack.saturating_add(1);
+                            if ok
+                                && (is_key
+                                    || frames_since_ack >= 2
+                                    || last_ack_at.elapsed() >= Duration::from_millis(40))
+                            {
+                                frames_since_ack = 0;
+                                last_ack_at = std::time::Instant::now();
+                                let mut ack = [0u8; 9];
+                                ack[0] = TAG_FRAME_ACK;
+                                ack[1..9].copy_from_slice(&ts_us.to_le_bytes());
+                                let _ = write_encrypted_frame(&mut writer, &tx_key, &mut tx_seq, &ack)
+                                    .await;
+                            }
+                            ok
                         }
                         TAG_CLIPBOARD if payload.len() > 1 => {
                             let text = String::from_utf8_lossy(&payload[1..]);

@@ -66,6 +66,10 @@ export function RemoteDesktopPane({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
+  const pendingVideoFrameRef = useRef<VideoFrame | null>(null);
+  const paintRafRef = useRef<number | null>(null);
+  const lastKeyframeReqAtRef = useRef<number>(0);
+  const hasFrameRef = useRef<boolean>(false);
   const needsKeyFrameRef = useRef<boolean>(true);
   const lastAvccKeyRef = useRef<string>("");
   const wheelAccumRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -94,6 +98,45 @@ export function RemoteDesktopPane({
     ctxRef.current = ctx;
     return ctx;
   }, []);
+
+  const markHasFrame = useCallback(() => {
+    if (!hasFrameRef.current) {
+      hasFrameRef.current = true;
+      setHasFrame(true);
+    }
+  }, []);
+
+  const requestKeyframeDebounced = useCallback(() => {
+    const now = performance.now();
+    if (now - lastKeyframeReqAtRef.current < 2000) return;
+    lastKeyframeReqAtRef.current = now;
+    void desktopSendInput(sessionId, { type: "refresh" }).catch(() => {});
+  }, [sessionId]);
+
+  const flushPendingVideoFrame = useCallback(() => {
+    paintRafRef.current = null;
+    const frame = pendingVideoFrameRef.current;
+    pendingVideoFrameRef.current = null;
+    if (!frame) return;
+    try {
+      const targetCanvas = canvasRef.current;
+      const targetCtx = ensureContext();
+      if (targetCanvas && targetCtx) {
+        const fw = frame.displayWidth || frame.codedWidth || targetCanvas.width;
+        const fh = frame.displayHeight || frame.codedHeight || targetCanvas.height;
+        if (fw > 0 && fh > 0 && (targetCanvas.width !== fw || targetCanvas.height !== fh)) {
+          targetCanvas.width = fw;
+          targetCanvas.height = fh;
+          sizeRef.current = { width: fw, height: fh };
+          onResolutionChangeRef.current?.(fw, fh);
+        }
+        targetCtx.drawImage(frame, 0, 0, targetCanvas.width, targetCanvas.height);
+        markHasFrame();
+      }
+    } finally {
+      frame.close();
+    }
+  }, [ensureContext, markHasFrame]);
 
   const pushFrame = useCallback(
     (bytes: Uint8Array) => {
@@ -221,27 +264,19 @@ export function RemoteDesktopPane({
         const codec = buildAvcCodecString(avcc);
         const decoder = new VideoDecoder({
           output: (frame) => {
-            const targetCanvas = canvasRef.current;
-            const targetCtx = ensureContext();
-            if (targetCanvas && targetCtx) {
-              const fw = frame.displayWidth || frame.codedWidth || targetCanvas.width;
-              const fh = frame.displayHeight || frame.codedHeight || targetCanvas.height;
-              if (fw > 0 && fh > 0 && (targetCanvas.width !== fw || targetCanvas.height !== fh)) {
-                targetCanvas.width = fw;
-                targetCanvas.height = fh;
-                sizeRef.current = { width: fw, height: fh };
-                onResolutionChangeRef.current?.(fw, fh);
-              }
-              targetCtx.drawImage(frame, 0, 0, targetCanvas.width, targetCanvas.height);
-              setHasFrame(true);
+            if (pendingVideoFrameRef.current) {
+              pendingVideoFrameRef.current.close();
             }
-            frame.close();
+            pendingVideoFrameRef.current = frame;
+            if (paintRafRef.current === null) {
+              paintRafRef.current = requestAnimationFrame(flushPendingVideoFrame);
+            }
           },
           error: () => {
             decoderRef.current = null;
             lastAvccKeyRef.current = "";
             needsKeyFrameRef.current = true;
-            void desktopSendInput(sessionId, { type: "refresh" }).catch(() => {});
+            requestKeyframeDebounced();
           },
         });
         try {
@@ -268,9 +303,9 @@ export function RemoteDesktopPane({
         if (!decoder || decoder.state !== "configured") return;
         const isKey = (bytes[1] & 1) !== 0;
         if (needsKeyFrameRef.current && !isKey) return;
-        if (!isKey && decoder.decodeQueueSize > 3) {
+        if (!isKey && decoder.decodeQueueSize > 16) {
           needsKeyFrameRef.current = true;
-          void desktopSendInput(sessionId, { type: "refresh" }).catch(() => {});
+          requestKeyframeDebounced();
           return;
         }
         const tsLow = dv.getUint32(2, true);
@@ -286,7 +321,7 @@ export function RemoteDesktopPane({
           if (isKey) needsKeyFrameRef.current = false;
         } catch {
           needsKeyFrameRef.current = true;
-          void desktopSendInput(sessionId, { type: "refresh" }).catch(() => {});
+          requestKeyframeDebounced();
         }
         return;
       }
@@ -305,7 +340,7 @@ export function RemoteDesktopPane({
         setStatusNotice(text || null);
       }
     },
-    [ensureContext, sessionId],
+    [ensureContext, flushPendingVideoFrame, requestKeyframeDebounced],
   );
 
   const pasteClipboardText = useCallback(async () => {
@@ -392,6 +427,11 @@ export function RemoteDesktopPane({
   useEffect(() => {
     return () => {
       if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
+      if (paintRafRef.current !== null) cancelAnimationFrame(paintRafRef.current);
+      if (pendingVideoFrameRef.current) {
+        pendingVideoFrameRef.current.close();
+        pendingVideoFrameRef.current = null;
+      }
       if (decoderRef.current && decoderRef.current.state !== "closed") {
         try {
           decoderRef.current.close();

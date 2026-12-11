@@ -3,7 +3,9 @@ use bastion_core::keychain;
 use bastion_core::ssh::sftp;
 use bastion_core::ssh::tunnel::TunnelManager;
 use bastion_core::ssh::{ConnectRequest, ConnectedSshSession, HostKeyPolicy, SshSessionRegistry};
-use bastion_core::ssh_config::{parse_default_ssh_config, scan_local_ssh_keys};
+use bastion_core::ssh_config::{
+    deduplicate_ssh_config_hosts, parse_default_ssh_config, scan_local_ssh_keys,
+};
 use bastion_core::test_server::{start_test_server, TestServerConfig};
 use bastion_core::vault::{self, HostProfile, TunnelSpec};
 use bastion_core::{BastionError, Result};
@@ -269,7 +271,7 @@ fn cmd_hosts(json: bool) -> Result<i32> {
     for h in &mut vault_data.hosts {
         h.has_saved_password = keychain::has_host_password(&h.id);
     }
-    let ssh_cfg = parse_default_ssh_config();
+    let ssh_cfg = deduplicate_ssh_config_hosts(parse_default_ssh_config());
 
     if json {
         let out = serde_json::json!({

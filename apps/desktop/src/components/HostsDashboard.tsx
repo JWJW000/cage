@@ -179,7 +179,8 @@ export function HostsDashboard({
         h.name.toLowerCase().includes(q) ||
         h.hostname.toLowerCase().includes(q) ||
         h.username.toLowerCase().includes(q) ||
-        proto.includes(q)
+        proto.includes(q) ||
+        h.tags.some((t) => t.toLowerCase().includes(q))
       );
     });
   }, [allHosts, selectedGroup, search]);
@@ -418,7 +419,16 @@ export function HostsDashboard({
 
                       <div className="host-title-stack">
                         <div className="host-name-line">
-                          <span className="host-name">{host.name}</span>
+                          <span
+                            className="host-name"
+                            title={
+                              host.source === "ssh_config" && host.tags.length > 0
+                                ? `别名: ${host.tags.join(", ")}`
+                                : undefined
+                            }
+                          >
+                            {host.name}
+                          </span>
                           {isDesktop && (
                             <span className={`host-proto-pill mono is-${proto}`}>
                               {proto === "stream" ? "视频流" : proto.toUpperCase()}

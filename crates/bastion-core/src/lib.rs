@@ -116,7 +116,8 @@ pub struct WorkspaceBootstrap {
 
 pub fn load_workspace_bootstrap() -> WorkspaceBootstrap {
     let mut vault_data = vault::load_vault();
-    let mut ssh_config_hosts = ssh_config::parse_default_ssh_config();
+    let mut ssh_config_hosts =
+        ssh_config::deduplicate_ssh_config_hosts(ssh_config::parse_default_ssh_config());
 
     let mut keychain_keys = Vec::with_capacity(vault_data.hosts.len() + ssh_config_hosts.len());
     for h in &vault_data.hosts {

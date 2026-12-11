@@ -1492,12 +1492,19 @@ export function QuickConnectModal({
       q.includes(".") ||
       q.startsWith("rdp://") ||
       q.startsWith("vnc://") ||
+      q.startsWith("stream://") ||
       q.startsWith("ssh://")
     ) {
       list.push({
         id: "__quick__",
         title: query.trim(),
-        right: q.startsWith("rdp://") ? "RDP" : q.startsWith("vnc://") ? "VNC" : "直连",
+        right: q.startsWith("rdp://")
+          ? "RDP"
+          : q.startsWith("vnc://")
+            ? "VNC"
+            : q.startsWith("stream://")
+              ? "视频流"
+              : "直连",
         run: () => onQuickConnect(query.trim()),
       });
     }
@@ -1528,7 +1535,8 @@ export function QuickConnectModal({
         h.name.toLowerCase().includes(q) ||
         h.hostname.toLowerCase().includes(q) ||
         h.username.toLowerCase().includes(q) ||
-        proto.includes(q)
+        proto.includes(q) ||
+        h.tags.some((t) => t.toLowerCase().includes(q))
       ) {
         const prefix =
           proto === "stream"

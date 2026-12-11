@@ -1344,8 +1344,16 @@ export function App() {
 
   const handleQuickConnect = useCallback(
     async (spec: string) => {
+      const trimmed = spec.trim();
+      const lower = trimmed.toLowerCase();
       const allHosts = [...(boot?.vault_hosts ?? []), ...(boot?.ssh_config_hosts ?? [])];
-      const match = allHosts.find((h) => h.name === spec.trim());
+      const match =
+        allHosts.find((h) => h.name === trimmed) ??
+        allHosts.find(
+          (h) =>
+            h.source === "ssh_config" &&
+            h.tags.some((t) => t.toLowerCase() === lower),
+        );
       if (match) {
         await handleConnectHost(match);
         return;

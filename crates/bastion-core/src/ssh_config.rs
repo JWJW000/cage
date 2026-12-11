@@ -1,9 +1,10 @@
 use crate::vault::{expand_tilde, HostProfile};
 use crate::{BastionError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,6 +379,110 @@ pub fn parse_default_ssh_config() -> Vec<HostProfile> {
         return Vec::new();
     }
     parse_ssh_config_file(&cfg_path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SshConfigDedupKey {
+    hostname: String,
+    port: u16,
+    username: String,
+    identity_file: Option<String>,
+    proxy_jump: Option<String>,
+    forward_agent: bool,
+}
+
+fn is_ip_literal(value: &str) -> bool {
+    let trimmed = value.trim().trim_matches(|c| c == '[' || c == ']');
+    trimmed.parse::<IpAddr>().is_ok()
+}
+
+fn primary_alias_rank(host: &HostProfile) -> u8 {
+    let name = host.name.trim();
+    if is_ip_literal(name) {
+        2
+    } else if name.eq_ignore_ascii_case(host.hostname.trim()) {
+        1
+    } else {
+        0
+    }
+}
+
+fn ssh_config_dedup_key(host: &HostProfile) -> SshConfigDedupKey {
+    SshConfigDedupKey {
+        hostname: host.hostname.trim().to_ascii_lowercase(),
+        port: host.port,
+        username: host.username.trim().to_string(),
+        identity_file: host
+            .identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        proxy_jump: host
+            .proxy_jump
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        forward_agent: host.forward_agent,
+    }
+}
+
+/// Collapse duplicate SSH Config aliases that resolve to the exact same effective
+/// connection parameters, keeping the best human-readable alias as the primary entry
+/// and preserving secondary aliases in `tags` for search and quick connect.
+pub fn deduplicate_ssh_config_hosts(hosts: Vec<HostProfile>) -> Vec<HostProfile> {
+    let mut group_index: HashMap<SshConfigDedupKey, usize> = HashMap::new();
+    let mut groups: Vec<Vec<HostProfile>> = Vec::new();
+
+    for host in hosts {
+        let key = ssh_config_dedup_key(&host);
+        if let Some(&idx) = group_index.get(&key) {
+            groups[idx].push(host);
+        } else {
+            let idx = groups.len();
+            group_index.insert(key, idx);
+            groups.push(vec![host]);
+        }
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for mut group in groups {
+        if group.len() == 1 {
+            out.push(group.remove(0));
+            continue;
+        }
+        let best_idx = group
+            .iter()
+            .enumerate()
+            .min_by_key(|(idx, h)| (primary_alias_rank(h), *idx))
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        let mut primary = group.remove(best_idx);
+
+        let mut seen_aliases: HashSet<String> = HashSet::new();
+        seen_aliases.insert(primary.name.trim().to_ascii_lowercase());
+        for tag in &primary.tags {
+            let norm = tag.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                seen_aliases.insert(norm);
+            }
+        }
+
+        for other in group {
+            for candidate in std::iter::once(other.name).chain(other.tags) {
+                let trimmed = candidate.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if seen_aliases.insert(trimmed.to_ascii_lowercase()) {
+                    primary.tags.push(trimmed.to_string());
+                }
+            }
+        }
+        out.push(primary);
+    }
+    out
 }
 
 fn validate_single_line(field_name: &str, value: &str) -> Result<String> {
@@ -1328,6 +1433,85 @@ mod tests {
         assert!(delete_managed_ssh_key_in(&keys_dir, &outside).is_err());
         assert!(delete_managed_ssh_key_in(&keys_dir, Path::new(&info1.path)).unwrap());
         assert!(!Path::new(&info1.path).exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deduplicates_same_target_ssh_config_aliases_and_keeps_distinct_profiles() {
+        let base = std::env::temp_dir().join(format!("bastion-dedup-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let cfg = base.join("config");
+        fs::write(
+            &cfg,
+            r#"
+Host yan-mac yandeMac-mini 192.168.31.117
+  HostName 192.168.31.117
+  User yan
+  IdentityFile ~/.ssh/id_ed25519
+
+Host 192.168.31.30 ugreen-nas nas
+  HostName 192.168.31.30
+  User nas_admin
+  IdentityFile ~/.ssh/id_ed25519
+
+Host app-root
+  HostName 10.0.0.5
+  User root
+  IdentityFile ~/.ssh/id_ed25519
+
+Host app-deploy
+  HostName 10.0.0.5
+  User deploy
+  IdentityFile ~/.ssh/id_ed25519
+
+Host gh-personal
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/id_personal
+
+Host gh-work
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/id_work
+
+Host jump-direct
+  HostName 10.0.0.8
+  User ops
+
+Host jump-via
+  HostName 10.0.0.8
+  User ops
+  ProxyJump bastion
+
+Host yan-mac yandeMac-mini 192.168.31.117
+  ControlMaster auto
+"#,
+        )
+        .unwrap();
+
+        let raw = parse_ssh_config_file(&cfg);
+        assert_eq!(raw.len(), 12, "raw parser must keep every concrete alias");
+
+        let dedup = deduplicate_ssh_config_hosts(raw);
+        let names: Vec<&str> = dedup.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "yan-mac",
+                "ugreen-nas",
+                "app-root",
+                "app-deploy",
+                "gh-personal",
+                "gh-work",
+                "jump-direct",
+                "jump-via",
+            ]
+        );
+
+        assert_eq!(dedup[0].tags, vec!["yandeMac-mini", "192.168.31.117"]);
+        assert_eq!(dedup[1].tags, vec!["192.168.31.30", "nas"]);
+        assert!(dedup[2].tags.is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -70,9 +70,10 @@ interface HostsDashboardProps {
   onQuickConnect: (spec: string) => Promise<void>;
   onFocusQuickPending?: () => void;
   onConnectHost: (host: HostProfile, openTool?: "sftp") => Promise<void>;
+  onOpenDesktopForHost: (host: HostProfile) => Promise<void>;
   onFocusPendingHost?: (hostId: string) => void;
   onOpenLocalShell: () => Promise<void>;
-  onNewHost: (defaultTarget: "vault" | "ssh_config") => void;
+  onNewHost: (defaultTarget: "vault" | "ssh_config", defaultProtocol?: "ssh" | "rdp" | "vnc") => void;
   onEditHost: (host: HostProfile) => void;
   onRequestDeleteHost: (host: HostProfile) => void;
   onOpenRawSshConfig: () => void;
@@ -89,6 +90,7 @@ export function HostsDashboard({
   onQuickConnect,
   onFocusQuickPending,
   onConnectHost,
+  onOpenDesktopForHost,
   onFocusPendingHost,
   onOpenLocalShell,
   onNewHost,
@@ -125,14 +127,23 @@ export function HostsDashboard({
   );
 
   const navGroups = useMemo(() => {
-    const items: Array<{ label: string; count: number; kind: "all" | "vault" | "ssh_config" | "custom" }> = [
+    const desktopCount = vaultHosts.filter((h) => {
+      const p = hostProto(h);
+      return p === "rdp" || p === "vnc";
+    }).length;
+    const items: Array<{
+      label: string;
+      count: number;
+      kind: "all" | "vault" | "ssh_config" | "desktop" | "custom";
+    }> = [
       { label: "全部", count: allHosts.length, kind: "all" },
       { label: "已保存", count: vaultHosts.length, kind: "vault" },
       { label: "SSH Config", count: sshConfigHosts.length, kind: "ssh_config" },
+      { label: "远程桌面", count: desktopCount, kind: "desktop" },
     ];
     const customCounts = new Map<string, number>();
     for (const h of vaultHosts) {
-      if (h.group && h.group !== "默认" && h.group !== "SSH Config") {
+      if (h.group && h.group !== "默认" && h.group !== "SSH Config" && h.group !== "远程桌面") {
         customCounts.set(h.group, (customCounts.get(h.group) ?? 0) + 1);
       }
     }
@@ -145,18 +156,20 @@ export function HostsDashboard({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allHosts.filter((h) => {
+      const proto = hostProto(h);
       if (selectedGroup === "已保存" && h.source !== "vault") return false;
       if (selectedGroup === "SSH Config" && h.source !== "ssh_config") return false;
+      if (selectedGroup === "远程桌面" && proto !== "rdp" && proto !== "vnc") return false;
       if (
         selectedGroup !== "全部" &&
         selectedGroup !== "已保存" &&
         selectedGroup !== "SSH Config" &&
+        selectedGroup !== "远程桌面" &&
         h.group !== selectedGroup
       ) {
         return false;
       }
       if (!q) return true;
-      const proto = hostProto(h);
       return (
         h.name.toLowerCase().includes(q) ||
         h.hostname.toLowerCase().includes(q) ||
@@ -173,6 +186,7 @@ export function HostsDashboard({
   };
 
   const defaultCreateTarget = selectedGroup === "SSH Config" ? "ssh_config" : "vault";
+  const isDesktopGroup = selectedGroup === "远程桌面";
 
   return (
     <div className="hosts-layout" data-testid="hosts-dashboard">
@@ -193,6 +207,8 @@ export function HostsDashboard({
                 <span className="nav-item-label">
                   {g.kind === "ssh_config" ? (
                     <FileCode2 size={13} />
+                  ) : g.kind === "desktop" ? (
+                    <Monitor size={13} />
                   ) : g.kind === "all" ? (
                     <Layers size={13} />
                   ) : (
@@ -289,33 +305,57 @@ export function HostsDashboard({
                   编辑源码
                 </Button>
               )}
+              {!isDesktopGroup && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="new-desktop-btn"
+                  onClick={() => onNewHost("vault", "rdp")}
+                >
+                  <Monitor size={13} />
+                  远程桌面
+                </Button>
+              )}
               <Button
                 variant="primary"
                 size="sm"
                 data-testid="new-host-btn"
-                onClick={() => onNewHost(defaultCreateTarget)}
+                onClick={() => onNewHost(defaultCreateTarget, isDesktopGroup ? "rdp" : "ssh")}
               >
                 <Plus size={13} />
-                新建主机
+                {isDesktopGroup ? "新建桌面" : "新建主机"}
               </Button>
             </div>
           </div>
 
           {filtered.length === 0 ? (
             <EmptyState
-              icon={<Server size={28} />}
-              title={allHosts.length === 0 ? "暂无主机" : "无匹配主机"}
+              icon={isDesktopGroup ? <Monitor size={28} /> : <Server size={28} />}
+              title={
+                isDesktopGroup
+                  ? "暂无远程桌面"
+                  : allHosts.length === 0
+                    ? "暂无主机"
+                    : "无匹配主机"
+              }
               actions={
-                <>
-                  <Button variant="primary" onClick={() => onNewHost(defaultCreateTarget)}>
-                    <Plus size={14} />
-                    新建主机
+                isDesktopGroup ? (
+                  <Button variant="primary" onClick={() => onNewHost("vault", "rdp")}>
+                    <Monitor size={14} />
+                    新建桌面
                   </Button>
-                  <Button variant="secondary" onClick={() => void onOpenLocalShell()}>
-                    <Terminal size={14} />
-                    本地终端
-                  </Button>
-                </>
+                ) : (
+                  <>
+                    <Button variant="primary" onClick={() => onNewHost(defaultCreateTarget, "ssh")}>
+                      <Plus size={14} />
+                      新建主机
+                    </Button>
+                    <Button variant="secondary" onClick={() => void onOpenLocalShell()}>
+                      <Terminal size={14} />
+                      本地终端
+                    </Button>
+                  </>
+                )
               }
             />
           ) : (
@@ -405,23 +445,37 @@ export function HostsDashboard({
                     <div className="host-row-right">
                       <div className="host-row-tools">
                         {!isDesktop && (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            title="SFTP"
-                            aria-busy={isSftpBusy}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (isBusy) onFocusPendingHost?.(host.id);
-                              else void onConnectHost(host, "sftp");
-                            }}
-                          >
-                            {isSftpBusy ? (
-                              <Loader2 size={14} className="ui-spin" />
-                            ) : (
-                              <FolderOpen size={14} />
-                            )}
-                          </Button>
+                          <>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title="远程桌面"
+                              data-testid={`desktop-host-${host.name}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void onOpenDesktopForHost(host);
+                              }}
+                            >
+                              <Monitor size={14} />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title="SFTP"
+                              aria-busy={isSftpBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (isBusy) onFocusPendingHost?.(host.id);
+                                else void onConnectHost(host, "sftp");
+                              }}
+                            >
+                              {isSftpBusy ? (
+                                <Loader2 size={14} className="ui-spin" />
+                              ) : (
+                                <FolderOpen size={14} />
+                              )}
+                            </Button>
+                          </>
                         )}
                         <Button
                           variant="ghost"
@@ -499,20 +553,36 @@ export function HostsDashboard({
             </span>
           </button>
           {hostProto(ctxMenu.host) === "ssh" && (
-            <button
-              type="button"
-              className="ctx-menu-item"
-              onClick={() => {
-                const target = ctxMenu.host;
-                setCtxMenu(null);
-                void onConnectHost(target, "sftp");
-              }}
-            >
-              <span className="ctx-menu-label">
-                <FolderOpen size={13} />
-                <span>打开 SFTP</span>
-              </span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="ctx-menu-item"
+                onClick={() => {
+                  const target = ctxMenu.host;
+                  setCtxMenu(null);
+                  void onOpenDesktopForHost(target);
+                }}
+              >
+                <span className="ctx-menu-label">
+                  <Monitor size={13} />
+                  <span>远程桌面</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="ctx-menu-item"
+                onClick={() => {
+                  const target = ctxMenu.host;
+                  setCtxMenu(null);
+                  void onConnectHost(target, "sftp");
+                }}
+              >
+                <span className="ctx-menu-label">
+                  <FolderOpen size={13} />
+                  <span>打开 SFTP</span>
+                </span>
+              </button>
+            </>
           )}
           <div className="ctx-menu-sep" />
           <button

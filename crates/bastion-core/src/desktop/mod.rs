@@ -4,7 +4,7 @@ pub mod rdp;
 pub mod transport;
 pub mod vnc;
 
-use crate::ssh::{ConnectHooks, HostKeyPolicy, SessionSummary, TerminalExitEvent};
+use crate::ssh::{ConnectHooks, ConnectedSshSession, HostKeyPolicy, SessionSummary, TerminalExitEvent};
 use crate::{BastionError, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,8 @@ pub struct DesktopConnectRequest {
     pub domain: Option<String>,
     pub password: Option<String>,
     pub proxy_jump: Option<String>,
+    /// Optional live SSH session ID to multiplex `direct-tcpip` over without re-authenticating.
+    pub tunnel_session_id: Option<String>,
     pub width: u16,
     pub height: u16,
     pub host_key_policy: HostKeyPolicy,
@@ -122,6 +124,7 @@ impl Default for DesktopConnectRequest {
             domain: None,
             password: None,
             proxy_jump: None,
+            tunnel_session_id: None,
             width: 1440,
             height: 900,
             host_key_policy: HostKeyPolicy::Strict,
@@ -190,10 +193,22 @@ impl DesktopSessionRegistry {
 
     pub async fn connect_with_hooks(
         &self,
+        req: DesktopConnectRequest,
+        frame_tx: DesktopFrameSender,
+        exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
+        hooks: ConnectHooks,
+    ) -> Result<SessionSummary> {
+        self.connect_with_hooks_and_tunnel(req, frame_tx, exit_tx, hooks, None)
+            .await
+    }
+
+    pub async fn connect_with_hooks_and_tunnel(
+        &self,
         mut req: DesktopConnectRequest,
         frame_tx: DesktopFrameSender,
         exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
         hooks: ConnectHooks,
+        existing_tunnel: Option<Arc<ConnectedSshSession>>,
     ) -> Result<SessionSummary> {
         let proto = req.protocol.trim().to_ascii_lowercase();
         let proto = match proto.as_str() {
@@ -231,6 +246,7 @@ impl DesktopSessionRegistry {
             vnc::connect_and_spawn(
                 session_id.clone(),
                 &req,
+                existing_tunnel,
                 Arc::clone(&frame_tx),
                 input_rx,
                 exit_tx,
@@ -241,6 +257,7 @@ impl DesktopSessionRegistry {
             rdp::connect_and_spawn(
                 session_id.clone(),
                 &req,
+                existing_tunnel,
                 Arc::clone(&frame_tx),
                 input_rx,
                 exit_tx,

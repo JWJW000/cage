@@ -2880,3 +2880,29 @@ svg.lucide {
   backdrop-filter: blur(8px);
   pointer-events: none;
 }
+
+.desktop-ready-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 0 2px rgba(158, 206, 106, 0.22);
+  flex-shrink: 0;
+}
+
+.desktop-launch-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.desktop-launch-status.is-ready {
+  border-color: rgba(158, 206, 106, 0.34);
+  color: var(--text-primary);
+}

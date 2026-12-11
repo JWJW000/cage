@@ -7,7 +7,7 @@ use bastion_core::desktop::{
     FRAME_TYPE_CLIPBOARD, FRAME_TYPE_RESIZE, FRAME_TYPE_RGBA_RECT,
 };
 use bastion_core::known_hosts::HostKeyCheckResult;
-use bastion_core::ssh::{ConnectHooks, HostKeyPolicy};
+use bastion_core::ssh::{ConnectHooks, ConnectRequest, ConnectedSshSession, HostKeyPolicy};
 use bastion_core::test_server::{start_test_server, TestServerConfig};
 use bastion_core::vault::{load_vault_at, save_vault_at, validate_host, HostProfile, VaultData};
 use russh::keys::ssh_key::LineEnding;
@@ -421,7 +421,68 @@ async fn real_vnc_direct_and_ssh_tunneled_desktop_end_to_end() {
         }
     }
 
+    assert!(got_tunneled_rgba);
     reg.disconnect(&tunneled_summary.session_id).await.unwrap();
+
+    // 3. Zero-handshake reuse of an already-authenticated live SSH session (`connect_with_hooks_and_tunnel`)
+    let live_ssh = Arc::new(
+        ConnectedSshSession::connect(&ConnectRequest {
+            hostname: "127.0.0.1".into(),
+            port: ssh_srv.addr.port(),
+            username: "jumpuser".into(),
+            auth_kind: "key".into(),
+            identity_file: Some(client_key_path.to_string_lossy().to_string()),
+            host_key_policy: HostKeyPolicy::AcceptOnce,
+            known_hosts_path: Some(tmp.join("known_hosts")),
+            ..Default::default()
+        })
+        .await
+        .expect("live SSH connect failed"),
+    );
+
+    let (l_frame_tx, mut l_frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (l_exit_tx, _l_exit_rx) = mpsc::unbounded_channel();
+    let l_sender: DesktopFrameSender = Arc::new(move |bytes| l_frame_tx.send(bytes).is_ok());
+
+    let reuse_req = DesktopConnectRequest {
+        name: Some("live-tunnel-vnc".into()),
+        protocol: "vnc".into(),
+        hostname: "127.0.0.1".into(),
+        port: vnc_port,
+        username: "jumpuser".into(),
+        width: 64,
+        height: 48,
+        host_key_policy: HostKeyPolicy::AcceptOnce,
+        ..Default::default()
+    };
+
+    let reuse_summary = reg
+        .connect_with_hooks_and_tunnel(
+            reuse_req,
+            l_sender,
+            l_exit_tx,
+            ConnectHooks::default(),
+            Some(Arc::clone(&live_ssh)),
+        )
+        .await
+        .expect("live SSH session tunnel reuse failed");
+    assert_eq!(reuse_summary.kind, "vnc");
+
+    let mut got_reused_rgba = false;
+    let r_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !got_reused_rgba {
+        let frame = tokio::time::timeout_at(r_deadline, l_frame_rx.recv())
+            .await
+            .expect("timed out waiting for reused-tunnel VNC frame")
+            .expect("reused frame channel closed");
+        if frame[0] == FRAME_TYPE_RGBA_RECT {
+            assert_eq!(&frame[9..13], &fill);
+            got_reused_rgba = true;
+        }
+    }
+    reg.disconnect(&reuse_summary.session_id).await.unwrap();
+    live_ssh.disconnect().await.unwrap();
+
     ssh_srv.shutdown().await;
     vnc_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);

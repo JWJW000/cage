@@ -14,9 +14,16 @@ pub struct ServerTelemetry {
     pub load_1m: Option<String>,
     pub uptime_text: Option<String>,
     pub available: bool,
+    #[serde(default)]
+    pub desktop_protocol: Option<String>,
+    #[serde(default)]
+    pub desktop_port: Option<u16>,
+    #[serde(default)]
+    pub desktop_env_available: bool,
 }
 
-/// Zero-agent POSIX one-liner probing Linux (/proc + df) or macOS (sysctl + vm_stat + df).
+/// Zero-agent POSIX one-liner probing Linux (/proc + df) or macOS (sysctl + vm_stat + df),
+/// plus active RDP (3389) / VNC (5900-5902) listeners and local graphical desktop presence.
 /// Zero sleep: emits raw /proc/stat counters so Bastion computes delta CPU% in Rust across polls.
 const PROBE_SCRIPT: &str = r#"OS=$(uname -s 2>/dev/null || echo unknown)
 HOST=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)
@@ -36,6 +43,10 @@ if [ "$OS" = "Linux" ]; then
     read -r _ u n s i w q sq _ < /proc/stat && echo "CPU_STAT=$u $n $s $i $w $q $sq"
   fi
   df -P / 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print "DISK_PCT="$5}'
+  awk 'FNR>1 && $4=="0A"{split($2,a,":"); p=toupper(a[2]); if(p=="0D3D") rdp=3389; else if(p=="170C") vnc=5900; else if(p=="170D" && !vnc) vnc=5901; else if(p=="170E" && !vnc) vnc=5902} END{if(rdp) printf "DESKTOP_PROTO=rdp\nDESKTOP_PORT=%d\n", rdp; else if(vnc) printf "DESKTOP_PROTO=vnc\nDESKTOP_PORT=%d\n", vnc}' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+  if ls /tmp/.X11-unix/X* /run/user/*/wayland-* >/dev/null 2>&1; then
+    echo "DESKTOP_ENV=1"
+  fi
 elif [ "$OS" = "Darwin" ]; then
   sysctl -n vm.loadavg 2>/dev/null | awk '{print "LOAD="$2}'
   MEM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
@@ -46,6 +57,8 @@ elif [ "$OS" = "Darwin" ]; then
   NCPUS=$(sysctl -n hw.ncpu 2>/dev/null || echo 1)
   ps -A -o %cpu 2>/dev/null | awk -v c="$NCPUS" 'NR>1{s+=$1} END{if(c>0){v=s/c; if(v>100)v=100; printf "CPU_PCT=%.1f\n", v}}'
   df -P / 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print "DISK_PCT="$5}'
+  netstat -an -p tcp 2>/dev/null | awk '/LISTEN/{if($4 ~ /[.:]3389$/) rdp=3389; else if($4 ~ /[.:]5900$/) vnc=5900; else if($4 ~ /[.:]5901$/ && !vnc) vnc=5901} END{if(rdp) printf "DESKTOP_PROTO=rdp\nDESKTOP_PORT=%d\n", rdp; else if(vnc) printf "DESKTOP_PROTO=vnc\nDESKTOP_PORT=%d\n", vnc}'
+  echo "DESKTOP_ENV=1"
 fi
 "#;
 
@@ -119,6 +132,22 @@ fn parse_telemetry_with_delta(
             "DISK_PCT" => t.disk_used_pct = v.parse::<u8>().ok().map(|p| p.min(100)),
             "LOAD" => t.load_1m = Some(v.to_string()),
             "UPTIME_SECS" => uptime_secs = v.parse::<u64>().ok(),
+            "DESKTOP_PROTO" => {
+                let lower = v.to_ascii_lowercase();
+                if lower == "rdp" || lower == "vnc" {
+                    t.desktop_protocol = Some(lower);
+                }
+            }
+            "DESKTOP_PORT" => {
+                if let Ok(port) = v.parse::<u16>() {
+                    if port > 0 {
+                        t.desktop_port = Some(port);
+                    }
+                }
+            }
+            "DESKTOP_ENV" => {
+                t.desktop_env_available = v == "1" || v.eq_ignore_ascii_case("true");
+            }
             _ => {}
         }
     }
@@ -191,5 +220,23 @@ DISK_PCT=48
         // dt = 100, di = 50 => busy = 50 => 50.0%
         assert_eq!(t2.cpu_percent, Some(50.0));
         assert_eq!(sample2, Some((1100, 900)));
+    }
+
+    #[test]
+    fn parses_detected_remote_desktop_listener_and_gui_env() {
+        let raw = "\
+OS=Linux
+HOST=ubuntu-workstation
+MEM_TOTAL_MB=16384
+MEM_USED_MB=4096
+DESKTOP_PROTO=vnc
+DESKTOP_PORT=5900
+DESKTOP_ENV=1
+";
+        let t = parse_telemetry_output(raw, 12);
+        assert!(t.available);
+        assert_eq!(t.desktop_protocol.as_deref(), Some("vnc"));
+        assert_eq!(t.desktop_port, Some(5900));
+        assert!(t.desktop_env_available);
     }
 }

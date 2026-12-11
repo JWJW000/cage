@@ -70,10 +70,46 @@ impl AsyncWrite for DesktopStream {
     }
 }
 
+async fn open_tunneled_stream(
+    ssh_session: Arc<ConnectedSshSession>,
+    clean_host: &str,
+    port: u16,
+    hooks: &ConnectHooks,
+) -> Result<(DesktopStream, SocketAddr)> {
+    hooks.emit("tcp_connecting", Some(format!("{clean_host}:{port}")));
+    let tcpip_ch = tokio::time::timeout(
+        Duration::from_secs(15),
+        ssh_session
+            .handle
+            .channel_open_direct_tcpip(clean_host, u32::from(port), "127.0.0.1", 0),
+    )
+    .await
+    .map_err(|_| BastionError::Desktop("SSH 隧道转发通道超时".into()))?
+    .map_err(|e| BastionError::Desktop(format!("通过 SSH 隧道连接 {clean_host}:{port} 失败: {e}")))?;
+
+    let (client_end, mut bridge_end) = tokio::io::duplex(256 * 1024);
+    let mut ssh_stream = tcpip_ch.into_stream();
+    let pump_task = tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut bridge_end, &mut ssh_stream).await;
+    });
+
+    let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    Ok((
+        DesktopStream::Tunneled {
+            stream: client_end,
+            _pump: AbortOnDrop(pump_task.abort_handle()),
+            _ssh: ssh_session,
+        },
+        local_addr,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect_desktop_transport(
     host: &str,
     port: u16,
     proxy_jump: Option<&str>,
+    existing_tunnel: Option<Arc<ConnectedSshSession>>,
     default_ssh_user: &str,
     host_key_policy: HostKeyPolicy,
     known_hosts_path: Option<PathBuf>,
@@ -82,6 +118,10 @@ pub(crate) async fn connect_desktop_transport(
     let clean_host = host.trim();
     if clean_host.is_empty() {
         return Err(BastionError::InvalidInput("主机地址不能为空".into()));
+    }
+
+    if let Some(ssh_session) = existing_tunnel {
+        return open_tunneled_stream(ssh_session, clean_host, port, hooks).await;
     }
 
     if let Some(jump_spec) = proxy_jump.map(str::trim).filter(|s| !s.is_empty()) {
@@ -128,32 +168,7 @@ pub(crate) async fn connect_desktop_transport(
             ConnectedSshSession::connect_with_hooks(&jump_req, jump_hooks).await?,
         );
 
-        hooks.emit("tcp_connecting", Some(format!("{clean_host}:{port}")));
-        let tcpip_ch = tokio::time::timeout(
-            Duration::from_secs(15),
-            jump_session
-                .handle
-                .channel_open_direct_tcpip(clean_host, u32::from(port), "127.0.0.1", 0),
-        )
-        .await
-        .map_err(|_| BastionError::Desktop("SSH 隧道转发通道超时".into()))?
-        .map_err(|e| BastionError::Desktop(format!("通过 SSH 隧道连接 {clean_host}:{port} 失败: {e}")))?;
-
-        let (client_end, mut bridge_end) = tokio::io::duplex(256 * 1024);
-        let mut ssh_stream = tcpip_ch.into_stream();
-        let pump_task = tokio::spawn(async move {
-            let _ = tokio::io::copy_bidirectional(&mut bridge_end, &mut ssh_stream).await;
-        });
-
-        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        return Ok((
-            DesktopStream::Tunneled {
-                stream: client_end,
-                _pump: AbortOnDrop(pump_task.abort_handle()),
-                _ssh: jump_session,
-            },
-            local_addr,
-        ));
+        return open_tunneled_stream(jump_session, clean_host, port, hooks).await;
     }
 
     let tcp = connect_tcp_fast(clean_host, port, Duration::from_secs(12), hooks).await?;

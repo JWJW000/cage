@@ -6,6 +6,7 @@ import {
   Loader2,
   Lock,
   Minus,
+  Monitor,
   Plus,
   RefreshCw,
   Save,
@@ -320,6 +321,7 @@ type HostPropsTab = "connection" | "auth" | "advanced";
 export function HostModal({
   initial,
   defaultTarget = "vault",
+  defaultProtocol = "ssh",
   defaultUser,
   localKeys,
   existingHosts,
@@ -331,6 +333,7 @@ export function HostModal({
 }: {
   initial: HostProfile | null;
   defaultTarget?: "vault" | "ssh_config";
+  defaultProtocol?: "ssh" | "rdp" | "vnc";
   defaultUser: string;
   localKeys: LocalSshKeyInfo[];
   existingHosts: HostProfile[];
@@ -349,12 +352,15 @@ export function HostModal({
   onClose: () => void;
 }) {
   const isEditing = Boolean(initial);
-  const initialProto: "ssh" | "rdp" | "vnc" =
-    initial?.protocol?.toLowerCase() === "rdp"
+  const initialProto: "ssh" | "rdp" | "vnc" = initial
+    ? initial.protocol?.toLowerCase() === "rdp"
       ? "rdp"
-      : initial?.protocol?.toLowerCase() === "vnc"
+      : initial.protocol?.toLowerCase() === "vnc"
         ? "vnc"
-        : "ssh";
+        : "ssh"
+    : defaultTarget === "ssh_config"
+      ? "ssh"
+      : defaultProtocol;
   const initialRes =
     initial?.desktop_width && initial?.desktop_height
       ? `${initial.desktop_width}x${initial.desktop_height}`
@@ -365,12 +371,16 @@ export function HostModal({
     initial?.source === "ssh_config" ? "ssh_config" : defaultTarget,
   );
   const [name, setName] = useState(initial?.name ?? "");
-  const [group, setGroup] = useState(initial?.group ?? "默认");
+  const [group, setGroup] = useState(
+    initial?.group ?? (initialProto !== "ssh" ? "桌面主机" : "默认"),
+  );
   const [hostname, setHostname] = useState(initial?.hostname ?? "");
   const [port, setPort] = useState(
     String(initial?.port ?? (initialProto === "rdp" ? 3389 : initialProto === "vnc" ? 5900 : 22)),
   );
-  const [username, setUsername] = useState(initial?.username ?? defaultUser);
+  const [username, setUsername] = useState(
+    initial?.username ?? (initialProto === "rdp" ? "Administrator" : defaultUser),
+  );
   const [domain, setDomain] = useState(initial?.domain ?? "");
   const [resolution, setResolution] = useState(initialRes);
   const [authKind, setAuthKind] = useState(initial?.auth_kind ?? "auto");
@@ -886,6 +896,202 @@ export function HostModal({
           )}
         </div>
       </div>
+    </Dialog>
+  );
+}
+
+export function DesktopLaunchModal({
+  sourceLabel,
+  sourceHostname,
+  sourceUsername,
+  tunnelJumpName,
+  detectedProtocol,
+  detectedPort,
+  desktopEnvAvailable,
+  onSubmit,
+  onClose,
+}: {
+  sourceLabel: string;
+  sourceHostname: string;
+  sourceUsername: string;
+  tunnelJumpName: string;
+  detectedProtocol?: "rdp" | "vnc" | null;
+  detectedPort?: number | null;
+  desktopEnvAvailable?: boolean;
+  onSubmit: (payload: {
+    protocol: "rdp" | "vnc";
+    port: number;
+    useSshTunnel: boolean;
+    username: string;
+    password: string;
+    saveProfile: boolean;
+  }) => Promise<void>;
+  onClose: () => void;
+}) {
+  const initProto: "rdp" | "vnc" = detectedProtocol === "vnc" ? "vnc" : "rdp";
+  const [protocol, setProtocol] = useState<"rdp" | "vnc">(initProto);
+  const [port, setPort] = useState(
+    String(detectedPort || (initProto === "vnc" ? 5900 : 3389)),
+  );
+  const [useSshTunnel, setUseSshTunnel] = useState(true);
+  const [username, setUsername] = useState(sourceUsername);
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState<null | "connect" | "save">(null);
+
+  const handleProtoSwitch = (next: "rdp" | "vnc") => {
+    const trimmed = port.trim();
+    if (!trimmed || trimmed === "3389" || trimmed === "5900") {
+      setPort(next === "vnc" ? "5900" : "3389");
+    }
+    setProtocol(next);
+  };
+
+  const canConnect = submitting === null && (protocol === "vnc" || Boolean(username.trim()));
+
+  const run = async (saveProfile: boolean) => {
+    if (!canConnect) return;
+    setSubmitting(saveProfile ? "save" : "connect");
+    const parsedPort = Number.parseInt(port, 10);
+    const effectivePort = Number.isNaN(parsedPort)
+      ? protocol === "vnc"
+        ? 5900
+        : 3389
+      : Math.max(1, Math.min(65535, parsedPort));
+    try {
+      await onSubmit({
+        protocol,
+        port: effectivePort,
+        useSshTunnel,
+        username: username.trim(),
+        password,
+        saveProfile,
+      });
+    } finally {
+      setSubmitting(null);
+    }
+  };
+
+  return (
+    <Dialog
+      size="sm"
+      onClose={onClose}
+      icon={<Monitor size={14} style={{ color: "var(--accent)" }} />}
+      title={`远程桌面 · ${sourceLabel}`}
+      testId="desktop-launch-modal"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            variant="secondary"
+            data-testid="desktop-launch-save-btn"
+            disabled={!canConnect}
+            onClick={() => void run(true)}
+          >
+            {submitting === "save" ? (
+              <>
+                <Loader2 size={13} className="ui-spin" />
+                保存中
+              </>
+            ) : (
+              "保存并连接"
+            )}
+          </Button>
+          <Button
+            variant="primary"
+            data-testid="desktop-launch-connect-btn"
+            disabled={!canConnect}
+            onClick={() => void run(false)}
+          >
+            {submitting === "connect" ? (
+              <>
+                <Loader2 size={13} className="ui-spin" />
+                连接中
+              </>
+            ) : (
+              "连接"
+            )}
+          </Button>
+        </>
+      }
+    >
+      {detectedProtocol && detectedPort ? (
+        <div className="desktop-launch-status is-ready mono" data-testid="desktop-launch-status">
+          <span className="desktop-ready-dot" />
+          <span>
+            已检测到 {detectedProtocol.toUpperCase()} · {detectedPort}
+          </span>
+        </div>
+      ) : desktopEnvAvailable ? (
+        <div className="desktop-launch-status mono" data-testid="desktop-launch-status">
+          <span>未检测到 3389 / 5900 桌面监听</span>
+        </div>
+      ) : null}
+
+      <Field label="协议">
+        <SegmentedControl
+          fullWidth
+          testId="desktop-launch-protocol"
+          value={protocol}
+          onChange={handleProtoSwitch}
+          options={[
+            { value: "rdp", label: "RDP" },
+            { value: "vnc", label: "VNC" },
+          ]}
+        />
+      </Field>
+
+      <div className="host-port-grid">
+        <Field label="目标地址">
+          <TextInput
+            mono
+            disabled
+            value={useSshTunnel ? `127.0.0.1 · ↳ ${tunnelJumpName}` : sourceHostname}
+          />
+        </Field>
+        <Field label="端口">
+          <TextInput
+            mono
+            data-testid="desktop-launch-port"
+            value={port}
+            onChange={(e) => setPort(e.target.value)}
+          />
+        </Field>
+      </div>
+
+      <div className="switch-row">
+        <span>通过 SSH 隧道连接</span>
+        <Switch
+          checked={useSshTunnel}
+          onChange={setUseSshTunnel}
+          ariaLabel="通过 SSH 隧道连接"
+          testId="desktop-launch-tunnel-switch"
+        />
+      </div>
+
+      <Field label="用户名">
+        <TextInput
+          mono
+          data-testid="desktop-launch-username"
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          placeholder={protocol === "vnc" ? "可选" : "Administrator"}
+        />
+      </Field>
+
+      <Field label="密码">
+        <PasswordInput
+          autoFocus
+          data-testid="desktop-launch-password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          placeholder={protocol === "vnc" ? "无密码可留空" : ""}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void run(false);
+          }}
+        />
+      </Field>
     </Dialog>
   );
 }

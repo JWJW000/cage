@@ -11,6 +11,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Monitor,
   Plus,
   Radio,
   RotateCw,
@@ -49,6 +50,7 @@ import {
 import { HostsDashboard } from "./components/HostsDashboard";
 import {
   AuthPromptModal,
+  DesktopLaunchModal,
   HostKeyModal,
   HostModal,
   QuickConnectModal,
@@ -299,7 +301,18 @@ export function App() {
 
   const [hostModalOpen, setHostModalOpen] = useState(false);
   const [hostModalTarget, setHostModalTarget] = useState<"vault" | "ssh_config">("vault");
+  const [hostModalProtocol, setHostModalProtocol] = useState<"ssh" | "rdp" | "vnc">("ssh");
   const [editingHost, setEditingHost] = useState<HostProfile | null>(null);
+  const [desktopLaunch, setDesktopLaunch] = useState<{
+    sourceLabel: string;
+    sourceHostname: string;
+    sourceUsername: string;
+    tunnelJumpName: string;
+    tunnelSessionId?: string | null;
+    detectedProtocol?: "rdp" | "vnc" | null;
+    detectedPort?: number | null;
+    desktopEnvAvailable?: boolean;
+  } | null>(null);
   const [deletingHost, setDeletingHost] = useState<HostProfile | null>(null);
   const [rawSshConfigOpen, setRawSshConfigOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -1075,6 +1088,14 @@ export function App() {
         const est = estimateDesktopSize();
         const width = host.desktop_width || est.width;
         const height = host.desktop_height || est.height;
+        const matchingLiveSsh = host.proxy_jump
+          ? sessions.find(
+              (s) =>
+                s.kind === "ssh" &&
+                !exitedIds.has(s.session_id) &&
+                (s.label === host.proxy_jump || s.hostname === host.proxy_jump),
+            )
+          : undefined;
         const desktopReq: DesktopConnectRequest = {
           host_id: host.source === "vault" ? host.id : null,
           name: host.name,
@@ -1085,6 +1106,7 @@ export function App() {
           domain: host.domain ?? null,
           password: transientPassword || null,
           proxy_jump: host.proxy_jump ?? null,
+          tunnel_session_id: matchingLiveSsh?.session_id ?? null,
           width,
           height,
           host_key_policy: policy,
@@ -1133,7 +1155,122 @@ export function App() {
       }
       await executeConnect(req, openTool, false, undefined, host.id);
     },
-    [boot?.settings, executeConnect, executeDesktopConnect, rightTool],
+    [boot?.settings, executeConnect, executeDesktopConnect, exitedIds, rightTool, sessions],
+  );
+
+  const findLinkedDesktopHost = useCallback(
+    (label: string, hostname: string): HostProfile | null => {
+      return (
+        (boot?.vault_hosts ?? []).find((h) => {
+          const p = (h.protocol || "ssh").toLowerCase();
+          if (p !== "rdp" && p !== "vnc") return false;
+          return h.proxy_jump === label || h.hostname === hostname;
+        }) ?? null
+      );
+    },
+    [boot?.vault_hosts],
+  );
+
+  const handleOpenDesktopFromSshSession = useCallback(
+    async (session: SessionSummary) => {
+      const linked = findLinkedDesktopHost(session.label, session.hostname);
+      if (linked) {
+        await handleConnectHost(linked);
+        return;
+      }
+      const tel = telemetryBySession[session.session_id];
+      const allKnownHosts = [
+        ...(boot?.vault_hosts ?? []),
+        ...(boot?.ssh_config_hosts ?? []),
+      ];
+      const hasAlias = allKnownHosts.some((h) => h.name === session.label);
+      const jumpSpec = hasAlias
+        ? session.label
+        : `${session.username}@${session.hostname}:${session.port || 22}`;
+
+      if (tel?.desktop_protocol && tel.desktop_port) {
+        const proto = tel.desktop_protocol.toLowerCase() === "vnc" ? "vnc" : "rdp";
+        const est = estimateDesktopSize();
+        const policy: HostKeyPolicy =
+          boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
+        const desktopReq: DesktopConnectRequest = {
+          name: `${session.label} · 桌面`,
+          protocol: proto,
+          hostname: "127.0.0.1",
+          port: tel.desktop_port,
+          username: session.username,
+          proxy_jump: jumpSpec,
+          tunnel_session_id: session.session_id,
+          width: est.width,
+          height: est.height,
+          host_key_policy: policy,
+        };
+        await executeDesktopConnect(
+          desktopReq,
+          false,
+          undefined,
+          `session-desktop:${session.session_id}:${proto}:${tel.desktop_port}`,
+        );
+        return;
+      }
+
+      setDesktopLaunch({
+        sourceLabel: session.label,
+        sourceHostname: session.hostname,
+        sourceUsername: session.username,
+        tunnelJumpName: jumpSpec,
+        tunnelSessionId: session.session_id,
+        detectedProtocol: null,
+        detectedPort: null,
+        desktopEnvAvailable: Boolean(tel?.desktop_env_available),
+      });
+    },
+    [
+      boot?.settings.strict_host_key,
+      boot?.ssh_config_hosts,
+      boot?.vault_hosts,
+      executeDesktopConnect,
+      findLinkedDesktopHost,
+      handleConnectHost,
+      telemetryBySession,
+    ],
+  );
+
+  const handleOpenDesktopForHost = useCallback(
+    async (host: HostProfile) => {
+      const linked = findLinkedDesktopHost(host.name, host.hostname);
+      if (linked) {
+        await handleConnectHost(linked);
+        return;
+      }
+      const liveSsh = sessions.find(
+        (s) =>
+          s.kind === "ssh" &&
+          !exitedIds.has(s.session_id) &&
+          (s.host_id === host.id || s.label === host.name),
+      );
+      if (liveSsh) {
+        await handleOpenDesktopFromSshSession(liveSsh);
+        return;
+      }
+      setDesktopLaunch({
+        sourceLabel: host.name,
+        sourceHostname: host.hostname,
+        sourceUsername: host.username,
+        tunnelJumpName: host.name,
+        tunnelSessionId: null,
+        detectedProtocol: null,
+        detectedPort: null,
+        desktopEnvAvailable: false,
+      });
+    },
+    [
+      exitedIds,
+      findLinkedDesktopHost,
+      handleConnectHost,
+      handleOpenDesktopFromSshSession,
+      sessions,
+    ],
   );
 
   const handleQuickConnect = useCallback(
@@ -1521,7 +1658,7 @@ export function App() {
       settingsOpen ||
       paletteOpen ||
       rawSshConfigOpen ||
-      Boolean(deletingHost || hostKeyFlow || authFlow);
+      Boolean(desktopLaunch || deletingHost || hostKeyFlow || authFlow);
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (!(ev.metaKey || ev.ctrlKey) || ev.altKey) return;
@@ -1588,6 +1725,7 @@ export function App() {
     authFlow,
     boot?.settings,
     deletingHost,
+    desktopLaunch,
     focusActiveTerminal,
     handleCancelPendingConnect,
     handleCloseSession,
@@ -1747,6 +1885,14 @@ export function App() {
   };
 
   const currentTelemetry = activeSession ? telemetryBySession[activeSession.session_id] : null;
+  const activeSshLinkedDesktop = useMemo(() => {
+    if (!activeSession || activeSession.kind !== "ssh") return null;
+    return findLinkedDesktopHost(activeSession.label, activeSession.hostname);
+  }, [activeSession, findLinkedDesktopHost]);
+  const activeSshDesktopReady = Boolean(
+    activeSshLinkedDesktop ||
+      (currentTelemetry?.desktop_protocol && currentTelemetry?.desktop_port),
+  );
   const sessionTunnelCount = activeSession
     ? activeTunnels.filter((t) => t.session_id === activeSession.session_id).length
     : 0;
@@ -1900,16 +2046,25 @@ export function App() {
             onQuickConnect={handleQuickConnect}
             onFocusQuickPending={focusQuickPending}
             onConnectHost={handleConnectHost}
+            onOpenDesktopForHost={handleOpenDesktopForHost}
             onFocusPendingHost={focusPendingHost}
             onOpenLocalShell={handleOpenLocalShell}
-            onNewHost={(defaultTarget) => {
+            onNewHost={(defaultTarget, defaultProtocol = "ssh") => {
               setEditingHost(null);
               setHostModalTarget(defaultTarget);
+              setHostModalProtocol(defaultProtocol);
               setHostModalOpen(true);
             }}
             onEditHost={(h) => {
               setEditingHost(h);
               setHostModalTarget(h.source === "ssh_config" ? "ssh_config" : "vault");
+              setHostModalProtocol(
+                h.protocol?.toLowerCase() === "rdp"
+                  ? "rdp"
+                  : h.protocol?.toLowerCase() === "vnc"
+                    ? "vnc"
+                    : "ssh",
+              );
               setHostModalOpen(true);
             }}
             onRequestDeleteHost={(h) => setDeletingHost(h)}
@@ -2276,6 +2431,29 @@ export function App() {
                       <div className="toolbar-drawer-group">
                         {activeSession.kind === "ssh" && (
                           <>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              data-testid="toggle-desktop-btn"
+                              title={
+                                currentTelemetry?.desktop_protocol && currentTelemetry?.desktop_port
+                                  ? `打开远程桌面 · ${currentTelemetry.desktop_protocol.toUpperCase()} :${currentTelemetry.desktop_port}`
+                                  : activeSshLinkedDesktop
+                                    ? `打开远程桌面 · ${activeSshLinkedDesktop.name}`
+                                    : "打开远程桌面"
+                              }
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => void handleOpenDesktopFromSshSession(activeSession)}
+                            >
+                              <Monitor size={13} />
+                              桌面
+                              {activeSshDesktopReady && (
+                                <span
+                                  className="desktop-ready-dot"
+                                  data-testid="desktop-ready-dot"
+                                />
+                              )}
+                            </Button>
                             <Button
                               variant="ghost"
                               size="sm"
@@ -2717,6 +2895,7 @@ export function App() {
         <HostModal
           initial={editingHost}
           defaultTarget={hostModalTarget}
+          defaultProtocol={hostModalProtocol}
           defaultUser={boot?.default_user ?? "root"}
           localKeys={boot?.local_keys ?? []}
           existingHosts={allHosts}
@@ -2764,6 +2943,78 @@ export function App() {
             await handleConnectHost(host, undefined, transientPassword, transientPassphrase);
           }}
           onClose={() => setHostModalOpen(false)}
+        />
+      )}
+
+      {desktopLaunch && (
+        <DesktopLaunchModal
+          sourceLabel={desktopLaunch.sourceLabel}
+          sourceHostname={desktopLaunch.sourceHostname}
+          sourceUsername={desktopLaunch.sourceUsername}
+          tunnelJumpName={desktopLaunch.tunnelJumpName}
+          detectedProtocol={desktopLaunch.detectedProtocol}
+          detectedPort={desktopLaunch.detectedPort}
+          desktopEnvAvailable={desktopLaunch.desktopEnvAvailable}
+          onSubmit={async (payload) => {
+            const ctx = desktopLaunch;
+            setDesktopLaunch(null);
+            const est = estimateDesktopSize();
+            const policy: HostKeyPolicy =
+              boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
+            const targetHost = payload.useSshTunnel ? "127.0.0.1" : ctx.sourceHostname;
+            const proxyJump = payload.useSshTunnel ? ctx.tunnelJumpName : null;
+
+            let savedHostId: string | null = null;
+            if (payload.saveProfile) {
+              const profile: HostProfile = {
+                id: `host-${Date.now()}`,
+                name: `${ctx.sourceLabel} · 桌面`,
+                protocol: payload.protocol,
+                hostname: targetHost,
+                port: payload.port,
+                username: payload.username,
+                auth_kind: "password",
+                identity_file: null,
+                proxy_jump: proxyJump,
+                group: "桌面主机",
+                tags: [],
+                color: payload.protocol === "rdp" ? "blue" : "amber",
+                startup_command: null,
+                keepalive_secs: 20,
+                forward_agent: false,
+                source: "vault",
+                config_file: null,
+                last_connected_at: null,
+                has_saved_password: Boolean(payload.password),
+              };
+              const saved = await upsertHost(profile, payload.password || null, false);
+              savedHostId = saved.id;
+              await refreshBootstrap();
+            }
+
+            const desktopReq: DesktopConnectRequest = {
+              host_id: savedHostId,
+              name: `${ctx.sourceLabel} · 桌面`,
+              protocol: payload.protocol,
+              hostname: targetHost,
+              port: payload.port,
+              username: payload.username,
+              password: payload.password || null,
+              proxy_jump: proxyJump,
+              tunnel_session_id: payload.useSshTunnel ? ctx.tunnelSessionId ?? null : null,
+              width: est.width,
+              height: est.height,
+              host_key_policy: policy,
+            };
+            await executeDesktopConnect(
+              desktopReq,
+              Boolean(savedHostId && payload.password),
+              undefined,
+              savedHostId ??
+                `launch-desktop:${ctx.sourceLabel}:${payload.protocol}:${payload.port}`,
+            );
+          }}
+          onClose={() => setDesktopLaunch(null)}
         />
       )}
 

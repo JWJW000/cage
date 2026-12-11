@@ -6,7 +6,7 @@ use super::{
     DesktopInputEvent,
 };
 use crate::known_hosts::HostKeyCheckResult;
-use crate::ssh::{ConnectHooks, HostKeyPolicy, TerminalExitEvent};
+use crate::ssh::{ConnectHooks, ConnectedSshSession, HostKeyPolicy, TerminalExitEvent};
 use crate::{BastionError, Result};
 use ironrdp::connector::{
     self, BitmapConfig, ClientConnector, Credentials, DesktopSize, ServerName,
@@ -137,6 +137,7 @@ fn map_connector_error(err: connector::ConnectorError) -> BastionError {
 pub async fn connect_and_spawn(
     session_id: String,
     req: &DesktopConnectRequest,
+    existing_tunnel: Option<Arc<ConnectedSshSession>>,
     frame_tx: DesktopFrameSender,
     mut input_rx: mpsc::UnboundedReceiver<DesktopInputEvent>,
     exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
@@ -149,6 +150,7 @@ pub async fn connect_and_spawn(
         &req.hostname,
         req.port,
         req.proxy_jump.as_deref(),
+        existing_tunnel,
         &default_ssh_user,
         req.host_key_policy,
         req.known_hosts_path.clone(),

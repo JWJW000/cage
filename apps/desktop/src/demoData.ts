@@ -852,6 +852,7 @@ export class DemoBackend {
 
   pollTelemetry(sessionId: string): ServerTelemetry {
     const sess = this.sessions.get(sessionId);
+    const hasLiveDesktop = sess?.label === "prod-api-01";
     return {
       rtt_ms: 16 + Math.floor(Math.random() * 6),
       os_name: "Linux",
@@ -863,6 +864,9 @@ export class DemoBackend {
       load_1m: "0.42",
       uptime_text: "14d 3h",
       available: true,
+      desktop_protocol: hasLiveDesktop ? "vnc" : null,
+      desktop_port: hasLiveDesktop ? 5900 : null,
+      desktop_env_available: true,
     };
   }
 

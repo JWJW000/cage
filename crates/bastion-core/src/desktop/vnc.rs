@@ -4,8 +4,9 @@ use super::{
     encode_clipboard_frame, encode_copy_rect_frame, encode_jpeg_rect_frame, encode_resize_frame,
     encode_rgba_rect_frame, DesktopConnectRequest, DesktopFrameSender, DesktopInputEvent,
 };
-use crate::ssh::{ConnectHooks, TerminalExitEvent};
+use crate::ssh::{ConnectHooks, ConnectedSshSession, TerminalExitEvent};
 use crate::{BastionError, Result};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use vnc::{
@@ -26,6 +27,7 @@ fn vnc_button_bit(button: u8) -> u8 {
 pub async fn connect_and_spawn(
     session_id: String,
     req: &DesktopConnectRequest,
+    existing_tunnel: Option<Arc<ConnectedSshSession>>,
     frame_tx: DesktopFrameSender,
     mut input_rx: mpsc::UnboundedReceiver<DesktopInputEvent>,
     exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
@@ -36,6 +38,7 @@ pub async fn connect_and_spawn(
         &req.hostname,
         req.port,
         req.proxy_jump.as_deref(),
+        existing_tunnel,
         &default_user,
         req.host_key_policy,
         req.known_hosts_path.clone(),

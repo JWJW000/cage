@@ -329,7 +329,10 @@ class TestBastionDesktopUi(unittest.TestCase):
         try:
             page.get_by_test_id("hosts-dashboard").wait_for(state="visible", timeout=5000)
 
-            # 1. Verify demo RDP & VNC hosts appear with clean protocol badges and no SFTP button
+            # 1. Verify sidebar 远程桌面 filter, header 远程桌面 shortcut, and demo RDP/VNC cards
+            page.get_by_test_id("sidebar-group-远程桌面").wait_for(state="visible")
+            page.get_by_test_id("new-desktop-btn").wait_for(state="visible")
+            page.get_by_test_id("sidebar-group-远程桌面").click()
             win_card = page.get_by_test_id("host-card-win-build-01")
             vnc_card = page.get_by_test_id("host-card-lab-ubuntu-gui")
             win_card.wait_for(state="visible")
@@ -338,13 +341,12 @@ class TestBastionDesktopUi(unittest.TestCase):
             self.assertIn("VNC", vnc_card.inner_text())
             self.assertEqual(win_card.locator('button[title="SFTP"]').count(), 0)
             self.assertEqual(vnc_card.locator('button[title="SFTP"]').count(), 0)
+            page.get_by_test_id("sidebar-group-全部").click()
 
-            # 2. Create a new RDP host via HostModal: protocol switcher updates port -> 3389,
-            #    shows Domain in Auth tab and Resolution in Advanced tab, with zero parenthetical labels
-            page.get_by_test_id("new-host-btn").click()
+            # 1b. Clicking header 远程桌面 opens HostModal pre-set to RDP (port 3389)
+            page.get_by_test_id("new-desktop-btn").click()
             modal = page.get_by_test_id("host-modal")
             modal.wait_for(state="visible")
-            modal.get_by_test_id("host-protocol-segment").get_by_role("tab", name="RDP").click()
             self.assertEqual(modal.get_by_test_id("host-input-port").input_value(), "3389")
             modal.get_by_test_id("host-input-name").fill("win-gpu-dev")
             modal.get_by_test_id("host-input-hostname").fill("10.24.9.10")
@@ -370,9 +372,41 @@ class TestBastionDesktopUi(unittest.TestCase):
             modal.get_by_test_id("host-save-btn").click()
             page.get_by_test_id("host-card-win-gpu-dev").wait_for(state="visible")
 
+            # 2. SSH host row Desktop hover action opens Quick Desktop Launch modal pre-wired with SSH tunnel
+            gpu_card = page.get_by_test_id("host-card-gpu-train-a100")
+            gpu_card.hover()
+            page.get_by_test_id("desktop-host-gpu-train-a100").click()
+            launch_modal = page.get_by_test_id("desktop-launch-modal")
+            launch_modal.wait_for(state="visible")
+            self.assertEqual(
+                launch_modal.get_by_test_id("desktop-launch-tunnel-switch").get_attribute("aria-checked"),
+                "true",
+            )
+            page.wait_for_timeout(160)
+            self._snap(page, "07b_desktop_launch_modal_dark")
+            bad_launch_copy = page.evaluate("""() => {
+                const els = Array.from(document.querySelectorAll('button, label, h1, h2, h3, .ui-drawer-title'));
+                return els
+                  .map(e => (e.textContent || '').trim())
+                  .filter(t => /[（(][^）)]{2,}[）)]/.test(t));
+            }""")
+            self.assertEqual(bad_launch_copy, [], f"Found parenthetical UI copy in launch modal: {bad_launch_copy}")
+            page.keyboard.press("Escape")
+            launch_modal.wait_for(state="detached")
+
+            # 2b. Connected SSH session with detected active desktop shows live ready dot & 1-click launches desktop!
+            page.get_by_test_id("host-card-prod-api-01").get_by_role("button", name="连接").click()
+            page.get_by_test_id("telemetry-bar").wait_for(state="visible", timeout=5000)
+            page.get_by_test_id("toggle-desktop-btn").wait_for(state="visible")
+            page.get_by_test_id("desktop-ready-dot").wait_for(state="visible", timeout=3000)
+            self._snap(page, "07c_ssh_toolbar_desktop_ready_dark")
+            page.get_by_test_id("toggle-desktop-btn").click()
+            page.locator("canvas.desktop-canvas:visible").first.wait_for(state="visible", timeout=5000)
+            page.get_by_test_id("tab-hosts").click()
+
             # 3. Connect to demo Windows RDP host -> binary RGBA canvas renders & reacts to input
             win_card.get_by_role("button", name="连接").click()
-            canvas = page.locator("canvas.desktop-canvas").first
+            canvas = page.locator("canvas.desktop-canvas:visible").first
             canvas.wait_for(state="visible", timeout=5000)
             page.wait_for_timeout(200)
 
@@ -380,7 +414,8 @@ class TestBastionDesktopUi(unittest.TestCase):
             self.assertIn("1280×800", meta_text)
 
             before_img = page.evaluate("""() => {
-                const c = document.querySelector('canvas.desktop-canvas');
+                const canvases = Array.from(document.querySelectorAll('canvas.desktop-canvas'));
+                const c = canvases.find(el => el.offsetParent !== null) || canvases[canvases.length - 1];
                 if (!c) return { w: 0, h: 0, nonZero: 0, hash: '' };
                 const ctx = c.getContext('2d');
                 const data = ctx.getImageData(0, 0, c.width, c.height).data;
@@ -399,7 +434,11 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("desktop-cad-btn").click()
             page.wait_for_timeout(160)
 
-            after_hash = page.evaluate("() => document.querySelector('canvas.desktop-canvas').toDataURL('image/png')")
+            after_hash = page.evaluate("""() => {
+                const canvases = Array.from(document.querySelectorAll('canvas.desktop-canvas'));
+                const c = canvases.find(el => el.offsetParent !== null) || canvases[canvases.length - 1];
+                return c.toDataURL('image/png');
+            }""")
             self.assertNotEqual(before_img["hash"], after_hash, "RDP canvas did not update after input")
             self._snap(page, "08_rdp_desktop_dark")
 

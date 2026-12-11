@@ -453,11 +453,22 @@ pub async fn connect_desktop(
             .is_ok()
     });
 
+    let existing_tunnel = if let Some(tid) = req
+        .tunnel_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state.ssh.get(tid).await.ok().map(|e| Arc::clone(&e.session))
+    } else {
+        None
+    };
+
     let desktop_reg = Arc::clone(&state.desktop);
     let exit_tx = state.exit_tx.clone();
     let task = tokio::spawn(async move {
         desktop_reg
-            .connect_with_hooks(req, frame_tx, exit_tx, hooks)
+            .connect_with_hooks_and_tunnel(req, frame_tx, exit_tx, hooks, existing_tunnel)
             .await
     });
 

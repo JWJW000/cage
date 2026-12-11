@@ -165,6 +165,7 @@ export interface DesktopConnectRequest {
   domain?: string | null;
   password?: string | null;
   proxy_jump?: string | null;
+  tunnel_session_id?: string | null;
   width: number;
   height: number;
   host_key_policy: HostKeyPolicy;
@@ -249,6 +250,9 @@ export interface ServerTelemetry {
   load_1m?: string | null;
   uptime_text?: string | null;
   available: boolean;
+  desktop_protocol?: "rdp" | "vnc" | string | null;
+  desktop_port?: number | null;
+  desktop_env_available?: boolean;
 }
 
 export type ConnectPhase =

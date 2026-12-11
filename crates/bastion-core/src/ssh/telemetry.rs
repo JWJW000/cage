@@ -62,15 +62,97 @@ elif [ "$OS" = "Darwin" ]; then
 fi
 "#;
 
+/// Lightweight Windows fallback probe (works under cmd.exe and PowerShell)
+/// to detect active RDP (3389) / VNC (5900-5902) listeners when the POSIX probe fails.
+const WINDOWS_PROBE_SCRIPT: &str =
+    r#"cmd /c "echo OS=Windows& echo HOST=%COMPUTERNAME%& netstat -ano -p tcp | findstr LISTENING""#;
+
 pub async fn poll_server_telemetry(session: &ConnectedSshSession) -> Result<ServerTelemetry> {
-    let (_code, stdout, _stderr, rtt_ms) = session.exec_command_with_rtt(PROBE_SCRIPT, 5).await?;
-    let mut prev = session.prev_cpu_sample.lock().ok();
-    let prev_val = prev.as_deref().copied().flatten();
-    let (telemetry, next_sample) = parse_telemetry_with_delta(&stdout, rtt_ms, prev_val);
-    if let (Some(slot), Some(sample)) = (prev.as_deref_mut(), next_sample) {
-        *slot = Some(sample);
+    use std::sync::atomic::Ordering;
+
+    if session.is_windows_remote.load(Ordering::Relaxed) {
+        let (_code, stdout, _stderr, rtt_ms) =
+            session.exec_command_with_rtt(WINDOWS_PROBE_SCRIPT, 5).await?;
+        return Ok(parse_windows_probe_output(&stdout, rtt_ms));
     }
+
+    let (_code, stdout, _stderr, rtt_ms) = session.exec_command_with_rtt(PROBE_SCRIPT, 5).await?;
+    let telemetry = {
+        let mut prev = session.prev_cpu_sample.lock().ok();
+        let prev_val = prev.as_deref().copied().flatten();
+        let (telemetry, next_sample) = parse_telemetry_with_delta(&stdout, rtt_ms, prev_val);
+        if let (Some(slot), Some(sample)) = (prev.as_deref_mut(), next_sample) {
+            *slot = Some(sample);
+        }
+        telemetry
+    };
+
+    if telemetry.os_name.is_empty() && !telemetry.available {
+        if let Ok((_wcode, wout, _werr, wrtt)) =
+            session.exec_command_with_rtt(WINDOWS_PROBE_SCRIPT, 5).await
+        {
+            let win = parse_windows_probe_output(&wout, wrtt);
+            if !win.os_name.is_empty() || win.desktop_protocol.is_some() {
+                session.is_windows_remote.store(true, Ordering::Relaxed);
+                return Ok(win);
+            }
+        }
+    }
+
     Ok(telemetry)
+}
+
+pub fn parse_windows_probe_output(stdout: &str, rtt_ms: u64) -> ServerTelemetry {
+    let mut t = ServerTelemetry {
+        rtt_ms,
+        ..Default::default()
+    };
+    let mut rdp_port: Option<u16> = None;
+    let mut vnc_port: Option<u16> = None;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim();
+            if !v.is_empty() {
+                match k.trim() {
+                    "OS" => t.os_name = v.to_string(),
+                    "HOST" => t.hostname = v.to_string(),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if !line.to_ascii_uppercase().contains("LISTENING") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 || !cols[0].eq_ignore_ascii_case("TCP") {
+            continue;
+        }
+        if let Some(port_str) = cols[1].rsplit(':').next() {
+            if let Ok(port) = port_str.parse::<u16>() {
+                match port {
+                    3389 => rdp_port = Some(3389),
+                    5900 => vnc_port = Some(5900),
+                    5901 | 5902 if vnc_port.is_none() => vnc_port = Some(port),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(port) = rdp_port {
+        t.desktop_protocol = Some("rdp".into());
+        t.desktop_port = Some(port);
+    } else if let Some(port) = vnc_port {
+        t.desktop_protocol = Some("vnc".into());
+        t.desktop_port = Some(port);
+    }
+    if t.os_name.eq_ignore_ascii_case("Windows") {
+        t.desktop_env_available = true;
+    }
+    t
 }
 
 pub fn parse_telemetry_output(stdout: &str, rtt_ms: u64) -> ServerTelemetry {
@@ -237,6 +319,24 @@ DESKTOP_ENV=1
         assert!(t.available);
         assert_eq!(t.desktop_protocol.as_deref(), Some("vnc"));
         assert_eq!(t.desktop_port, Some(5900));
+        assert!(t.desktop_env_available);
+    }
+
+    #[test]
+    fn parses_windows_netstat_rdp_listener() {
+        let raw = "\
+OS=Windows\r
+HOST=DESKTOP-TULU199\r
+  TCP    0.0.0.0:22             0.0.0.0:0              LISTENING       3672\r
+  TCP    0.0.0.0:3389           0.0.0.0:0              LISTENING       1968\r
+  TCP    [::]:3389              [::]:0                 LISTENING       1968\r
+";
+        let t = parse_windows_probe_output(raw, 28);
+        assert_eq!(t.os_name, "Windows");
+        assert_eq!(t.hostname, "DESKTOP-TULU199");
+        assert_eq!(t.rtt_ms, 28);
+        assert_eq!(t.desktop_protocol.as_deref(), Some("rdp"));
+        assert_eq!(t.desktop_port, Some(3389));
         assert!(t.desktop_env_available);
     }
 }

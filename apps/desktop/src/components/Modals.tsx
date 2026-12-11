@@ -905,6 +905,7 @@ export function DesktopLaunchModal({
   sourceHostname,
   sourceUsername,
   tunnelJumpName,
+  defaultProtocol,
   detectedProtocol,
   detectedPort,
   desktopEnvAvailable,
@@ -915,6 +916,7 @@ export function DesktopLaunchModal({
   sourceHostname: string;
   sourceUsername: string;
   tunnelJumpName: string;
+  defaultProtocol?: "rdp" | "vnc";
   detectedProtocol?: "rdp" | "vnc" | null;
   detectedPort?: number | null;
   desktopEnvAvailable?: boolean;
@@ -928,7 +930,14 @@ export function DesktopLaunchModal({
   }) => Promise<void>;
   onClose: () => void;
 }) {
-  const initProto: "rdp" | "vnc" = detectedProtocol === "vnc" ? "vnc" : "rdp";
+  const initProto: "rdp" | "vnc" =
+    detectedProtocol === "vnc"
+      ? "vnc"
+      : detectedProtocol === "rdp"
+        ? "rdp"
+        : defaultProtocol === "vnc"
+          ? "vnc"
+          : "rdp";
   const [protocol, setProtocol] = useState<"rdp" | "vnc">(initProto);
   const [port, setPort] = useState(
     String(detectedPort || (initProto === "vnc" ? 5900 : 3389)),
@@ -1265,6 +1274,7 @@ export function AuthPromptModal({
   canSaveKeychain,
   passwordOnly = false,
   allowEmptyUsername = false,
+  errorMessage,
   onKeysChanged,
   onSubmit,
   onCancel,
@@ -1277,6 +1287,7 @@ export function AuthPromptModal({
   canSaveKeychain: boolean;
   passwordOnly?: boolean;
   allowEmptyUsername?: boolean;
+  errorMessage?: string | null;
   onKeysChanged: () => Promise<void>;
   onSubmit: (payload: {
     username: string;
@@ -1330,6 +1341,12 @@ export function AuthPromptModal({
         </>
       }
     >
+      {errorMessage && errorMessage !== "请输入登录密码" && (
+        <div className="desktop-launch-status" data-testid="auth-prompt-status">
+          <span>{errorMessage}</span>
+        </div>
+      )}
+
       {!passwordOnly && (
         <Field label="方法">
           <SegmentedControl

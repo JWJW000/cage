@@ -70,6 +70,29 @@ impl AsyncWrite for DesktopStream {
     }
 }
 
+fn format_tunnel_open_error(clean_host: &str, port: u16, err: russh::Error) -> BastionError {
+    match err {
+        russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed) => {
+            let hint = match port {
+                3389 => format!(
+                    "远端未监听 {clean_host}:3389 (RDP)，macOS 屏幕共享请改用 VNC 5900，Linux 请先启用 xrdp"
+                ),
+                5900..=5902 => format!(
+                    "远端未监听 {clean_host}:{port} (VNC)，请确认已开启屏幕共享或 VNC 服务，Windows 请改用 RDP 3389"
+                ),
+                _ => format!("远端未监听 {clean_host}:{port} 或拒绝连接 (ConnectFailed)"),
+            };
+            BastionError::Desktop(hint)
+        }
+        russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::AdministrativelyProhibited) => {
+            BastionError::Desktop(format!(
+                "远端 SSH 服务端禁止转发至 {clean_host}:{port}，请在 sshd_config 中启用 AllowTcpForwarding yes"
+            ))
+        }
+        other => BastionError::Desktop(format!("通过 SSH 隧道连接 {clean_host}:{port} 失败: {other}")),
+    }
+}
+
 async fn open_tunneled_stream(
     ssh_session: Arc<ConnectedSshSession>,
     clean_host: &str,
@@ -85,7 +108,7 @@ async fn open_tunneled_stream(
     )
     .await
     .map_err(|_| BastionError::Desktop("SSH 隧道转发通道超时".into()))?
-    .map_err(|e| BastionError::Desktop(format!("通过 SSH 隧道连接 {clean_host}:{port} 失败: {e}")))?;
+    .map_err(|e| format_tunnel_open_error(clean_host, port, e))?;
 
     let (client_end, mut bridge_end) = tokio::io::duplex(256 * 1024);
     let mut ssh_stream = tcpip_ch.into_stream();
@@ -176,4 +199,36 @@ pub(crate) async fn connect_desktop_transport(
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
     Ok((DesktopStream::Tcp(tcp), local_addr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_tunnel_connect_failed_with_protocol_hint() {
+        let rdp = format_tunnel_open_error(
+            "127.0.0.1",
+            3389,
+            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed),
+        )
+        .to_string();
+        assert!(rdp.contains("VNC 5900") && rdp.contains("3389"), "{rdp}");
+
+        let vnc = format_tunnel_open_error(
+            "127.0.0.1",
+            5900,
+            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed),
+        )
+        .to_string();
+        assert!(vnc.contains("RDP 3389") && vnc.contains("5900"), "{vnc}");
+
+        let denied = format_tunnel_open_error(
+            "127.0.0.1",
+            3389,
+            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::AdministrativelyProhibited),
+        )
+        .to_string();
+        assert!(denied.contains("AllowTcpForwarding"), "{denied}");
+    }
 }

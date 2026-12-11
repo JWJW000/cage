@@ -227,6 +227,7 @@ pub struct ConnectedSshSession {
     _jump_guard: Option<Box<ConnectedSshSession>>,
     sftp_cache: Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
     pub(crate) prev_cpu_sample: StdMutex<Option<(u64, u64)>>,
+    pub(crate) is_windows_remote: std::sync::atomic::AtomicBool,
 }
 
 /// True RFC 8305 Happy-Eyeballs TCP dialer with explicit TCP_NODELAY:
@@ -957,6 +958,7 @@ impl ConnectedSshSession {
                 _jump_guard: jump_guard,
                 sftp_cache: Mutex::new(None),
                 prev_cpu_sample: StdMutex::new(None),
+                is_windows_remote: std::sync::atomic::AtomicBool::new(false),
             })
         })
     }

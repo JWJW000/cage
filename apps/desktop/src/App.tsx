@@ -309,6 +309,7 @@ export function App() {
     sourceUsername: string;
     tunnelJumpName: string;
     tunnelSessionId?: string | null;
+    defaultProtocol?: "rdp" | "vnc";
     detectedProtocol?: "rdp" | "vnc" | null;
     detectedPort?: number | null;
     desktopEnvAvailable?: boolean;
@@ -1171,14 +1172,41 @@ export function App() {
     [boot?.vault_hosts],
   );
 
+  const inferDefaultDesktopProtocol = useCallback(
+    (label: string, hostname: string, osName?: string | null): "rdp" | "vnc" => {
+      if (osName && /darwin|mac/i.test(osName)) return "vnc";
+      if (
+        /(?:^|[-_. ])(mac|macos|macmini|macbook|imac|darwin)(?:$|[-_. 0-9])/i.test(label) ||
+        /(?:^|[-_. ])(mac|macos|macmini|macbook|imac|darwin)(?:$|[-_. 0-9])/i.test(hostname)
+      ) {
+        return "vnc";
+      }
+      return "rdp";
+    },
+    [],
+  );
+
   const handleOpenDesktopFromSshSession = useCallback(
     async (session: SessionSummary) => {
+      const tel = telemetryBySession[session.session_id];
       const linked = findLinkedDesktopHost(session.label, session.hostname);
-      if (linked) {
+      const detectedProto =
+        tel?.desktop_protocol && tel.desktop_port
+          ? tel.desktop_protocol.toLowerCase() === "vnc"
+            ? "vnc"
+            : "rdp"
+          : null;
+      const linkedMatchesDetected = Boolean(
+        linked &&
+          (!detectedProto ||
+            ((linked.protocol || "").toLowerCase() === detectedProto &&
+              (linked.port || (detectedProto === "vnc" ? 5900 : 3389)) === tel?.desktop_port)),
+      );
+      if (linked && linkedMatchesDetected) {
         await handleConnectHost(linked);
         return;
       }
-      const tel = telemetryBySession[session.session_id];
+
       const allKnownHosts = [
         ...(boot?.vault_hosts ?? []),
         ...(boot?.ssh_config_hosts ?? []),
@@ -1188,17 +1216,16 @@ export function App() {
         ? session.label
         : `${session.username}@${session.hostname}:${session.port || 22}`;
 
-      if (tel?.desktop_protocol && tel.desktop_port) {
-        const proto = tel.desktop_protocol.toLowerCase() === "vnc" ? "vnc" : "rdp";
+      if (detectedProto && tel?.desktop_port) {
         const est = estimateDesktopSize();
         const policy: HostKeyPolicy =
           boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
         const desktopReq: DesktopConnectRequest = {
           name: `${session.label} · 桌面`,
-          protocol: proto,
+          protocol: detectedProto,
           hostname: "127.0.0.1",
           port: tel.desktop_port,
-          username: session.username,
+          username: linked?.username || session.username,
           proxy_jump: jumpSpec,
           tunnel_session_id: session.session_id,
           width: est.width,
@@ -1209,7 +1236,7 @@ export function App() {
           desktopReq,
           false,
           undefined,
-          `session-desktop:${session.session_id}:${proto}:${tel.desktop_port}`,
+          `session-desktop:${session.session_id}:${detectedProto}:${tel.desktop_port}`,
         );
         return;
       }
@@ -1217,9 +1244,14 @@ export function App() {
       setDesktopLaunch({
         sourceLabel: session.label,
         sourceHostname: session.hostname,
-        sourceUsername: session.username,
+        sourceUsername: linked?.username || session.username,
         tunnelJumpName: jumpSpec,
         tunnelSessionId: session.session_id,
+        defaultProtocol: inferDefaultDesktopProtocol(
+          session.label,
+          session.hostname,
+          tel?.os_name,
+        ),
         detectedProtocol: null,
         detectedPort: null,
         desktopEnvAvailable: Boolean(tel?.desktop_env_available),
@@ -1232,17 +1264,13 @@ export function App() {
       executeDesktopConnect,
       findLinkedDesktopHost,
       handleConnectHost,
+      inferDefaultDesktopProtocol,
       telemetryBySession,
     ],
   );
 
   const handleOpenDesktopForHost = useCallback(
     async (host: HostProfile) => {
-      const linked = findLinkedDesktopHost(host.name, host.hostname);
-      if (linked) {
-        await handleConnectHost(linked);
-        return;
-      }
       const liveSsh = sessions.find(
         (s) =>
           s.kind === "ssh" &&
@@ -1253,12 +1281,18 @@ export function App() {
         await handleOpenDesktopFromSshSession(liveSsh);
         return;
       }
+      const linked = findLinkedDesktopHost(host.name, host.hostname);
+      if (linked) {
+        await handleConnectHost(linked);
+        return;
+      }
       setDesktopLaunch({
         sourceLabel: host.name,
         sourceHostname: host.hostname,
         sourceUsername: host.username,
         tunnelJumpName: host.name,
         tunnelSessionId: null,
+        defaultProtocol: inferDefaultDesktopProtocol(host.name, host.hostname),
         detectedProtocol: null,
         detectedPort: null,
         desktopEnvAvailable: false,
@@ -1269,6 +1303,7 @@ export function App() {
       findLinkedDesktopHost,
       handleConnectHost,
       handleOpenDesktopFromSshSession,
+      inferDefaultDesktopProtocol,
       sessions,
     ],
   );
@@ -2952,6 +2987,7 @@ export function App() {
           sourceHostname={desktopLaunch.sourceHostname}
           sourceUsername={desktopLaunch.sourceUsername}
           tunnelJumpName={desktopLaunch.tunnelJumpName}
+          defaultProtocol={desktopLaunch.defaultProtocol}
           detectedProtocol={desktopLaunch.detectedProtocol}
           detectedPort={desktopLaunch.detectedPort}
           desktopEnvAvailable={desktopLaunch.desktopEnvAvailable}
@@ -2966,8 +3002,9 @@ export function App() {
 
             let savedHostId: string | null = null;
             if (payload.saveProfile) {
+              const existingDesktop = findLinkedDesktopHost(ctx.sourceLabel, ctx.sourceHostname);
               const profile: HostProfile = {
-                id: `host-${Date.now()}`,
+                id: existingDesktop?.id ?? `host-${Date.now()}`,
                 name: `${ctx.sourceLabel} · 桌面`,
                 protocol: payload.protocol,
                 hostname: targetHost,
@@ -2976,16 +3013,16 @@ export function App() {
                 auth_kind: "password",
                 identity_file: null,
                 proxy_jump: proxyJump,
-                group: "桌面主机",
-                tags: [],
+                group: existingDesktop?.group || "桌面主机",
+                tags: existingDesktop?.tags ?? [],
                 color: payload.protocol === "rdp" ? "blue" : "amber",
                 startup_command: null,
                 keepalive_secs: 20,
                 forward_agent: false,
                 source: "vault",
                 config_file: null,
-                last_connected_at: null,
-                has_saved_password: Boolean(payload.password),
+                last_connected_at: existingDesktop?.last_connected_at ?? null,
+                has_saved_password: Boolean(payload.password || existingDesktop?.has_saved_password),
               };
               const saved = await upsertHost(profile, payload.password || null, false);
               savedHostId = saved.id;
@@ -3111,6 +3148,7 @@ export function App() {
           allowEmptyUsername={
             authFlow.kind === "desktop" && authFlow.req.protocol.toLowerCase() === "vnc"
           }
+          errorMessage={authFlow.error?.message}
           onKeysChanged={refreshBootstrap}
           onSubmit={(payload) => {
             const flow = authFlow;

@@ -6,13 +6,70 @@ use super::{
 };
 use crate::ssh::{ConnectHooks, ConnectedSshSession, TerminalExitEvent};
 use crate::{BastionError, Result};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use vnc::{
     ClientKeyEvent, ClientMouseEvent, PixelFormat, VncConnector, VncEncoding, VncError, VncEvent,
     VncVersion, X11Event,
 };
+
+const APPLE_RFB_BANNER: &[u8; 12] = b"RFB 003.889\n";
+
+struct PrefixedStream<S> {
+    prefix: [u8; 12],
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(prefix: [u8; 12], inner: S) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.prefix.len() {
+            let remaining = &this.prefix[this.pos..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            this.pos += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 fn vnc_button_bit(button: u8) -> u8 {
     // Browser MouseEvent.button: 0=left, 1=middle, 2=right -> RFB bitmask: bit0=left, bit1=middle, bit2=right
@@ -34,7 +91,7 @@ pub async fn connect_and_spawn(
     hooks: &ConnectHooks,
 ) -> Result<(u16, u16, tokio::task::AbortHandle)> {
     let default_user = std::env::var("USER").unwrap_or_else(|_| "root".into());
-    let (stream, _local_addr) = connect_desktop_transport(
+    let (mut stream, _local_addr) = connect_desktop_transport(
         &req.hostname,
         req.port,
         req.proxy_jump.as_deref(),
@@ -49,9 +106,25 @@ pub async fn connect_and_spawn(
     hooks.emit("handshake", Some(format!("{}:{}", req.hostname, req.port)));
 
     let password_opt = req.password.clone();
+    let has_password = password_opt.as_deref().is_some_and(|pw| !pw.is_empty());
     let username = req.username.trim().to_string();
 
-    let mut connector = VncConnector::new(stream)
+    let mut banner = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut banner))
+        .await
+        .map_err(|_| BastionError::Desktop("读取 VNC 服务端握手版本超时".into()))?
+        .map_err(|e| BastionError::Desktop(format!("读取 VNC 服务端握手失败: {e}")))?;
+
+    let is_apple_ard = &banner == APPLE_RFB_BANNER;
+    if is_apple_ard && !has_password {
+        return Err(BastionError::AuthFailed(
+            "macOS 屏幕共享需要系统用户名与密码".into(),
+        ));
+    }
+
+    let prefixed = PrefixedStream::new(banner, stream);
+
+    let mut connector = VncConnector::new(prefixed)
         .set_version(VncVersion::RFB38)
         .set_pixel_format(PixelFormat::rgba())
         .allow_shared(true)
@@ -85,9 +158,9 @@ pub async fn connect_and_spawn(
     let started = tokio::time::timeout(Duration::from_secs(15), state.try_start())
         .await
         .map_err(|_| BastionError::Desktop("VNC 握手认证超时".into()))?
-        .map_err(map_vnc_error)?;
+        .map_err(|e| map_vnc_error(e, is_apple_ard))?;
 
-    let client = started.finish().map_err(map_vnc_error)?;
+    let client = started.finish().map_err(|e| map_vnc_error(e, is_apple_ard))?;
 
     hooks.emit("opening_shell", None);
 
@@ -117,7 +190,7 @@ pub async fn connect_and_spawn(
             Ok(Ok(other)) => {
                 initial_events.push(other);
             }
-            Ok(Err(e)) => return Err(map_vnc_error(e)),
+            Ok(Err(e)) => return Err(map_vnc_error(e, is_apple_ard)),
             Err(_) => break,
         }
     }
@@ -345,11 +418,80 @@ fn forward_vnc_event(ev: VncEvent, frame_tx: &DesktopFrameSender) -> bool {
     }
 }
 
-fn map_vnc_error(err: VncError) -> BastionError {
+fn map_vnc_error(err: VncError, is_apple_ard: bool) -> BastionError {
     match err {
         VncError::NoPassword => BastionError::AuthFailed("需要 VNC 密码".into()),
         VncError::WrongPassword => BastionError::AuthFailed("VNC 密码错误".into()),
-        VncError::ArdAuthFailed(msg) => BastionError::AuthFailed(format!("ARD 认证失败: {msg}")),
+        VncError::ArdAuthFailed(msg) => {
+            BastionError::AuthFailed(format!("macOS 屏幕共享认证失败: {msg}"))
+        }
+        VncError::General(ref msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if is_apple_ard
+                && (lower.contains("security type")
+                    || lower.contains("authentication")
+                    || lower.contains("auth"))
+            {
+                return BastionError::AuthFailed("macOS 屏幕共享需要系统用户名与密码".into());
+            }
+            if lower.contains("authentication")
+                || lower.contains("wrong password")
+                || lower.contains("invalid password")
+                || lower.contains("too many authentication")
+            {
+                return BastionError::AuthFailed(format!("VNC 认证失败: {msg}"));
+            }
+            BastionError::Desktop(format!("VNC 连接失败: {msg}"))
+        }
+        VncError::ConnectError if is_apple_ard => {
+            BastionError::AuthFailed("macOS 屏幕共享需要系统用户名与密码".into())
+        }
         other => BastionError::Desktop(format!("VNC 连接失败: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prefixed_stream_replays_banner_before_inner_bytes() {
+        let (mut server, client) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = server.write_all(b"RFB 003.008\nEXTRA").await;
+        });
+        let mut client = client;
+        let mut banner = [0u8; 12];
+        client.read_exact(&mut banner).await.unwrap();
+        let mut prefixed = PrefixedStream::new(banner, client);
+        let mut all = [0u8; 17];
+        prefixed.read_exact(&mut all).await.unwrap();
+        assert_eq!(&all, b"RFB 003.008\nEXTRA");
+    }
+
+    #[test]
+    fn maps_rfb38_and_apple_ard_auth_errors_to_auth_failed() {
+        assert!(matches!(
+            map_vnc_error(VncError::General("Authentication failed".into()), false),
+            BastionError::AuthFailed(_)
+        ));
+        assert!(matches!(
+            map_vnc_error(
+                VncError::General(
+                    "Security type apart from Vnc Auth has not been implemented".into()
+                ),
+                true
+            ),
+            BastionError::AuthFailed(_)
+        ));
+        assert!(matches!(
+            map_vnc_error(VncError::ConnectError, true),
+            BastionError::AuthFailed(_)
+        ));
+        assert!(matches!(
+            map_vnc_error(VncError::ConnectError, false),
+            BastionError::Desktop(_)
+        ));
     }
 }

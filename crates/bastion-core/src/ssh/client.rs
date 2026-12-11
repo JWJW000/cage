@@ -234,6 +234,33 @@ pub struct ConnectedSshSession {
 /// - Orders IPv4 ahead of IPv6 on mixed LANs where AAAA often blackholes.
 /// - Launches the next candidate immediately when an earlier address fails early (e.g. ECONNREFUSED)
 ///   OR after 100ms stagger, avoiding unnecessary dead stalls.
+#[cfg(target_os = "macos")]
+fn is_private_lan_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_link_local() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn format_tcp_connect_error(host: &str, port: u16, addr: Option<SocketAddr>, err: std::io::Error) -> BastionError {
+    #[cfg(target_os = "macos")]
+    {
+        let is_ehostunreach = err.raw_os_error() == Some(65);
+        let is_lan = addr.is_some_and(|a| is_private_lan_addr(a.ip()))
+            || host.parse::<IpAddr>().is_ok_and(is_private_lan_addr)
+            || host.to_ascii_lowercase().ends_with(".local");
+        if is_ehostunreach && is_lan {
+            return BastionError::Ssh(format!(
+                "连接 {host}:{port} 被 macOS 本地网络权限拦截 (os error 65)，请在「系统设置 → 隐私与安全性 → 本地网络」允许 Bastion 后重启应用"
+            ));
+        }
+    }
+    let _ = addr;
+    BastionError::Ssh(format!("连接 {host}:{port} 失败: {err}"))
+}
+
 pub(crate) async fn connect_tcp_fast(
     host: &str,
     port: u16,
@@ -277,7 +304,7 @@ pub(crate) async fn connect_tcp_fast(
         let stream = tokio::time::timeout(timeout_dur, TcpStream::connect(ordered[0]))
             .await
             .map_err(|_| BastionError::Ssh(format!("连接 {host}:{port} 超时")))?
-            .map_err(|e| BastionError::Ssh(format!("连接 {host}:{port} 失败: {e}")))?;
+            .map_err(|e| format_tcp_connect_error(host, port, Some(ordered[0]), e))?;
         let _ = stream.set_nodelay(true);
         return Ok(stream);
     }
@@ -345,7 +372,7 @@ pub(crate) async fn connect_tcp_fast(
     }
 
     match last_err {
-        Some(e) => Err(BastionError::Ssh(format!("连接 {host}:{port} 失败: {e}"))),
+        Some(e) => Err(format_tcp_connect_error(host, port, candidates.first().copied(), e)),
         None => Err(BastionError::Ssh(format!("连接 {host}:{port} 超时"))),
     }
 }
@@ -1164,5 +1191,45 @@ impl ConnectedSshSession {
         )
         .await;
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_lan_error_tests {
+    use super::*;
+
+    #[test]
+    fn detects_private_and_cgnat_lan_ips() {
+        assert!(is_private_lan_addr("192.168.31.117".parse().unwrap()));
+        assert!(is_private_lan_addr("10.0.0.1".parse().unwrap()));
+        assert!(is_private_lan_addr("172.16.5.2".parse().unwrap()));
+        assert!(is_private_lan_addr("100.64.0.1".parse().unwrap()));
+        assert!(is_private_lan_addr("169.254.1.2".parse().unwrap()));
+        assert!(is_private_lan_addr("fe80::1".parse().unwrap()));
+        assert!(is_private_lan_addr("fd00::1".parse().unwrap()));
+        assert!(!is_private_lan_addr("8.8.8.8".parse().unwrap()));
+        assert!(!is_private_lan_addr("43.165.64.253".parse().unwrap()));
+    }
+
+    #[test]
+    fn formats_macos_ehostunreach_on_lan_with_actionable_hint() {
+        let addr: SocketAddr = "192.168.31.117:22".parse().unwrap();
+        let err = std::io::Error::from_raw_os_error(65);
+        let msg = format_tcp_connect_error("192.168.31.117", 22, Some(addr), err).to_string();
+        assert!(msg.contains("本地网络权限"), "unexpected msg: {msg}");
+
+        let pub_addr: SocketAddr = "43.165.64.253:22".parse().unwrap();
+        let pub_err = std::io::Error::from_raw_os_error(65);
+        let pub_msg =
+            format_tcp_connect_error("43.165.64.253", 22, Some(pub_addr), pub_err).to_string();
+        assert!(!pub_msg.contains("本地网络权限"), "unexpected pub msg: {pub_msg}");
+
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        let refused_msg =
+            format_tcp_connect_error("192.168.31.117", 22, Some(addr), refused).to_string();
+        assert!(
+            !refused_msg.contains("本地网络权限"),
+            "unexpected refused msg: {refused_msg}"
+        );
     }
 }

@@ -107,6 +107,9 @@ jobs:
           APP="${MACOS_DIR}/Bastion.app"
           test -d "$APP"
           test -x "$APP/Contents/MacOS/bastion"
+          codesign --verify --deep --strict "$APP"
+          codesign -dv "$APP" 2>&1 | grep -q "Identifier=dev.bastionapp.desktop"
+          /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" "$APP/Contents/Info.plist" >/dev/null
           "$APP/Contents/MacOS/bastion" --version
           DMG="Bastion-${TAG}-macos-arm64.dmg"
           TAR="Bastion-${TAG}-macos-arm64.app.tar.gz"

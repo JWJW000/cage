@@ -136,6 +136,20 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+pub(crate) fn format_stream_session_config(
+    key_hex: &str,
+    fps: u16,
+    bitrate: u32,
+    max_w: u16,
+    max_h: u16,
+) -> String {
+    let fps = fps.clamp(15, 60);
+    let bitrate = bitrate.clamp(2_000_000, 40_000_000);
+    let w = max_w.clamp(640, 3840);
+    let h = max_h.clamp(480, 2160);
+    format!("KEY={key_hex} FPS={fps} BITRATE={bitrate} WIDTH={w} HEIGHT={h}\n")
+}
+
 pub(crate) fn find_local_prebuilt_agent() -> Option<std::path::PathBuf> {
     if let Ok(env_path) = std::env::var("BASTION_STREAM_BIN") {
         let p = std::path::PathBuf::from(env_path);
@@ -406,7 +420,7 @@ esac
 
     let max_w = req.width.clamp(1280, 3840);
     let max_h = req.height.clamp(720, 2160);
-    let cfg_line = format!("KEY={key_hex} FPS=60 BITRATE=14000000 WIDTH={max_w} HEIGHT={max_h}\n");
+    let cfg_line = format_stream_session_config(&key_hex, 60, 14_000_000, max_w, max_h);
     ctrl_channel
         .data(cfg_line.as_bytes())
         .await
@@ -765,5 +779,15 @@ mod tests {
             123_456
         );
         assert_eq!(&chunk[10..], &[0, 0, 0, 2, 0x65, 0x88]);
+    }
+
+    #[test]
+    fn formats_stream_session_config_with_key_value_tokens() {
+        let key_hex = "a".repeat(64);
+        let line = format_stream_session_config(&key_hex, 60, 12_000_000, 1920, 1080);
+        assert_eq!(
+            line,
+            format!("KEY={key_hex} FPS=60 BITRATE=12000000 WIDTH=1920 HEIGHT=1080\n")
+        );
     }
 }

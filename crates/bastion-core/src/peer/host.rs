@@ -16,8 +16,8 @@ use super::relay::{
 };
 #[cfg(target_os = "macos")]
 use crate::desktop::stream::{
-    find_local_prebuilt_agent, AGENT_INFO_PLIST, EMBEDDED_MACOS_AGENT_SWIFT,
-    EXPECTED_AGENT_VERSION, REMOTE_APP_REL, REMOTE_BIN_REL,
+    find_local_prebuilt_agent, format_stream_session_config, AGENT_INFO_PLIST,
+    EMBEDDED_MACOS_AGENT_SWIFT, EXPECTED_AGENT_VERSION, REMOTE_APP_REL, REMOTE_BIN_REL,
 };
 use crate::keychain;
 use crate::{BastionError, Result};
@@ -844,7 +844,7 @@ async fn spawn_local_macos_stream_for_peer(
     let ready_fifo = std::env::temp_dir().join(format!("bastion-peer-ready-{tag}"));
 
     let key_hex = hex_encode(session_key);
-    let cfg_line = format!("{key_hex} {fps} {bitrate} {max_w} {max_h}\n");
+    let cfg_line = format_stream_session_config(&key_hex, fps, bitrate, max_w, max_h);
     tokio::fs::write(&sess_file, cfg_line.as_bytes()).await?;
     let _ = std::fs::set_permissions(&sess_file, std::fs::Permissions::from_mode(0o600));
 

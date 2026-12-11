@@ -1,5 +1,6 @@
 use crate::AppState;
 use serde::Serialize;
+use std::error::Error as StdError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,9 +29,45 @@ pub struct PendingUpdateState {
     pub pending: tokio::sync::Mutex<Option<Update>>,
 }
 
+fn error_chain_string(err: &dyn StdError) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(" | ")
+}
+
+fn is_transport_error(err: &tauri_plugin_updater::Error) -> bool {
+    let chain = error_chain_string(err).to_ascii_lowercase();
+    if chain.contains("404")
+        || chain.contains("not found")
+        || chain.contains("signature")
+        || chain.contains("minisign")
+        || chain.contains("valid release json")
+    {
+        return false;
+    }
+    matches!(err, tauri_plugin_updater::Error::Reqwest(_))
+        || chain.contains("error sending request")
+        || chain.contains("timeout")
+        || chain.contains("timed out")
+        || chain.contains("eof")
+        || chain.contains("reset")
+        || chain.contains("connect")
+        || chain.contains("dns")
+        || chain.contains("proxy")
+        || chain.contains("tls")
+        || chain.contains("http2")
+}
+
 fn format_updater_error(err: &tauri_plugin_updater::Error) -> String {
-    let raw = err.to_string();
-    let lower = raw.to_ascii_lowercase();
+    let chain = error_chain_string(err);
+    let lower = chain.to_ascii_lowercase();
     if lower.contains("404")
         || lower.contains("not found")
         || lower.contains("did not contain")
@@ -44,10 +81,42 @@ fn format_updater_error(err: &tauri_plugin_updater::Error) -> String {
     if lower.contains("timeout") || lower.contains("timed out") {
         return "检查更新超时，请稍后重试".into();
     }
-    if lower.contains("dns") || lower.contains("connect") || lower.contains("network") {
-        return "无法连接更新服务器".into();
+    if lower.contains("dns")
+        || lower.contains("connect")
+        || lower.contains("network")
+        || lower.contains("eof")
+        || lower.contains("reset")
+        || lower.contains("broken pipe")
+        || lower.contains("proxy")
+        || lower.contains("error sending request")
+    {
+        return "无法连接更新服务器，请检查网络或代理设置".into();
     }
-    format!("检查更新失败: {raw}")
+    format!("检查更新失败: {chain}")
+}
+
+/// Direct-first update check with automatic system-proxy fallback.
+/// Preserves the working transport mode on the returned `Update` for `download_and_install`.
+async fn check_update_direct_first(
+    app: &AppHandle,
+) -> Result<Option<Update>, tauri_plugin_updater::Error> {
+    let direct_updater = app
+        .updater_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()?;
+
+    match direct_updater.check().await {
+        Ok(res) => Ok(res),
+        Err(direct_err) if is_transport_error(&direct_err) => {
+            let proxy_updater = app
+                .updater_builder()
+                .timeout(Duration::from_secs(15))
+                .build()?;
+            proxy_updater.check().await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[tauri::command]
@@ -61,13 +130,9 @@ pub async fn check_for_updates(
     pending: State<'_, PendingUpdateState>,
 ) -> Result<UpdateCheckResult, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let updater = app
-        .updater_builder()
-        .timeout(Duration::from_secs(15))
-        .build()
+    let maybe_update = check_update_direct_first(&app)
+        .await
         .map_err(|e| format_updater_error(&e))?;
-
-    let maybe_update = updater.check().await.map_err(|e| format_updater_error(&e))?;
     match maybe_update {
         Some(update) => {
             let version = update.version.clone();
@@ -109,18 +174,10 @@ pub async fn install_pending_update(
     let maybe_update = pending.pending.lock().await.take();
     let update = match maybe_update {
         Some(u) => u,
-        None => {
-            let updater = app
-                .updater_builder()
-                .timeout(Duration::from_secs(15))
-                .build()
-                .map_err(|e| format_updater_error(&e))?;
-            updater
-                .check()
-                .await
-                .map_err(|e| format_updater_error(&e))?
-                .ok_or_else(|| "当前已是最新版本".to_string())?
-        }
+        None => check_update_direct_first(&app)
+            .await
+            .map_err(|e| format_updater_error(&e))?
+            .ok_or_else(|| "当前已是最新版本".to_string())?,
     };
 
     let downloaded = Arc::new(AtomicU64::new(0));
@@ -217,8 +274,43 @@ pub async fn install_pending_update(
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         state.local_pty.close_all().await;
         state.ssh.disconnect_all().await;
+        state.desktop.disconnect_all().await;
     })
     .await;
 
     app.restart();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_chain_walks_nested_sources() {
+        #[derive(Debug)]
+        struct Inner;
+        impl std::fmt::Display for Inner {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "unexpected eof during tls handshake")
+            }
+        }
+        impl StdError for Inner {}
+
+        #[derive(Debug)]
+        struct Outer(Inner);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "error sending request for url (https://example.com)")
+            }
+        }
+        impl StdError for Outer {
+            fn source(&self) -> Option<&(dyn StdError + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let chain = error_chain_string(&Outer(Inner));
+        assert!(chain.contains("error sending request"));
+        assert!(chain.contains("unexpected eof"));
+    }
 }

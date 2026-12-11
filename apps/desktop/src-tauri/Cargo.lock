@@ -326,7 +326,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bastion-core"
-version = "0.11.4"
+version = "0.12.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-desktop"
-version = "0.11.4"
+version = "0.12.0"
 dependencies = [
  "base64 0.22.1",
  "bastion-core",

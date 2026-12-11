@@ -472,6 +472,31 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.wait_for_timeout(150)
             self._snap(page, "09_vnc_desktop_dark")
 
+            # 5. Peer-to-Peer & Self-Hosted Relay Devices UI flow
+            page.get_by_test_id("tab-hosts").click()
+            page.get_by_test_id("sidebar-group-直连设备").click()
+            page.get_by_test_id("peer-devices-view").wait_for(state="visible", timeout=5000)
+            page.get_by_test_id("peer-host-toggle").click()
+            page.get_by_test_id("peer-settings-btn").click()
+            page.get_by_test_id("peer-settings-modal").wait_for(state="visible", timeout=3000)
+            bad_peer_copy = page.evaluate("""() => {
+                const els = Array.from(document.querySelectorAll('button, label, h1, h2, h3, .ui-dialog-title'));
+                return els
+                  .map(e => (e.textContent || '').trim())
+                  .filter(t => /[（(][^）)]{2,}[）)]/.test(t));
+            }""")
+            self.assertEqual(bad_peer_copy, [], f"Found parenthetical UI copy in peer settings: {bad_peer_copy}")
+            page.get_by_test_id("peer-relay-addr-input").fill("relay.example.local:24433")
+            page.get_by_test_id("peer-relay-token-input").fill("demo-token")
+            page.get_by_test_id("peer-settings-save-btn").click()
+            page.get_by_test_id("peer-settings-modal").wait_for(state="detached", timeout=3000)
+            self._snap(page, "10_peer_devices_dark")
+
+            # Connect to discovered peer Mac mini
+            page.get_by_test_id("peer-connect-btn-739204815").click()
+            page.wait_for_timeout(450)
+            page.locator("canvas.desktop-canvas:visible").first.wait_for(state="visible", timeout=5000)
+
             self.assertFalse(self.session.has_horizontal_overflow(page))
             self.assertEqual(self.session.console_errors, [])
             self.assertEqual(self.session.page_errors, [])

@@ -295,3 +295,91 @@ export function parseIpcError(err: unknown): StructuredIpcError {
   }
   return { code: "ERROR", message: raw };
 }
+
+export interface LocalStreamPermissions {
+  screen_recording: boolean;
+  accessibility: boolean;
+  agent_ready: boolean;
+  supported: boolean;
+}
+
+export interface TrustedPeer {
+  pubkey_b64: string;
+  device_id: string;
+  device_name: string;
+  trusted_at: string;
+}
+
+export interface ActiveIncomingPeerSession {
+  id: string;
+  controller_device_id: string;
+  controller_name: string;
+  transport: string;
+  connected_at: string;
+}
+
+export interface PeerRuntimeStatus {
+  device_id: string;
+  formatted_device_id: string;
+  device_name: string;
+  pubkey_b64: string;
+  fingerprint: string;
+  host_enabled: boolean;
+  allow_approval: boolean;
+  has_access_password: boolean;
+  relay_addr?: string | null;
+  has_relay_token: boolean;
+  relay_connected: boolean;
+  relay_error?: string | null;
+  lan_listen_port?: number | null;
+  lan_addrs: string[];
+  active_incoming: ActiveIncomingPeerSession[];
+  trusted_peers: TrustedPeer[];
+  permissions: LocalStreamPermissions;
+}
+
+export interface PeerHostConfigUpdate {
+  device_name?: string | null;
+  host_enabled?: boolean | null;
+  allow_approval?: boolean | null;
+  access_password?: string | null;
+  relay_addr?: string | null;
+  relay_token?: string | null;
+}
+
+export interface DiscoveredPeer {
+  device_id: string;
+  device_name: string;
+  pubkey_b64: string;
+  fingerprint: string;
+  os: string;
+  arch: string;
+  lan_addrs: string[];
+  via_lan: boolean;
+  via_relay: boolean;
+  has_password: boolean;
+  allow_approval: boolean;
+  is_trusted: boolean;
+  last_seen_ms: number;
+}
+
+export interface PeerConnectRequest {
+  target_device_id: string;
+  target_name?: string | null;
+  expected_pubkey_b64?: string | null;
+  lan_addrs: string[];
+  password?: string | null;
+  request_trust: boolean;
+  width: number;
+  height: number;
+}
+
+export interface IncomingApprovalEvent {
+  request_id: string;
+  controller_device_id: string;
+  formatted_device_id: string;
+  controller_name: string;
+  controller_pubkey_b64: string;
+  verification_code: string;
+  transport: string;
+}

@@ -341,6 +341,48 @@ impl DesktopSessionRegistry {
         Ok(summary)
     }
 
+    pub async fn connect_peer_with_hooks(
+        &self,
+        req: crate::peer::PeerConnectRequest,
+        frame_tx: DesktopFrameSender,
+        exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
+        hooks: ConnectHooks,
+    ) -> Result<SessionSummary> {
+        let session_id = format!("stream-{}", uuid::Uuid::new_v4().simple());
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<DesktopInputEvent>();
+        let (label, transport_desc, actual_w, actual_h, task_abort) =
+            crate::peer::connect_peer_and_spawn(
+                session_id.clone(),
+                &req,
+                Arc::clone(&frame_tx),
+                input_rx,
+                exit_tx,
+                &hooks,
+            )
+            .await?;
+
+        let summary = SessionSummary {
+            session_id: session_id.clone(),
+            host_id: Some(format!("peer:{}", req.target_device_id)),
+            label,
+            hostname: transport_desc,
+            port: 0,
+            username: String::new(),
+            connected_at: Utc::now(),
+            kind: "stream".into(),
+            desktop_width: Some(actual_w),
+            desktop_height: Some(actual_h),
+        };
+
+        let entry = Arc::new(ManagedDesktopEntry {
+            summary: summary.clone(),
+            input_tx,
+            task_abort,
+        });
+        self.sessions.write().await.insert(session_id, entry);
+        Ok(summary)
+    }
+
     pub async fn has(&self, session_id: &str) -> bool {
         self.sessions.read().await.contains_key(session_id)
     }

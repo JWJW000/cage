@@ -144,6 +144,18 @@ enum Commands {
         #[arg(long)]
         ready_file: Option<PathBuf>,
     },
+    /// Run a zero-trust self-hosted Bastion Relay server for cross-network peer connections
+    Relay {
+        /// TCP listen address (default 0.0.0.0:24433)
+        #[arg(long, default_value = "0.0.0.0:24433")]
+        listen: String,
+        /// Shared access token (or set BASTION_RELAY_TOKEN env var)
+        #[arg(long)]
+        token: Option<String>,
+        /// Allow unauthenticated relay access (for isolated local testing only)
+        #[arg(long)]
+        allow_open: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -263,6 +275,11 @@ async fn run(cli: Cli) -> Result<i32> {
             password,
             ready_file,
         } => cmd_test_server(&bind, root, user, password, ready_file).await,
+        Commands::Relay {
+            listen,
+            token,
+            allow_open,
+        } => cmd_relay(&listen, token, allow_open).await,
     }
 }
 
@@ -911,4 +928,53 @@ fn parse_dynamic_spec(raw: &str) -> Result<TunnelSpec> {
         target_port: 0,
         auto_start: false,
     })
+}
+
+async fn cmd_relay(listen: &str, token: Option<String>, allow_open: bool) -> Result<i32> {
+    let resolved_token = token
+        .or_else(|| std::env::var("BASTION_RELAY_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if resolved_token.is_empty() && !allow_open {
+        return Err(BastionError::InvalidInput(
+            "请通过 --token 或环境变量 BASTION_RELAY_TOKEN 指定中继访问令牌（仅本地测试可使用 --allow-open）"
+                .into(),
+        ));
+    }
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let listen_owned = listen.to_string();
+    let server = tokio::spawn(async move {
+        bastion_core::peer::run_relay_server(&listen_owned, resolved_token, Some(ready_tx)).await
+    });
+
+    match ready_rx.await {
+        Ok(addr) => {
+            println!(
+                "{} Bastion Relay listening on {} (zero-trust E2E bridge)",
+                "ready:".green().bold(),
+                addr
+            );
+        }
+        Err(_) => {
+            if let Ok(Err(e)) = server.await {
+                return Err(e);
+            }
+            return Err(BastionError::Desktop("中继服务启动失败".into()));
+        }
+    }
+
+    tokio::select! {
+        res = server => {
+            match res {
+                Ok(Ok(())) => Ok(0),
+                Ok(Err(e)) => Err(e),
+                Err(e) => Err(BastionError::Desktop(format!("中继任务异常终止: {e}"))),
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {
+            println!("{}", "Bastion Relay stopped.".dimmed());
+            Ok(0)
+        }
+    }
 }

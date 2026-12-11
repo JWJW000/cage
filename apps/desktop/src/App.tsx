@@ -27,23 +27,33 @@ import {
   cancelConnect,
   checkForUpdates,
   connectDesktop,
+  connectPeerDesktop,
   connectSsh,
   deleteHost,
   deleteSshConfigHost,
+  disconnectIncomingPeers,
   disconnectSession,
+  discoverPeers,
   getAppVersion,
   getBootstrap,
+  getPeerStatus,
   installPendingUpdate,
   isTauriRuntime,
   listActiveTunnels,
   openLocalShell,
+  openMacosPrivacyPane,
   pollServerTelemetry,
+  requestLocalStreamPermissions,
+  respondPeerApproval,
+  revokeTrustedPeer,
   saveSettings,
   subscribeConnectPhases,
   subscribeMenuEvents,
+  subscribePeerEvents,
   subscribeTerminalEvents,
   subscribeUpdateProgress,
   terminalWrite,
+  updatePeerConfig,
   upsertHost,
   upsertSshConfigHost,
 } from "./api";
@@ -57,6 +67,12 @@ import {
   SettingsModal,
   SshConfigEditorModal,
 } from "./components/Modals";
+import {
+  PeerApprovalModal,
+  PeerPasswordModal,
+  PeerSettingsModal,
+  formatPeerId,
+} from "./components/PeerDevicesView";
 import {
   RemoteDesktopPane,
   type RemoteDesktopController,
@@ -73,8 +89,13 @@ import {
   type ConnectPhase,
   type ConnectRequest,
   type DesktopConnectRequest,
+  type DiscoveredPeer,
   type HostKeyPolicy,
   type HostProfile,
+  type IncomingApprovalEvent,
+  type PeerConnectRequest,
+  type PeerHostConfigUpdate,
+  type PeerRuntimeStatus,
   type ServerTelemetry,
   type SessionSummary,
   type SftpTransferProgress,
@@ -117,6 +138,7 @@ interface PendingConnection {
   startedAt: number;
   req?: ConnectRequest;
   desktopReq?: DesktopConnectRequest;
+  peerReq?: PeerConnectRequest;
   openTool?: "sftp";
   status: "connecting" | "error";
   phase: ConnectPhase;
@@ -356,6 +378,20 @@ export function App() {
   const [pendingChunks, setPendingChunks] = useState<Record<string, string[]>>({});
   const toastTimerRef = useRef<number | null>(null);
 
+  const [peerStatus, setPeerStatus] = useState<PeerRuntimeStatus | null>(null);
+  const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredPeer[]>([]);
+  const [discoveringPeers, setDiscoveringPeers] = useState(false);
+  const [peerSettingsOpen, setPeerSettingsOpen] = useState(false);
+  const [incomingApproval, setIncomingApproval] = useState<IncomingApprovalEvent | null>(null);
+  const [peerPasswordPrompt, setPeerPasswordPrompt] = useState<{
+    deviceId: string;
+    deviceName: string;
+    pubkeyB64?: string | null;
+    lanAddrs: string[];
+    pendingId?: string;
+    errorMessage?: string | null;
+  } | null>(null);
+
   const markUserInput = useCallback(() => {
     lastUserInputAtRef.current = Date.now();
   }, []);
@@ -393,10 +429,48 @@ export function App() {
     }
   }, [notify]);
 
+  const refreshPeerStatus = useCallback(async (checkPerms = false) => {
+    try {
+      const st = await getPeerStatus(checkPerms);
+      setPeerStatus(st);
+    } catch {
+      // Ignore transient startup status fetch failures
+    }
+  }, []);
+
+  const refreshDiscoveredPeers = useCallback(async () => {
+    setDiscoveringPeers(true);
+    try {
+      const list = await discoverPeers();
+      setDiscoveredPeers(list);
+    } catch {
+      // Non-fatal
+    } finally {
+      setDiscoveringPeers(false);
+    }
+  }, []);
+
   useEffect(() => {
     void refreshBootstrap();
     void getAppVersion().then(setAppVersion).catch(() => {});
-  }, [refreshBootstrap]);
+    void refreshPeerStatus(true);
+    void refreshDiscoveredPeers();
+  }, [refreshBootstrap, refreshPeerStatus, refreshDiscoveredPeers]);
+
+  useEffect(() => {
+    let dispose: (() => void) | null = null;
+    void subscribePeerEvents({
+      onIncomingApproval: (req) => setIncomingApproval(req),
+      onStatusChanged: () => {
+        void refreshPeerStatus(false);
+      },
+    }).then((un) => {
+      dispose = un;
+    });
+    return () => {
+      dispose?.();
+    };
+  }, [refreshPeerStatus]);
 
   const handleCheckUpdates = useCallback(async (silent = false) => {
     setCheckingUpdate(true);
@@ -1079,6 +1153,105 @@ export function App() {
     [makeDesktopFrameHandler, notify, refreshBootstrap],
   );
 
+  const executePeerConnect = useCallback(
+    async (
+      req: PeerConnectRequest,
+      reusePendingId?: string,
+    ) => {
+      const normId = req.target_device_id.replace(/\D/g, "");
+      const hostKey = `peer:${normId}`;
+      if (!reusePendingId) {
+        const dup = pendingConnectsRef.current.find(
+          (p) => p.hostKey === hostKey && p.status === "connecting",
+        );
+        if (dup) {
+          setActiveTab(dup.id);
+          return;
+        }
+      }
+
+      const pendingId =
+        reusePendingId ?? `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      cancelledPendingIdsRef.current.delete(pendingId);
+      const label = req.target_name?.trim() || formatPeerId(normId);
+      const item: PendingConnection = {
+        id: pendingId,
+        hostKey,
+        protocol: "stream",
+        label,
+        username: "",
+        hostname: formatPeerId(normId),
+        port: 0,
+        startedAt: Date.now(),
+        peerReq: { ...req, password: null },
+        status: "connecting",
+        phase: "tcp_connecting",
+        phaseDetail: null,
+      };
+      const nextList = reusePendingId
+        ? pendingConnectsRef.current.some((p) => p.id === reusePendingId)
+          ? pendingConnectsRef.current.map((p) => (p.id === reusePendingId ? item : p))
+          : [...pendingConnectsRef.current, item]
+        : [...pendingConnectsRef.current, item];
+      pendingConnectsRef.current = nextList;
+      setPendingConnects(nextList);
+      setActiveTab(pendingId);
+
+      const { onFrame, bindSession } = makeDesktopFrameHandler();
+      try {
+        const summary = await connectPeerDesktop(req, onFrame, pendingId);
+        if (cancelledPendingIdsRef.current.has(pendingId)) {
+          cancelledPendingIdsRef.current.delete(pendingId);
+          void disconnectSession(summary.session_id).catch(() => {});
+          return;
+        }
+
+        bindSession(summary.session_id);
+        if (summary.desktop_width && summary.desktop_height) {
+          setDesktopResBySession((prev) => ({
+            ...prev,
+            [summary.session_id]: {
+              width: summary.desktop_width || req.width,
+              height: summary.desktop_height || req.height,
+            },
+          }));
+        }
+        const remaining = pendingConnectsRef.current.filter((p) => p.id !== pendingId);
+        pendingConnectsRef.current = remaining;
+        setPendingConnects(remaining);
+        setSessions((prev) => [...prev, summary]);
+        setActiveTab((cur) => (cur === pendingId || cur === "hosts" ? summary.session_id : cur));
+        setFocusedPaneId(summary.session_id);
+        setSplitSecondId(null);
+        setRightTool("none");
+      } catch (rawErr) {
+        if (cancelledPendingIdsRef.current.has(pendingId)) {
+          cancelledPendingIdsRef.current.delete(pendingId);
+          return;
+        }
+        const err = parseIpcError(rawErr);
+        if (err.code === "CANCELLED") return;
+        if (err.code === "AUTH_FAILED" && err.message.includes("密码")) {
+          setPeerPasswordPrompt({
+            deviceId: normId,
+            deviceName: label,
+            pubkeyB64: req.expected_pubkey_b64 ?? null,
+            lanAddrs: req.lan_addrs,
+            pendingId,
+            errorMessage: err.message,
+          });
+          return;
+        }
+        const updated = pendingConnectsRef.current.map((p) =>
+          p.id === pendingId ? { ...p, status: "error" as const, errorMessage: err.message } : p,
+        );
+        pendingConnectsRef.current = updated;
+        setPendingConnects(updated);
+      }
+    },
+    [makeDesktopFrameHandler],
+  );
+
   const handleConnectHost = useCallback(
     async (
       host: HostProfile,
@@ -1346,6 +1519,24 @@ export function App() {
     async (spec: string) => {
       const trimmed = spec.trim();
       const lower = trimmed.toLowerCase();
+      if (lower.startsWith("peer://") || /^\d{3}[\s-]?\d{3}[\s-]?\d{3}$/.test(trimmed)) {
+        const digits = trimmed.replace(/^peer:\/\//i, "").replace(/\D/g, "");
+        if (digits.length === 9) {
+          const found = discoveredPeers.find((p) => p.device_id === digits);
+          const est = estimateDesktopSize();
+          await executePeerConnect({
+            target_device_id: digits,
+            target_name: found?.device_name ?? null,
+            expected_pubkey_b64: found?.pubkey_b64 ?? null,
+            lan_addrs: found?.lan_addrs ?? [],
+            password: null,
+            request_trust: true,
+            width: est.width,
+            height: est.height,
+          });
+          return;
+        }
+      }
       const allHosts = [...(boot?.vault_hosts ?? []), ...(boot?.ssh_config_hosts ?? [])];
       const match =
         allHosts.find((h) => h.name === trimmed) ??
@@ -1399,7 +1590,15 @@ export function App() {
         `__quick__:${parsed.username}@${parsed.hostname}:${parsed.port}`,
       );
     },
-    [boot, executeConnect, executeDesktopConnect, handleConnectHost, rightTool],
+    [
+      boot,
+      discoveredPeers,
+      executeConnect,
+      executeDesktopConnect,
+      executePeerConnect,
+      handleConnectHost,
+      rightTool,
+    ],
   );
 
   const handleCloseSession = useCallback(
@@ -2150,6 +2349,83 @@ export function App() {
             }}
             onRequestDeleteHost={(h) => setDeletingHost(h)}
             onOpenRawSshConfig={() => setRawSshConfigOpen(true)}
+            peerStatus={peerStatus}
+            discoveredPeers={discoveredPeers}
+            discoveringPeers={discoveringPeers}
+            connectingPeerIds={
+              new Set(
+                pendingConnects
+                  .filter((p) => p.status === "connecting" && p.hostKey.startsWith("peer:"))
+                  .map((p) => p.hostKey.slice(5)),
+              )
+            }
+            onRefreshPeers={refreshDiscoveredPeers}
+            onTogglePeerHost={async (enabled) => {
+              try {
+                const st = await updatePeerConfig({ host_enabled: enabled });
+                setPeerStatus(st);
+                if (enabled) {
+                  void refreshPeerStatus(true);
+                }
+              } catch (err) {
+                notify(parseIpcError(err).message, true);
+              }
+            }}
+            onOpenPeerSettings={() => {
+              setPeerSettingsOpen(true);
+              void refreshPeerStatus(true);
+            }}
+            onDisconnectIncomingPeers={async () => {
+              await disconnectIncomingPeers();
+              await refreshPeerStatus(false);
+            }}
+            onRequestPeerPermissions={async () => {
+              try {
+                const perms = await requestLocalStreamPermissions();
+                setPeerStatus((prev) => (prev ? { ...prev, permissions: perms } : prev));
+              } catch (err) {
+                notify(parseIpcError(err).message, true);
+              }
+            }}
+            onOpenPeerPrivacyPane={async (pane) => {
+              try {
+                await openMacosPrivacyPane(pane);
+              } catch (err) {
+                notify(parseIpcError(err).message, true);
+              }
+            }}
+            onConnectPeer={async (peer) => {
+              const est = estimateDesktopSize();
+              if (!peer.is_trusted && peer.has_password && !peer.allow_approval) {
+                setPeerPasswordPrompt({
+                  deviceId: peer.device_id,
+                  deviceName: peer.device_name,
+                  pubkeyB64: peer.pubkey_b64,
+                  lanAddrs: peer.lan_addrs,
+                  errorMessage: null,
+                });
+                return;
+              }
+              await executePeerConnect({
+                target_device_id: peer.device_id,
+                target_name: peer.device_name,
+                expected_pubkey_b64: peer.pubkey_b64,
+                lan_addrs: peer.lan_addrs,
+                password: null,
+                request_trust: true,
+                width: est.width,
+                height: est.height,
+              });
+            }}
+            onConnectPeerWithPassword={(peer) => {
+              setPeerPasswordPrompt({
+                deviceId: peer.device_id,
+                deviceName: peer.device_name,
+                pubkeyB64: peer.pubkey_b64,
+                lanAddrs: peer.lan_addrs,
+                errorMessage: null,
+              });
+            }}
           />
         )}
 
@@ -2227,7 +2503,9 @@ export function App() {
                           <div className="connect-progress-bar" />
                         </div>
                         <div className="connect-card-status mono" data-testid="connect-phase-status">
-                          {formatConnectPhase(activePending.phase, isDesktopPending)}
+                          {activePending.phaseDetail
+                            ? activePending.phaseDetail
+                            : formatConnectPhase(activePending.phase, isDesktopPending)}
                           {elapsedMs >= 300 ? ` · ${(elapsedMs / 1000).toFixed(1)}s` : ""}
                         </div>
                       </>
@@ -2259,7 +2537,9 @@ export function App() {
                       variant="primary"
                       data-testid="retry-connect-btn"
                       onClick={() => {
-                        if (activePending.desktopReq) {
+                        if (activePending.peerReq) {
+                          void executePeerConnect(activePending.peerReq, activePending.id);
+                        } else if (activePending.desktopReq) {
                           void executeDesktopConnect(
                             activePending.desktopReq,
                             false,
@@ -3288,6 +3568,86 @@ export function App() {
           onClose={() => setSettingsOpen(false)}
         />
       )}
+
+      <PeerSettingsModal
+        open={peerSettingsOpen}
+        status={peerStatus}
+        onSave={async (patch: PeerHostConfigUpdate) => {
+          try {
+            const next = await updatePeerConfig(patch);
+            setPeerStatus(next);
+            void refreshPeerStatus(true);
+            void refreshDiscoveredPeers();
+          } catch (err) {
+            notify(parseIpcError(err).message, true);
+          }
+        }}
+        onRevokeTrusted={async (pubkeyB64) => {
+          try {
+            const next = await revokeTrustedPeer(pubkeyB64);
+            setPeerStatus(next);
+          } catch (err) {
+            notify(parseIpcError(err).message, true);
+          }
+        }}
+        onCheckPermissions={async () => {
+          await refreshPeerStatus(true);
+        }}
+        onRequestPermissions={async () => {
+          try {
+            const perms = await requestLocalStreamPermissions();
+            setPeerStatus((prev) => (prev ? { ...prev, permissions: perms } : prev));
+          } catch (err) {
+            notify(parseIpcError(err).message, true);
+          }
+        }}
+        onOpenPrivacyPane={async (pane) => {
+          try {
+            await openMacosPrivacyPane(pane);
+          } catch (err) {
+            notify(parseIpcError(err).message, true);
+          }
+        }}
+        onClose={() => setPeerSettingsOpen(false)}
+      />
+
+      <PeerApprovalModal
+        request={incomingApproval}
+        onRespond={async (requestId, allow, remember) => {
+          setIncomingApproval(null);
+          await respondPeerApproval(requestId, allow, remember);
+          void refreshPeerStatus(false);
+        }}
+      />
+
+      <PeerPasswordModal
+        target={peerPasswordPrompt}
+        errorMessage={peerPasswordPrompt?.errorMessage}
+        onSubmit={async (password, remember) => {
+          const target = peerPasswordPrompt;
+          if (!target) return;
+          setPeerPasswordPrompt(null);
+          const est = estimateDesktopSize();
+          await executePeerConnect(
+            {
+              target_device_id: target.deviceId,
+              target_name: target.deviceName,
+              expected_pubkey_b64: target.pubkeyB64 ?? null,
+              lan_addrs: target.lanAddrs,
+              password,
+              request_trust: remember,
+              width: est.width,
+              height: est.height,
+            },
+            target.pendingId,
+          );
+        }}
+        onClose={() => {
+          const pid = peerPasswordPrompt?.pendingId;
+          setPeerPasswordPrompt(null);
+          if (pid) removePendingConnect(pid, "hosts");
+        }}
+      />
 
       {errorToast && (
         <div className="toast" data-testid="toast">

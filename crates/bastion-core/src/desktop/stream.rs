@@ -15,11 +15,12 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
-const EMBEDDED_MACOS_AGENT_SWIFT: &str =
+pub(crate) const EMBEDDED_MACOS_AGENT_SWIFT: &str =
     include_str!("../../../../agents/bastion-stream-macos/main.swift");
-const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.0.1";
-const REMOTE_APP_REL: &str = ".local/share/bastion/BastionStream.app";
-const REMOTE_BIN_REL: &str = ".local/share/bastion/BastionStream.app/Contents/MacOS/bastion-stream";
+pub(crate) const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.0.2";
+pub(crate) const REMOTE_APP_REL: &str = ".local/share/bastion/BastionStream.app";
+pub(crate) const REMOTE_BIN_REL: &str =
+    ".local/share/bastion/BastionStream.app/Contents/MacOS/bastion-stream";
 
 const TAG_HELLO: u8 = 0x00;
 const TAG_VIDEO_CONFIG: u8 = 0x01;
@@ -39,7 +40,7 @@ const DIR_CLIENT_TO_SERVER: u8 = 0x01;
 const DIR_SERVER_TO_CLIENT: u8 = 0x02;
 const MAX_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-const AGENT_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+pub(crate) const AGENT_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -52,7 +53,7 @@ const AGENT_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.1</string>
+  <string>1.0.2</string>
   <key>LSUIElement</key>
   <true/>
 </dict>
@@ -135,7 +136,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn find_local_prebuilt_agent() -> Option<std::path::PathBuf> {
+pub(crate) fn find_local_prebuilt_agent() -> Option<std::path::PathBuf> {
     if let Ok(env_path) = std::env::var("BASTION_STREAM_BIN") {
         let p = std::path::PathBuf::from(env_path);
         if p.is_file() {
@@ -344,7 +345,7 @@ pub async fn connect_and_spawn(
     req: &DesktopConnectRequest,
     existing_tunnel: Option<Arc<ConnectedSshSession>>,
     frame_tx: DesktopFrameSender,
-    mut input_rx: mpsc::UnboundedReceiver<DesktopInputEvent>,
+    input_rx: mpsc::UnboundedReceiver<DesktopInputEvent>,
     exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
     hooks: &ConnectHooks,
 ) -> Result<(u16, u16, tokio::task::AbortHandle)> {
@@ -360,8 +361,6 @@ pub async fn connect_and_spawn(
         .fill(&mut raw_key)
         .map_err(|_| BastionError::Desktop("生成会话加密密钥失败".into()))?;
     let key_hex = hex_encode(&raw_key);
-    let tx_key = build_aead_key(&raw_key)?;
-    let rx_key = build_aead_key(&raw_key)?;
 
     let mut ctrl_channel = tokio::time::timeout(
         Duration::from_secs(10),
@@ -482,6 +481,45 @@ esac
     };
 
     hooks.emit("authenticating", None);
+    let abort = run_authenticated_h264_stream(
+        session_id,
+        stream,
+        raw_key,
+        enc_w,
+        enc_h,
+        frame_tx,
+        input_rx,
+        exit_tx,
+        hooks,
+        Some((ssh_session, ctrl_channel)),
+    )
+    .await?;
+
+    Ok((enc_w, enc_h, abort))
+}
+
+/// Runs the encrypted 60fps H.264 stream + input + clipboard loop over any already-connected
+/// stream (SSH direct/tunneled OR Peer-to-Peer LAN/Relay) using the shared AES-256-GCM key.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_authenticated_h264_stream<S, G>(
+    session_id: String,
+    stream: S,
+    raw_key: [u8; 32],
+    enc_w: u16,
+    enc_h: u16,
+    frame_tx: DesktopFrameSender,
+    mut input_rx: mpsc::UnboundedReceiver<DesktopInputEvent>,
+    exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
+    hooks: &ConnectHooks,
+    keep_alive_guard: Option<G>,
+) -> Result<tokio::task::AbortHandle>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    G: Send + 'static,
+{
+    let tx_key = build_aead_key(&raw_key)?;
+    let rx_key = build_aead_key(&raw_key)?;
+
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut tx_seq = 0u64;
     let mut rx_seq = 0u64;
@@ -490,8 +528,7 @@ esac
     hooks.emit("opening_shell", None);
 
     let task = tokio::spawn(async move {
-        let _keep_ssh = ssh_session;
-        let _keep_ctrl = ctrl_channel;
+        let _keep_guard = keep_alive_guard;
         let reason: String;
 
         if !(frame_tx)(encode_resize_frame(enc_w, enc_h)) {
@@ -590,12 +627,10 @@ esac
             }
         }
 
-        let _ = _keep_ctrl.eof().await;
-        let _ = _keep_ctrl.close().await;
         let _ = exit_tx.send(TerminalExitEvent { session_id, reason });
     });
 
-    Ok((enc_w, enc_h, task.abort_handle()))
+    Ok(task.abort_handle())
 }
 
 fn encode_stream_input(ev: DesktopInputEvent) -> Option<Vec<u8>> {

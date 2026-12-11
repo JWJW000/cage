@@ -2,6 +2,10 @@ use crate::AppState;
 use base64::Engine as _;
 use bastion_core::desktop::{DesktopConnectRequest, DesktopFrameSender, DesktopInputEvent};
 use bastion_core::keychain;
+use bastion_core::peer::{
+    DiscoveredPeer, LocalStreamPermissions, PeerConnectRequest, PeerHostConfigUpdate,
+    PeerRuntimeStatus,
+};
 use bastion_core::ssh::sftp::{self, SftpDirListing};
 use bastion_core::ssh::telemetry::{self, ServerTelemetry};
 use bastion_core::ssh::{
@@ -495,6 +499,157 @@ pub async fn connect_desktop(
         .to_string()),
         Err(e) => Err(err_to_ipc(BastionError::Desktop(format!("连接任务异常: {e}")))),
     }
+}
+
+#[tauri::command]
+pub async fn connect_peer_desktop(
+    app: AppHandle,
+    req: PeerConnectRequest,
+    connect_id: Option<String>,
+    on_frame: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+    state: State<'_, AppState>,
+) -> Result<SessionSummary, String> {
+    let on_phase = connect_id.as_ref().map(|cid| {
+        let app_handle = app.clone();
+        let cid = cid.clone();
+        Arc::new(move |evt: bastion_core::ssh::ConnectPhaseEvent| {
+            let _ = app_handle.emit(
+                "bastion://connect-phase",
+                &ConnectPhasePayload {
+                    connect_id: cid.clone(),
+                    phase: evt.phase,
+                    detail: evt.detail,
+                },
+            );
+        }) as bastion_core::ssh::ConnectPhaseCallback
+    });
+
+    let hooks = ConnectHooks {
+        on_phase,
+        resolve_password: None,
+    };
+
+    let frame_tx: DesktopFrameSender = Arc::new(move |bytes: Vec<u8>| {
+        on_frame
+            .send(tauri::ipc::InvokeResponseBody::Raw(bytes))
+            .is_ok()
+    });
+
+    let desktop_reg = Arc::clone(&state.desktop);
+    let exit_tx = state.exit_tx.clone();
+    let task = tokio::spawn(async move {
+        desktop_reg
+            .connect_peer_with_hooks(req, frame_tx, exit_tx, hooks)
+            .await
+    });
+
+    if let Some(ref cid) = connect_id {
+        let mut map = state.active_connects.lock().await;
+        if let Some(prev) = map.insert(cid.clone(), task.abort_handle()) {
+            prev.abort();
+        }
+    }
+
+    let join_res = task.await;
+
+    if let Some(ref cid) = connect_id {
+        state.active_connects.lock().await.remove(cid);
+    }
+
+    match join_res {
+        Ok(Ok(summary)) => Ok(summary),
+        Ok(Err(e)) => Err(err_to_ipc(e)),
+        Err(e) if e.is_cancelled() => Err(serde_json::json!({
+            "code": "CANCELLED",
+            "message": "已取消连接",
+        })
+        .to_string()),
+        Err(e) => Err(err_to_ipc(BastionError::Desktop(format!("连接任务异常: {e}")))),
+    }
+}
+
+#[tauri::command]
+pub async fn get_peer_status(
+    check_permissions: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<PeerRuntimeStatus, String> {
+    Ok(state.peer.status(check_permissions.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+pub async fn update_peer_config(
+    patch: PeerHostConfigUpdate,
+    state: State<'_, AppState>,
+) -> Result<PeerRuntimeStatus, String> {
+    state.peer.update_config(patch).await.map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn discover_peers(state: State<'_, AppState>) -> Result<Vec<DiscoveredPeer>, String> {
+    state.peer.discover_peers().await.map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn respond_peer_approval(
+    request_id: String,
+    allow: bool,
+    remember: bool,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    Ok(state.peer.respond_approval(&request_id, allow, remember).await)
+}
+
+#[tauri::command]
+pub async fn revoke_trusted_peer(
+    pubkey_b64: String,
+    state: State<'_, AppState>,
+) -> Result<PeerRuntimeStatus, String> {
+    state
+        .peer
+        .revoke_trusted_peer(&pubkey_b64)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn disconnect_incoming_peers(state: State<'_, AppState>) -> Result<usize, String> {
+    Ok(state.peer.disconnect_all_incoming().await)
+}
+
+#[tauri::command]
+pub async fn request_local_stream_permissions() -> Result<LocalStreamPermissions, String> {
+    tokio::task::spawn_blocking(bastion_core::peer::request_local_stream_permissions)
+        .await
+        .map_err(|e| err_to_ipc(BastionError::Desktop(e.to_string())))
+}
+
+#[tauri::command]
+pub fn open_macos_privacy_pane(pane: String) -> Result<(), String> {
+    let url = match pane.trim() {
+        "screen_recording" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        "accessibility" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
+        _ => {
+            return Err(err_to_ipc(BastionError::SafetyBlocked(
+                "仅支持打开系统屏幕录制或辅助功能设置".into(),
+            )));
+        }
+    };
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| err_to_ipc(BastionError::Io(e)))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+    }
+    Ok(())
 }
 
 #[tauri::command]

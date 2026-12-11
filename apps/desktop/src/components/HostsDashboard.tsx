@@ -8,13 +8,15 @@ import {
   Monitor,
   Pencil,
   Plus,
+  Radio,
   Search,
   Server,
   Terminal,
   Trash2,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import type { HostProfile } from "../types";
+import type { DiscoveredPeer, HostProfile, PeerRuntimeStatus } from "../types";
+import { PeerDevicesView } from "./PeerDevicesView";
 import { ACCENT_COLORS, Button, EmptyState, TextInput } from "./ui";
 
 function formatRelativeTime(iso?: string | null): string | null {
@@ -81,6 +83,18 @@ interface HostsDashboardProps {
   onEditHost: (host: HostProfile) => void;
   onRequestDeleteHost: (host: HostProfile) => void;
   onOpenRawSshConfig: () => void;
+  peerStatus: PeerRuntimeStatus | null;
+  discoveredPeers: DiscoveredPeer[];
+  discoveringPeers: boolean;
+  connectingPeerIds: Set<string>;
+  onRefreshPeers: () => Promise<void>;
+  onTogglePeerHost: (enabled: boolean) => Promise<void>;
+  onOpenPeerSettings: () => void;
+  onDisconnectIncomingPeers: () => Promise<void>;
+  onRequestPeerPermissions: () => Promise<void>;
+  onOpenPeerPrivacyPane: (pane: "screen_recording" | "accessibility") => Promise<void>;
+  onConnectPeer: (peer: DiscoveredPeer) => Promise<void>;
+  onConnectPeerWithPassword: (peer: DiscoveredPeer) => void;
 }
 
 export function HostsDashboard({
@@ -101,6 +115,18 @@ export function HostsDashboard({
   onEditHost,
   onRequestDeleteHost,
   onOpenRawSshConfig,
+  peerStatus,
+  discoveredPeers,
+  discoveringPeers,
+  connectingPeerIds,
+  onRefreshPeers,
+  onTogglePeerHost,
+  onOpenPeerSettings,
+  onDisconnectIncomingPeers,
+  onRequestPeerPermissions,
+  onOpenPeerPrivacyPane,
+  onConnectPeer,
+  onConnectPeerWithPassword,
 }: HostsDashboardProps) {
   const [quickSpec, setQuickSpec] = useState("");
   const [search, setSearch] = useState("");
@@ -138,16 +164,23 @@ export function HostsDashboard({
     const items: Array<{
       label: string;
       count: number;
-      kind: "all" | "vault" | "ssh_config" | "desktop" | "custom";
+      kind: "all" | "vault" | "ssh_config" | "desktop" | "peer" | "custom";
     }> = [
       { label: "全部", count: allHosts.length, kind: "all" },
       { label: "已保存", count: vaultHosts.length, kind: "vault" },
       { label: "SSH Config", count: sshConfigHosts.length, kind: "ssh_config" },
       { label: "远程桌面", count: desktopCount, kind: "desktop" },
+      { label: "直连设备", count: discoveredPeers.length, kind: "peer" },
     ];
     const customCounts = new Map<string, number>();
     for (const h of vaultHosts) {
-      if (h.group && h.group !== "默认" && h.group !== "SSH Config" && h.group !== "远程桌面") {
+      if (
+        h.group &&
+        h.group !== "默认" &&
+        h.group !== "SSH Config" &&
+        h.group !== "远程桌面" &&
+        h.group !== "直连设备"
+      ) {
         customCounts.set(h.group, (customCounts.get(h.group) ?? 0) + 1);
       }
     }
@@ -155,7 +188,7 @@ export function HostsDashboard({
       items.push({ label: g, count: customCounts.get(g) ?? 0, kind: "custom" });
     }
     return items;
-  }, [allHosts.length, vaultHosts, sshConfigHosts]);
+  }, [allHosts.length, vaultHosts, sshConfigHosts, discoveredPeers.length]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -193,6 +226,12 @@ export function HostsDashboard({
 
   const defaultCreateTarget = selectedGroup === "SSH Config" ? "ssh_config" : "vault";
   const isDesktopGroup = selectedGroup === "远程桌面";
+  const isPeerGroup = selectedGroup === "直连设备";
+
+  const trimmedQuick = quickSpec.trim();
+  const quickIsPeer =
+    trimmedQuick.toLowerCase().startsWith("peer://") ||
+    /^\d{3}[\s-]?\d{3}[\s-]?\d{3}$/.test(trimmedQuick);
 
   return (
     <div className="hosts-layout" data-testid="hosts-dashboard">
@@ -208,19 +247,29 @@ export function HostsDashboard({
                 data-testid={`sidebar-group-${g.label}`}
                 className={`nav-item${selectedGroup === g.label ? " active" : ""}`}
                 style={{ width: "100%" }}
-                onClick={() => setSelectedGroup(g.label)}
+                onClick={() => {
+                  setSelectedGroup(g.label);
+                  if (g.kind === "peer") {
+                    void onRefreshPeers();
+                  }
+                }}
               >
                 <span className="nav-item-label">
                   {g.kind === "ssh_config" ? (
                     <FileCode2 size={13} />
                   ) : g.kind === "desktop" ? (
                     <Monitor size={13} />
+                  ) : g.kind === "peer" ? (
+                    <Radio size={13} />
                   ) : g.kind === "all" ? (
                     <Layers size={13} />
                   ) : (
                     <Server size={13} />
                   )}
                   <span>{g.label}</span>
+                  {g.kind === "peer" && peerStatus?.host_enabled && (
+                    <span className="nav-live-dot" />
+                  )}
                 </span>
                 <span className="nav-count mono">{g.count}</span>
               </button>
@@ -249,20 +298,24 @@ export function HostsDashboard({
         <div className="hosts-main-inner">
           <div className="quick-connect-bar">
             <span className="quick-connect-prefix mono">
-              {quickSpec.trim().toLowerCase().startsWith("stream://")
-                ? "stream"
-                : quickSpec.trim().toLowerCase().startsWith("rdp://")
-                  ? "rdp"
-                  : quickSpec.trim().toLowerCase().startsWith("vnc://")
-                    ? "vnc"
-                    : "ssh"}
+              {quickIsPeer
+                ? "peer"
+                : trimmedQuick.toLowerCase().startsWith("stream://")
+                  ? "stream"
+                  : trimmedQuick.toLowerCase().startsWith("rdp://")
+                    ? "rdp"
+                    : trimmedQuick.toLowerCase().startsWith("vnc://")
+                      ? "vnc"
+                      : "ssh"}
             </span>
             <input
               className="quick-connect-input mono"
               data-testid="quick-connect-input"
               value={quickSpec}
               onChange={(e) => setQuickSpec(e.target.value)}
-              placeholder="user@host · rdp:// · vnc://"
+              placeholder={
+                isPeerGroup ? "输入 9 位设备 ID" : "user@host · rdp:// · vnc:// · 9 位设备 ID"
+              }
               onKeyDown={(e) => {
                 if (e.key === "Enter") submitQuick();
               }}
@@ -292,7 +345,24 @@ export function HostsDashboard({
             </Button>
           </div>
 
-          <div className="hosts-header-row">
+          {isPeerGroup ? (
+            <PeerDevicesView
+              status={peerStatus}
+              peers={discoveredPeers}
+              discovering={discoveringPeers}
+              connectingDeviceIds={connectingPeerIds}
+              onRefresh={onRefreshPeers}
+              onToggleHost={onTogglePeerHost}
+              onOpenSettings={onOpenPeerSettings}
+              onDisconnectIncoming={onDisconnectIncomingPeers}
+              onRequestPermissions={onRequestPeerPermissions}
+              onOpenPrivacyPane={onOpenPeerPrivacyPane}
+              onConnectPeer={onConnectPeer}
+              onConnectPeerWithPassword={onConnectPeerWithPassword}
+            />
+          ) : (
+            <>
+              <div className="hosts-header-row">
             <span className="section-heading">{selectedGroup}</span>
             <div className="hosts-header-right">
               <TextInput
@@ -544,6 +614,8 @@ export function HostsDashboard({
                 );
               })}
             </div>
+          )}
+            </>
           )}
         </div>
       </div>

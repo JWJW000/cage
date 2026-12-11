@@ -5,6 +5,7 @@ mod updater;
 use base64::Engine as _;
 use bastion_core::desktop::DesktopSessionRegistry;
 use bastion_core::local_pty::LocalPtyRegistry;
+use bastion_core::peer::{PeerHostEvent, PeerHostManager};
 use bastion_core::ssh::{SshSessionRegistry, TerminalExitEvent, TerminalOutputChunk};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ pub struct AppState {
     pub ssh: Arc<SshSessionRegistry>,
     pub local_pty: Arc<LocalPtyRegistry>,
     pub desktop: Arc<DesktopSessionRegistry>,
+    pub peer: Arc<PeerHostManager>,
     pub output_tx: mpsc::UnboundedSender<TerminalOutputChunk>,
     pub exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
     pub active_connects: Arc<tokio::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>>,
@@ -176,17 +178,20 @@ pub fn run() {
     let ssh_reg = Arc::new(SshSessionRegistry::new());
     let local_pty_reg = Arc::new(LocalPtyRegistry::new());
     let desktop_reg = Arc::new(DesktopSessionRegistry::new());
+    let peer_mgr = Arc::new(PeerHostManager::new());
     let active_connects = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
     let state = AppState {
         ssh: Arc::clone(&ssh_reg),
         local_pty: Arc::clone(&local_pty_reg),
         desktop: Arc::clone(&desktop_reg),
+        peer: Arc::clone(&peer_mgr),
         output_tx,
         exit_tx,
         active_connects: Arc::clone(&active_connects),
     };
 
+    let setup_peer = Arc::clone(&peer_mgr);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -205,6 +210,23 @@ pub fn run() {
                 while let Some(evt) = exit_rx.recv().await {
                     let _ = exit_handle.emit("bastion://term-exit", &evt);
                 }
+            });
+
+            let peer_handle = handle.clone();
+            let peer_bg = Arc::clone(&setup_peer);
+            tauri::async_runtime::spawn(async move {
+                peer_bg
+                    .set_event_callback(Arc::new(move |evt: PeerHostEvent| match evt {
+                        PeerHostEvent::IncomingApproval(req) => {
+                            tray::reveal_main_window(&peer_handle);
+                            let _ = peer_handle.emit("bastion://peer-incoming-approval", &req);
+                        }
+                        PeerHostEvent::StatusChanged => {
+                            let _ = peer_handle.emit("bastion://peer-status-changed", ());
+                        }
+                    }))
+                    .await;
+                peer_bg.start_background_services().await;
             });
 
             if let Some(win) = app.get_webview_window("main") {
@@ -229,7 +251,16 @@ pub fn run() {
             commands::save_settings,
             commands::connect_ssh,
             commands::connect_desktop,
+            commands::connect_peer_desktop,
             commands::desktop_send_input,
+            commands::get_peer_status,
+            commands::update_peer_config,
+            commands::discover_peers,
+            commands::respond_peer_approval,
+            commands::revoke_trusted_peer,
+            commands::disconnect_incoming_peers,
+            commands::request_local_stream_permissions,
+            commands::open_macos_privacy_pane,
             commands::cancel_connect,
             commands::open_local_shell,
             commands::disconnect_session,
@@ -272,12 +303,14 @@ pub fn run() {
             let ssh = Arc::clone(&ssh_reg);
             let pty = Arc::clone(&local_pty_reg);
             let desktop = Arc::clone(&desktop_reg);
+            let peer = Arc::clone(&peer_mgr);
             let connects = Arc::clone(&active_connects);
             tauri::async_runtime::block_on(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(2), async {
                     for (_, abort_handle) in connects.lock().await.drain() {
                         abort_handle.abort();
                     }
+                    peer.disconnect_all_incoming().await;
                     desktop.disconnect_all().await;
                     pty.close_all().await;
                     ssh.disconnect_all().await;

@@ -9,7 +9,7 @@ import Foundation
 import ScreenCaptureKit
 import VideoToolbox
 
-let AGENT_VERSION = "1.0.1"
+let AGENT_VERSION = "1.0.2"
 
 // Wire frame tags (encrypted inside AES-256-GCM envelopes)
 let TAG_HELLO: UInt8 = 0x00
@@ -663,7 +663,10 @@ func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bit
 func emitReady(_ msg: String, readyFilePath: String?) {
     if let path = readyFilePath {
         let line = msg + "\n"
-        let fd = Darwin.open(path, O_WRONLY)
+        var fd = Darwin.open(path, O_WRONLY)
+        if fd < 0 {
+            fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        }
         if fd >= 0 {
             let data = Data(line.utf8)
             var offset = 0
@@ -703,20 +706,29 @@ struct BastionStreamMain {
         signal(SIGPIPE, SIG_IGN)
         let args = CommandLine.arguments
 
+        let sessionFilePath = argValue(after: "--session-file", in: args)
+        let readyFilePath = argValue(after: "--ready-file", in: args)
+
         if args.contains("--version") {
-            emitReady("bastion-stream \(AGENT_VERSION)", readyFilePath: nil)
+            emitReady("bastion-stream \(AGENT_VERSION)", readyFilePath: readyFilePath)
+            exit(0)
+        }
+
+        if args.contains("--request-permissions") {
+            _ = CGRequestScreenCaptureAccess()
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            let ax = AXIsProcessTrustedWithOptions(opts) ? 1 : 0
+            let sr = CGPreflightScreenCaptureAccess() ? 1 : 0
+            emitReady("SCREEN_RECORDING=\(sr) ACCESSIBILITY=\(ax)", readyFilePath: readyFilePath)
             exit(0)
         }
 
         if args.contains("--check-permissions") {
             let sr = CGPreflightScreenCaptureAccess() ? 1 : 0
             let ax = AXIsProcessTrusted() ? 1 : 0
-            emitReady("SCREEN_RECORDING=\(sr)\nACCESSIBILITY=\(ax)", readyFilePath: nil)
+            emitReady("SCREEN_RECORDING=\(sr) ACCESSIBILITY=\(ax)", readyFilePath: readyFilePath)
             exit(0)
         }
-
-        let sessionFilePath = argValue(after: "--session-file", in: args)
-        let readyFilePath = argValue(after: "--ready-file", in: args)
 
         let rawConfigLine: String?
         if let path = sessionFilePath {

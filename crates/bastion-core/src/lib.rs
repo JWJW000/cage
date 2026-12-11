@@ -2,6 +2,7 @@ pub mod desktop;
 pub mod keychain;
 pub mod known_hosts;
 pub mod local_pty;
+pub mod peer;
 pub mod ssh;
 pub mod ssh_config;
 pub mod test_server;

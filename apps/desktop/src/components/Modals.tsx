@@ -1487,7 +1487,10 @@ export function QuickConnectModal({
       run: () => void;
     }> = [];
 
+    const isPeerId =
+      q.startsWith("peer://") || /^\d{3}[\s-]?\d{3}[\s-]?\d{3}$/.test(q);
     if (
+      isPeerId ||
       q.includes("@") ||
       q.includes(".") ||
       q.startsWith("rdp://") ||
@@ -1498,13 +1501,15 @@ export function QuickConnectModal({
       list.push({
         id: "__quick__",
         title: query.trim(),
-        right: q.startsWith("rdp://")
-          ? "RDP"
-          : q.startsWith("vnc://")
-            ? "VNC"
-            : q.startsWith("stream://")
-              ? "视频流"
-              : "直连",
+        right: isPeerId
+          ? "直连设备"
+          : q.startsWith("rdp://")
+            ? "RDP"
+            : q.startsWith("vnc://")
+              ? "VNC"
+              : q.startsWith("stream://")
+                ? "视频流"
+                : "直连",
         run: () => onQuickConnect(query.trim()),
       });
     }

@@ -9,9 +9,15 @@ import type {
   ConnectRequest,
   DesktopConnectRequest,
   DesktopInputEvent,
+  DiscoveredPeer,
   HostProfile,
+  IncomingApprovalEvent,
   LocalSshKeyInfo,
+  LocalStreamPermissions,
   MonoFontOption,
+  PeerConnectRequest,
+  PeerHostConfigUpdate,
+  PeerRuntimeStatus,
   ServerTelemetry,
   SessionSummary,
   SftpDirListing,
@@ -684,5 +690,186 @@ export async function subscribeTerminalEvents(
     un2();
     un3();
     un4();
+  };
+}
+
+let demoPeerStatus: PeerRuntimeStatus = {
+  device_id: "482910374",
+  formatted_device_id: "482 910 374",
+  device_name: "MacBook Pro",
+  pubkey_b64: "demo-self-pubkey",
+  fingerprint: "a1b2c3d4e5f60718",
+  host_enabled: false,
+  allow_approval: true,
+  has_access_password: false,
+  relay_addr: null,
+  has_relay_token: false,
+  relay_connected: false,
+  relay_error: null,
+  lan_listen_port: null,
+  lan_addrs: ["192.168.31.48"],
+  active_incoming: [],
+  trusted_peers: [],
+  permissions: {
+    screen_recording: true,
+    accessibility: true,
+    agent_ready: true,
+    supported: true,
+  },
+};
+
+const demoDiscoveredPeers: DiscoveredPeer[] = [
+  {
+    device_id: "739204815",
+    device_name: "Mac mini",
+    pubkey_b64: "demo-macmini-pubkey",
+    fingerprint: "98f7e6d5c4b3a210",
+    os: "macOS",
+    arch: "aarch64",
+    lan_addrs: ["192.168.31.117:21118"],
+    via_lan: true,
+    via_relay: true,
+    has_password: true,
+    allow_approval: true,
+    is_trusted: false,
+    last_seen_ms: Date.now(),
+  },
+];
+
+export async function getPeerStatus(checkPermissions = false): Promise<PeerRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    return structuredClone(demoPeerStatus);
+  }
+  return invoke<PeerRuntimeStatus>("get_peer_status", { checkPermissions });
+}
+
+export async function updatePeerConfig(patch: PeerHostConfigUpdate): Promise<PeerRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    if (patch.device_name != null && patch.device_name.trim()) {
+      demoPeerStatus.device_name = patch.device_name.trim();
+    }
+    if (patch.host_enabled != null) {
+      demoPeerStatus.host_enabled = patch.host_enabled;
+      demoPeerStatus.lan_listen_port = patch.host_enabled ? 21118 : null;
+    }
+    if (patch.allow_approval != null) {
+      demoPeerStatus.allow_approval = patch.allow_approval;
+    }
+    if (patch.access_password != null) {
+      demoPeerStatus.has_access_password = patch.access_password.trim().length > 0;
+    }
+    if (patch.relay_addr != null) {
+      const cleaned = patch.relay_addr.trim();
+      demoPeerStatus.relay_addr = cleaned ? (cleaned.includes(":") ? cleaned : `${cleaned}:24433`) : null;
+      demoPeerStatus.relay_connected = Boolean(demoPeerStatus.host_enabled && demoPeerStatus.relay_addr);
+    }
+    if (patch.relay_token != null) {
+      demoPeerStatus.has_relay_token = patch.relay_token.trim().length > 0;
+    }
+    return structuredClone(demoPeerStatus);
+  }
+  return invoke<PeerRuntimeStatus>("update_peer_config", { patch });
+}
+
+export async function discoverPeers(): Promise<DiscoveredPeer[]> {
+  if (!isTauriRuntime()) {
+    return structuredClone(demoDiscoveredPeers);
+  }
+  return invoke<DiscoveredPeer[]>("discover_peers");
+}
+
+export async function connectPeerDesktop(
+  req: PeerConnectRequest,
+  onFrame: (bytes: Uint8Array) => void,
+  connectId?: string,
+): Promise<SessionSummary> {
+  if (!isTauriRuntime()) {
+    return demoBackend.connectDesktop(
+      {
+        name: req.target_name || req.target_device_id,
+        protocol: "vnc",
+        hostname: req.lan_addrs[0] || req.target_device_id,
+        port: 21118,
+        username: "",
+        width: req.width,
+        height: req.height,
+        host_key_policy: "strict",
+      },
+      onFrame,
+    );
+  }
+  const channel = new Channel<ArrayBuffer | Uint8Array | number[]>();
+  channel.onmessage = (payload) => {
+    if (payload instanceof Uint8Array) {
+      onFrame(payload);
+    } else if (payload instanceof ArrayBuffer) {
+      onFrame(new Uint8Array(payload));
+    } else if (Array.isArray(payload)) {
+      onFrame(new Uint8Array(payload));
+    }
+  };
+  return invoke<SessionSummary>("connect_peer_desktop", {
+    req,
+    connectId: connectId ?? null,
+    onFrame: channel,
+  });
+}
+
+export async function respondPeerApproval(
+  requestId: string,
+  allow: boolean,
+  remember: boolean,
+): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>("respond_peer_approval", { requestId, allow, remember });
+}
+
+export async function revokeTrustedPeer(pubkeyB64: string): Promise<PeerRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    demoPeerStatus.trusted_peers = demoPeerStatus.trusted_peers.filter(
+      (p) => p.pubkey_b64 !== pubkeyB64,
+    );
+    return structuredClone(demoPeerStatus);
+  }
+  return invoke<PeerRuntimeStatus>("revoke_trusted_peer", { pubkeyB64 });
+}
+
+export async function disconnectIncomingPeers(): Promise<number> {
+  if (!isTauriRuntime()) {
+    const n = demoPeerStatus.active_incoming.length;
+    demoPeerStatus.active_incoming = [];
+    return n;
+  }
+  return invoke<number>("disconnect_incoming_peers");
+}
+
+export async function requestLocalStreamPermissions(): Promise<LocalStreamPermissions> {
+  if (!isTauriRuntime()) {
+    return { screen_recording: true, accessibility: true, agent_ready: true, supported: true };
+  }
+  return invoke<LocalStreamPermissions>("request_local_stream_permissions");
+}
+
+export async function openMacosPrivacyPane(
+  pane: "screen_recording" | "accessibility",
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke("open_macos_privacy_pane", { pane });
+}
+
+export async function subscribePeerEvents(handlers: {
+  onIncomingApproval: (req: IncomingApprovalEvent) => void;
+  onStatusChanged: () => void;
+}): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const un1 = await listen<IncomingApprovalEvent>("bastion://peer-incoming-approval", (e) =>
+    handlers.onIncomingApproval(e.payload),
+  );
+  const un2 = await listen("bastion://peer-status-changed", () => handlers.onStatusChanged());
+  return () => {
+    un1();
+    un2();
   };
 }

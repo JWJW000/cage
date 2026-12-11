@@ -1,7 +1,7 @@
 class Bastion < Formula
   desc "Native Rust SSH, SFTP, and Port Forwarding Workbench CLI"
   homepage "https://github.com/JWJW000/cage"
-  version "0.11.1"
+  version "0.11.2"
   license "MIT"
 
   on_macos do

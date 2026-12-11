@@ -24,4 +24,5 @@ ironrdp-tls.workspace = true
 vnc-rs.workspace = true
 picky.workspace = true
 rustls.workspace = true
+ring.workspace = true
 sha2 = "0.10"

@@ -108,7 +108,7 @@ type PendingConnectFlow =
 interface PendingConnection {
   id: string;
   hostKey: string;
-  protocol: "ssh" | "rdp" | "vnc";
+  protocol: "ssh" | "rdp" | "vnc" | "stream";
   label: string;
   username: string;
   hostname: string;
@@ -125,7 +125,7 @@ interface PendingConnection {
 }
 
 function isDesktopSession(s?: SessionSummary | null): boolean {
-  return s?.kind === "rdp" || s?.kind === "vnc";
+  return s?.kind === "rdp" || s?.kind === "vnc" || s?.kind === "stream";
 }
 
 function formatConnectPhase(phase?: ConnectPhase | null, isDesktop = false): string {
@@ -238,10 +238,13 @@ function estimateDesktopSize(): { width: number; height: number } {
 function parseQuickSpec(
   raw: string,
   defaultUser: string,
-): { protocol: "ssh" | "rdp" | "vnc"; username: string; hostname: string; port: number } {
+): { protocol: "ssh" | "rdp" | "vnc" | "stream"; username: string; hostname: string; port: number } {
   let trimmed = raw.trim();
-  let protocol: "ssh" | "rdp" | "vnc" = "ssh";
-  if (/^rdp:\/\//i.test(trimmed)) {
+  let protocol: "ssh" | "rdp" | "vnc" | "stream" = "ssh";
+  if (/^stream:\/\//i.test(trimmed)) {
+    protocol = "stream";
+    trimmed = trimmed.slice(9);
+  } else if (/^rdp:\/\//i.test(trimmed)) {
     protocol = "rdp";
     trimmed = trimmed.slice(6);
   } else if (/^vnc:\/\//i.test(trimmed)) {
@@ -301,7 +304,7 @@ export function App() {
 
   const [hostModalOpen, setHostModalOpen] = useState(false);
   const [hostModalTarget, setHostModalTarget] = useState<"vault" | "ssh_config">("vault");
-  const [hostModalProtocol, setHostModalProtocol] = useState<"ssh" | "rdp" | "vnc">("ssh");
+  const [hostModalProtocol, setHostModalProtocol] = useState<"ssh" | "rdp" | "vnc" | "stream">("ssh");
   const [editingHost, setEditingHost] = useState<HostProfile | null>(null);
   const [desktopLaunch, setDesktopLaunch] = useState<{
     sourceLabel: string;
@@ -309,8 +312,8 @@ export function App() {
     sourceUsername: string;
     tunnelJumpName: string;
     tunnelSessionId?: string | null;
-    defaultProtocol?: "rdp" | "vnc";
-    detectedProtocol?: "rdp" | "vnc" | null;
+    defaultProtocol?: "rdp" | "vnc" | "stream";
+    detectedProtocol?: "rdp" | "vnc" | "stream" | null;
     detectedPort?: number | null;
     desktopEnvAvailable?: boolean;
   } | null>(null);
@@ -904,7 +907,9 @@ export function App() {
       hostKeyOverride?: string,
       reusePendingId?: string,
     ) => {
-      const proto: "rdp" | "vnc" = req.protocol.toLowerCase() === "vnc" ? "vnc" : "rdp";
+      const rawProto = req.protocol.toLowerCase();
+      const proto: "rdp" | "vnc" | "stream" =
+        rawProto === "stream" ? "stream" : rawProto === "vnc" ? "vnc" : "rdp";
       const hostKey =
         hostKeyOverride ??
         req.host_id ??
@@ -1085,24 +1090,23 @@ export function App() {
         boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
       const proto = (host.protocol || "ssh").toLowerCase();
 
-      if (proto === "rdp" || proto === "vnc") {
+      if (proto === "rdp" || proto === "vnc" || proto === "stream") {
         const est = estimateDesktopSize();
         const width = host.desktop_width || est.width;
         const height = host.desktop_height || est.height;
-        const matchingLiveSsh = host.proxy_jump
-          ? sessions.find(
-              (s) =>
-                s.kind === "ssh" &&
-                !exitedIds.has(s.session_id) &&
-                (s.label === host.proxy_jump || s.hostname === host.proxy_jump),
-            )
-          : undefined;
+        const matchingLiveSsh = sessions.find(
+          (s) =>
+            s.kind === "ssh" &&
+            !exitedIds.has(s.session_id) &&
+            ((host.proxy_jump && (s.label === host.proxy_jump || s.hostname === host.proxy_jump)) ||
+              (proto === "stream" && (s.label === host.name || s.hostname === host.hostname))),
+        );
         const desktopReq: DesktopConnectRequest = {
           host_id: host.source === "vault" ? host.id : null,
           name: host.name,
           protocol: proto,
           hostname: host.hostname,
-          port: host.port || (proto === "rdp" ? 3389 : 5900),
+          port: host.port || (proto === "stream" ? 22 : proto === "rdp" ? 3389 : 5900),
           username: host.username,
           domain: host.domain ?? null,
           password: transientPassword || null,
@@ -1164,7 +1168,7 @@ export function App() {
       return (
         (boot?.vault_hosts ?? []).find((h) => {
           const p = (h.protocol || "ssh").toLowerCase();
-          if (p !== "rdp" && p !== "vnc") return false;
+          if (p !== "rdp" && p !== "vnc" && p !== "stream") return false;
           return h.proxy_jump === label || h.hostname === hostname;
         }) ?? null
       );
@@ -1173,13 +1177,13 @@ export function App() {
   );
 
   const inferDefaultDesktopProtocol = useCallback(
-    (label: string, hostname: string, osName?: string | null): "rdp" | "vnc" => {
-      if (osName && /darwin|mac/i.test(osName)) return "vnc";
+    (label: string, hostname: string, osName?: string | null): "rdp" | "vnc" | "stream" => {
+      if (osName && /darwin|mac/i.test(osName)) return "stream";
       if (
         /(?:^|[-_. ])(mac|macos|macmini|macbook|imac|darwin)(?:$|[-_. 0-9])/i.test(label) ||
         /(?:^|[-_. ])(mac|macos|macmini|macbook|imac|darwin)(?:$|[-_. 0-9])/i.test(hostname)
       ) {
-        return "vnc";
+        return "stream";
       }
       return "rdp";
     },
@@ -1189,6 +1193,7 @@ export function App() {
   const handleOpenDesktopFromSshSession = useCallback(
     async (session: SessionSummary) => {
       const tel = telemetryBySession[session.session_id];
+      const isDarwin = Boolean(tel?.os_name && /darwin|mac/i.test(tel.os_name));
       const linked = findLinkedDesktopHost(session.label, session.hostname);
       const detectedProto =
         tel?.desktop_protocol && tel.desktop_port
@@ -1196,13 +1201,16 @@ export function App() {
             ? "vnc"
             : "rdp"
           : null;
-      const linkedMatchesDetected = Boolean(
+      const linkedProto = (linked?.protocol || "").toLowerCase();
+      const linkedMatchesLive = Boolean(
         linked &&
-          (!detectedProto ||
-            ((linked.protocol || "").toLowerCase() === detectedProto &&
-              (linked.port || (detectedProto === "vnc" ? 5900 : 3389)) === tel?.desktop_port)),
+          (isDarwin
+            ? linkedProto === "stream" || linkedProto === "vnc"
+            : !detectedProto ||
+              (linkedProto === detectedProto &&
+                (linked.port || (detectedProto === "vnc" ? 5900 : 3389)) === tel?.desktop_port)),
       );
-      if (linked && linkedMatchesDetected) {
+      if (linked && linkedMatchesLive) {
         await handleConnectHost(linked);
         return;
       }
@@ -1215,6 +1223,32 @@ export function App() {
       const jumpSpec = hasAlias
         ? session.label
         : `${session.username}@${session.hostname}:${session.port || 22}`;
+
+      // On macOS targets, prefer native 60fps hardware H.264 stream (zero Screen Sharing ACL friction)
+      if (isDarwin) {
+        const est = estimateDesktopSize();
+        const policy: HostKeyPolicy =
+          boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
+        const desktopReq: DesktopConnectRequest = {
+          name: `${session.label} · 桌面`,
+          protocol: "stream",
+          hostname: session.hostname,
+          port: session.port || 22,
+          username: session.username,
+          proxy_jump: jumpSpec,
+          tunnel_session_id: session.session_id,
+          width: est.width,
+          height: est.height,
+          host_key_policy: policy,
+        };
+        await executeDesktopConnect(
+          desktopReq,
+          false,
+          undefined,
+          `session-desktop:${session.session_id}:stream`,
+        );
+        return;
+      }
 
       if (detectedProto && tel?.desktop_port) {
         const est = estimateDesktopSize();
@@ -1319,7 +1353,7 @@ export function App() {
       const parsed = parseQuickSpec(spec, boot?.default_user ?? "root");
       const policy: HostKeyPolicy =
         boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
-      if (parsed.protocol === "rdp" || parsed.protocol === "vnc") {
+      if (parsed.protocol === "rdp" || parsed.protocol === "vnc" || parsed.protocol === "stream") {
         const est = estimateDesktopSize();
         const desktopReq: DesktopConnectRequest = {
           protocol: parsed.protocol,
@@ -1914,6 +1948,7 @@ export function App() {
     if (reconnectBySession[s.session_id]) return "tab-dot reconnecting";
     if (exitedIds.has(s.session_id)) return "tab-dot exited";
     if (s.kind === "local") return "tab-dot local";
+    if (s.kind === "stream") return "tab-dot stream";
     if (s.kind === "rdp") return "tab-dot rdp";
     if (s.kind === "vnc") return "tab-dot vnc";
     return "tab-dot";
@@ -1926,7 +1961,8 @@ export function App() {
   }, [activeSession, findLinkedDesktopHost]);
   const activeSshDesktopReady = Boolean(
     activeSshLinkedDesktop ||
-      (currentTelemetry?.desktop_protocol && currentTelemetry?.desktop_port),
+      (currentTelemetry?.desktop_protocol && currentTelemetry?.desktop_port) ||
+      (currentTelemetry?.os_name && /darwin|mac/i.test(currentTelemetry.os_name)),
   );
   const sessionTunnelCount = activeSession
     ? activeTunnels.filter((t) => t.session_id === activeSession.session_id).length
@@ -2094,11 +2130,13 @@ export function App() {
               setEditingHost(h);
               setHostModalTarget(h.source === "ssh_config" ? "ssh_config" : "vault");
               setHostModalProtocol(
-                h.protocol?.toLowerCase() === "rdp"
-                  ? "rdp"
-                  : h.protocol?.toLowerCase() === "vnc"
-                    ? "vnc"
-                    : "ssh",
+                h.protocol?.toLowerCase() === "stream"
+                  ? "stream"
+                  : h.protocol?.toLowerCase() === "rdp"
+                    ? "rdp"
+                    : h.protocol?.toLowerCase() === "vnc"
+                      ? "vnc"
+                      : "ssh",
               );
               setHostModalOpen(true);
             }}
@@ -2254,7 +2292,7 @@ export function App() {
                   <span className={sessionDotClass(activeSession)} />
                   {isDesktopSession(activeSession) && (
                     <span className={`host-proto-pill mono is-${activeSession.kind}`}>
-                      {activeSession.kind.toUpperCase()}
+                      {activeSession.kind === "stream" ? "视频流" : activeSession.kind.toUpperCase()}
                     </span>
                   )}
                   <span className="session-toolbar-title">{activeSession.label}</span>
@@ -2268,7 +2306,12 @@ export function App() {
                     <span className="session-toolbar-endpoint mono" data-testid="desktop-toolbar-meta">
                       {activeSession.username ? `${activeSession.username}@` : ""}
                       {activeSession.hostname}
-                      {activeSession.port !== (activeSession.kind === "rdp" ? 3389 : 5900)
+                      {activeSession.port !==
+                      (activeSession.kind === "stream"
+                        ? 22
+                        : activeSession.kind === "rdp"
+                          ? 3389
+                          : 5900)
                         ? `:${activeSession.port}`
                         : ""}
                       {(() => {
@@ -2997,8 +3040,17 @@ export function App() {
             const est = estimateDesktopSize();
             const policy: HostKeyPolicy =
               boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
-            const targetHost = payload.useSshTunnel ? "127.0.0.1" : ctx.sourceHostname;
-            const proxyJump = payload.useSshTunnel ? ctx.tunnelJumpName : null;
+            const isStream = payload.protocol === "stream";
+            const targetHost = isStream
+              ? ctx.sourceHostname
+              : payload.useSshTunnel
+                ? "127.0.0.1"
+                : ctx.sourceHostname;
+            const proxyJump = isStream
+              ? ctx.tunnelJumpName
+              : payload.useSshTunnel
+                ? ctx.tunnelJumpName
+                : null;
 
             let savedHostId: string | null = null;
             if (payload.saveProfile) {
@@ -3010,21 +3062,23 @@ export function App() {
                 hostname: targetHost,
                 port: payload.port,
                 username: payload.username,
-                auth_kind: "password",
+                auth_kind: isStream ? "auto" : "password",
                 identity_file: null,
                 proxy_jump: proxyJump,
                 group: existingDesktop?.group || "桌面主机",
                 tags: existingDesktop?.tags ?? [],
-                color: payload.protocol === "rdp" ? "blue" : "amber",
+                color: isStream ? "green" : payload.protocol === "rdp" ? "blue" : "amber",
                 startup_command: null,
                 keepalive_secs: 20,
                 forward_agent: false,
                 source: "vault",
                 config_file: null,
                 last_connected_at: existingDesktop?.last_connected_at ?? null,
-                has_saved_password: Boolean(payload.password || existingDesktop?.has_saved_password),
+                has_saved_password: isStream
+                  ? false
+                  : Boolean(payload.password || existingDesktop?.has_saved_password),
               };
-              const saved = await upsertHost(profile, payload.password || null, false);
+              const saved = await upsertHost(profile, isStream ? null : payload.password || null, false);
               savedHostId = saved.id;
               await refreshBootstrap();
             }
@@ -3036,9 +3090,9 @@ export function App() {
               hostname: targetHost,
               port: payload.port,
               username: payload.username,
-              password: payload.password || null,
+              password: isStream ? null : payload.password || null,
               proxy_jump: proxyJump,
-              tunnel_session_id: payload.useSshTunnel ? ctx.tunnelSessionId ?? null : null,
+              tunnel_session_id: isStream || payload.useSshTunnel ? ctx.tunnelSessionId ?? null : null,
               width: est.width,
               height: est.height,
               host_key_policy: policy,

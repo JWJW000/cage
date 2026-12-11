@@ -30,14 +30,15 @@ function formatRelativeTime(iso?: string | null): string | null {
   return `${Math.floor(days / 30)} 个月前`;
 }
 
-function hostProto(host: HostProfile): "ssh" | "rdp" | "vnc" {
+function hostProto(host: HostProfile): "ssh" | "rdp" | "vnc" | "stream" {
   const p = (host.protocol || "ssh").toLowerCase();
+  if (p === "stream") return "stream";
   if (p === "rdp") return "rdp";
   if (p === "vnc") return "vnc";
   return "ssh";
 }
 
-function defaultPortForProto(proto: "ssh" | "rdp" | "vnc"): number {
+function defaultPortForProto(proto: "ssh" | "rdp" | "vnc" | "stream"): number {
   if (proto === "rdp") return 3389;
   if (proto === "vnc") return 5900;
   return 22;
@@ -45,7 +46,7 @@ function defaultPortForProto(proto: "ssh" | "rdp" | "vnc"): number {
 
 function buildCopyCommand(host: HostProfile): string {
   const proto = hostProto(host);
-  if (proto === "rdp" || proto === "vnc") {
+  if (proto === "rdp" || proto === "vnc" || proto === "stream") {
     const auth = host.username ? `${host.username}@` : "";
     const portPart = host.port !== defaultPortForProto(proto) ? `:${host.port}` : "";
     return `${proto}://${auth}${host.hostname}${portPart}`;
@@ -73,7 +74,10 @@ interface HostsDashboardProps {
   onOpenDesktopForHost: (host: HostProfile) => Promise<void>;
   onFocusPendingHost?: (hostId: string) => void;
   onOpenLocalShell: () => Promise<void>;
-  onNewHost: (defaultTarget: "vault" | "ssh_config", defaultProtocol?: "ssh" | "rdp" | "vnc") => void;
+  onNewHost: (
+    defaultTarget: "vault" | "ssh_config",
+    defaultProtocol?: "ssh" | "rdp" | "vnc" | "stream",
+  ) => void;
   onEditHost: (host: HostProfile) => void;
   onRequestDeleteHost: (host: HostProfile) => void;
   onOpenRawSshConfig: () => void;
@@ -129,7 +133,7 @@ export function HostsDashboard({
   const navGroups = useMemo(() => {
     const desktopCount = vaultHosts.filter((h) => {
       const p = hostProto(h);
-      return p === "rdp" || p === "vnc";
+      return p === "rdp" || p === "vnc" || p === "stream";
     }).length;
     const items: Array<{
       label: string;
@@ -159,7 +163,8 @@ export function HostsDashboard({
       const proto = hostProto(h);
       if (selectedGroup === "已保存" && h.source !== "vault") return false;
       if (selectedGroup === "SSH Config" && h.source !== "ssh_config") return false;
-      if (selectedGroup === "远程桌面" && proto !== "rdp" && proto !== "vnc") return false;
+      if (selectedGroup === "远程桌面" && proto !== "rdp" && proto !== "vnc" && proto !== "stream")
+        return false;
       if (
         selectedGroup !== "全部" &&
         selectedGroup !== "已保存" &&
@@ -243,11 +248,13 @@ export function HostsDashboard({
         <div className="hosts-main-inner">
           <div className="quick-connect-bar">
             <span className="quick-connect-prefix mono">
-              {quickSpec.trim().toLowerCase().startsWith("rdp://")
-                ? "rdp"
-                : quickSpec.trim().toLowerCase().startsWith("vnc://")
-                  ? "vnc"
-                  : "ssh"}
+              {quickSpec.trim().toLowerCase().startsWith("stream://")
+                ? "stream"
+                : quickSpec.trim().toLowerCase().startsWith("rdp://")
+                  ? "rdp"
+                  : quickSpec.trim().toLowerCase().startsWith("vnc://")
+                    ? "vnc"
+                    : "ssh"}
             </span>
             <input
               className="quick-connect-input mono"
@@ -362,7 +369,7 @@ export function HostsDashboard({
             <div className="host-list">
               {filtered.map((host) => {
                 const proto = hostProto(host);
-                const isDesktop = proto === "rdp" || proto === "vnc";
+                const isDesktop = proto === "rdp" || proto === "vnc" || proto === "stream";
                 const defPort = defaultPortForProto(proto);
                 const isBusy = connectingHostIds.has(host.id);
                 const isSftpBusy = Boolean(connectingSftpHostIds?.has(host.id));
@@ -414,7 +421,7 @@ export function HostsDashboard({
                           <span className="host-name">{host.name}</span>
                           {isDesktop && (
                             <span className={`host-proto-pill mono is-${proto}`}>
-                              {proto.toUpperCase()}
+                              {proto === "stream" ? "视频流" : proto.toUpperCase()}
                             </span>
                           )}
                           {host.proxy_jump && (

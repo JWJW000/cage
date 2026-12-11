@@ -354,6 +354,7 @@ pub fn validate_host(host: &mut HostProfile) -> Result<()> {
     host.protocol = match host.protocol.trim().to_ascii_lowercase().as_str() {
         "rdp" => "rdp".into(),
         "vnc" => "vnc".into(),
+        "stream" => "stream".into(),
         _ => "ssh".into(),
     };
     host.domain = host

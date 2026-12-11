@@ -735,7 +735,8 @@ export class DemoBackend {
     req: DesktopConnectRequest,
     onFrame: (bytes: Uint8Array) => void,
   ): SessionSummary {
-    const proto = req.protocol.toLowerCase() === "vnc" ? "vnc" : "rdp";
+    const rawProto = req.protocol.toLowerCase();
+    const proto = rawProto === "stream" ? "stream" : rawProto === "vnc" ? "vnc" : "rdp";
     const width = Math.max(640, Math.min(2560, (req.width || 1280) & ~1));
     const height = Math.max(480, Math.min(1600, (req.height || 800) & ~1));
     const sid = `demo-${proto}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -744,7 +745,7 @@ export class DemoBackend {
       host_id: req.host_id ?? null,
       label: req.name || `${req.username}@${req.hostname}`,
       hostname: req.hostname,
-      port: req.port || (proto === "vnc" ? 5900 : 3389),
+      port: req.port || (proto === "stream" ? 22 : proto === "vnc" ? 5900 : 3389),
       username: req.username,
       connected_at: new Date().toISOString(),
       kind: proto,

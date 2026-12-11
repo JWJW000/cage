@@ -333,7 +333,7 @@ export function HostModal({
 }: {
   initial: HostProfile | null;
   defaultTarget?: "vault" | "ssh_config";
-  defaultProtocol?: "ssh" | "rdp" | "vnc";
+  defaultProtocol?: "ssh" | "rdp" | "vnc" | "stream";
   defaultUser: string;
   localKeys: LocalSshKeyInfo[];
   existingHosts: HostProfile[];
@@ -352,12 +352,14 @@ export function HostModal({
   onClose: () => void;
 }) {
   const isEditing = Boolean(initial);
-  const initialProto: "ssh" | "rdp" | "vnc" = initial
+  const initialProto: "ssh" | "rdp" | "vnc" | "stream" = initial
     ? initial.protocol?.toLowerCase() === "rdp"
       ? "rdp"
       : initial.protocol?.toLowerCase() === "vnc"
         ? "vnc"
-        : "ssh"
+        : initial.protocol?.toLowerCase() === "stream"
+          ? "stream"
+          : "ssh"
     : defaultTarget === "ssh_config"
       ? "ssh"
       : defaultProtocol;
@@ -366,7 +368,7 @@ export function HostModal({
       ? `${initial.desktop_width}x${initial.desktop_height}`
       : "";
   const [section, setSection] = useState<HostPropsTab>("connection");
-  const [protocol, setProtocol] = useState<"ssh" | "rdp" | "vnc">(initialProto);
+  const [protocol, setProtocol] = useState<"ssh" | "rdp" | "vnc" | "stream">(initialProto);
   const [target, setTarget] = useState<"vault" | "ssh_config">(
     initial?.source === "ssh_config" ? "ssh_config" : defaultTarget,
   );
@@ -397,7 +399,7 @@ export function HostModal({
   const [clearPassword, setClearPassword] = useState(false);
   const [savingMode, setSavingMode] = useState<null | "save" | "connect">(null);
 
-  const isDesktop = protocol === "rdp" || protocol === "vnc";
+  const isDesktop = protocol === "rdp" || protocol === "vnc" || protocol === "stream";
   const isSshConfig = !isDesktop && target === "ssh_config";
   const jumpCandidates = useMemo(
     () =>
@@ -417,7 +419,7 @@ export function HostModal({
     return Array.from(set);
   }, [existingHosts]);
 
-  const handleProtocolChange = (next: "ssh" | "rdp" | "vnc") => {
+  const handleProtocolChange = (next: "ssh" | "rdp" | "vnc" | "stream") => {
     const defaultPorts = new Set(["", "22", "3389", "5900"]);
     const nextDefaultPort = next === "rdp" ? "3389" : next === "vnc" ? "5900" : "22";
     if (defaultPorts.has(port.trim())) {
@@ -434,9 +436,11 @@ export function HostModal({
 
   const jumpMatchesCandidate = jumpCandidates.some((h) => h.name === proxyJump);
   const showCustomJumpInput = customJumpMode || Boolean(proxyJump && !jumpMatchesCandidate);
-  const showPassword = isDesktop || authKind === "auto" || authKind === "password";
-  const showKeyPicker = !isDesktop && (authKind === "auto" || authKind === "key");
-  const showPassphrase = !isDesktop && authKind === "key";
+  const showPassword =
+    protocol === "rdp" || protocol === "vnc" || authKind === "auto" || authKind === "password";
+  const showKeyPicker =
+    (protocol === "ssh" || protocol === "stream") && (authKind === "auto" || authKind === "key");
+  const showPassphrase = (protocol === "ssh" || protocol === "stream") && authKind === "key";
 
   const canSubmit = Boolean(hostname.trim()) && savingMode === null;
 
@@ -502,7 +506,7 @@ export function HostModal({
           port: effectivePort,
           username: effectiveUsername,
           domain: protocol === "rdp" ? domain.trim() || null : null,
-          auth_kind: isDesktop ? "password" : authKind,
+          auth_kind: protocol === "rdp" || protocol === "vnc" ? "password" : authKind,
           identity_file: effectiveIdentity,
           proxy_jump: proxyJump.trim() || null,
           desktop_width: desktopWidth,
@@ -628,6 +632,7 @@ export function HostModal({
                     onChange={handleProtocolChange}
                     options={[
                       { value: "ssh", label: "SSH" },
+                      { value: "stream", label: "视频流" },
                       { value: "rdp", label: "RDP" },
                       { value: "vnc", label: "VNC" },
                     ]}
@@ -642,7 +647,15 @@ export function HostModal({
                   data-testid="host-input-name"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder={protocol === "rdp" ? "win-server" : protocol === "vnc" ? "ubuntu-gui" : "prod-api"}
+                  placeholder={
+                    protocol === "rdp"
+                      ? "win-server"
+                      : protocol === "vnc"
+                        ? "ubuntu-gui"
+                        : protocol === "stream"
+                          ? "mac-mini"
+                          : "prod-api"
+                  }
                 />
               </Field>
 
@@ -916,12 +929,12 @@ export function DesktopLaunchModal({
   sourceHostname: string;
   sourceUsername: string;
   tunnelJumpName: string;
-  defaultProtocol?: "rdp" | "vnc";
-  detectedProtocol?: "rdp" | "vnc" | null;
+  defaultProtocol?: "rdp" | "vnc" | "stream";
+  detectedProtocol?: "rdp" | "vnc" | "stream" | null;
   detectedPort?: number | null;
   desktopEnvAvailable?: boolean;
   onSubmit: (payload: {
-    protocol: "rdp" | "vnc";
+    protocol: "rdp" | "vnc" | "stream";
     port: number;
     useSshTunnel: boolean;
     username: string;
@@ -930,49 +943,58 @@ export function DesktopLaunchModal({
   }) => Promise<void>;
   onClose: () => void;
 }) {
-  const initProto: "rdp" | "vnc" =
-    detectedProtocol === "vnc"
-      ? "vnc"
-      : detectedProtocol === "rdp"
-        ? "rdp"
-        : defaultProtocol === "vnc"
-          ? "vnc"
-          : "rdp";
-  const [protocol, setProtocol] = useState<"rdp" | "vnc">(initProto);
+  const initProto: "rdp" | "vnc" | "stream" =
+    detectedProtocol === "stream"
+      ? "stream"
+      : detectedProtocol === "vnc"
+        ? "vnc"
+        : detectedProtocol === "rdp"
+          ? "rdp"
+          : defaultProtocol === "stream"
+            ? "stream"
+            : defaultProtocol === "vnc"
+              ? "vnc"
+              : "rdp";
+  const [protocol, setProtocol] = useState<"rdp" | "vnc" | "stream">(initProto);
   const [port, setPort] = useState(
-    String(detectedPort || (initProto === "vnc" ? 5900 : 3389)),
+    String(
+      detectedPort || (initProto === "stream" ? 22 : initProto === "vnc" ? 5900 : 3389),
+    ),
   );
   const [useSshTunnel, setUseSshTunnel] = useState(true);
   const [username, setUsername] = useState(sourceUsername);
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState<null | "connect" | "save">(null);
 
-  const handleProtoSwitch = (next: "rdp" | "vnc") => {
+  const handleProtoSwitch = (next: "rdp" | "vnc" | "stream") => {
     const trimmed = port.trim();
-    if (!trimmed || trimmed === "3389" || trimmed === "5900") {
-      setPort(next === "vnc" ? "5900" : "3389");
+    if (!trimmed || trimmed === "22" || trimmed === "3389" || trimmed === "5900") {
+      setPort(next === "stream" ? "22" : next === "vnc" ? "5900" : "3389");
     }
     setProtocol(next);
   };
 
-  const canConnect = submitting === null && (protocol === "vnc" || Boolean(username.trim()));
+  const canConnect =
+    submitting === null && (protocol === "vnc" || protocol === "stream" || Boolean(username.trim()));
 
   const run = async (saveProfile: boolean) => {
     if (!canConnect) return;
     setSubmitting(saveProfile ? "save" : "connect");
     const parsedPort = Number.parseInt(port, 10);
     const effectivePort = Number.isNaN(parsedPort)
-      ? protocol === "vnc"
-        ? 5900
-        : 3389
+      ? protocol === "stream"
+        ? 22
+        : protocol === "vnc"
+          ? 5900
+          : 3389
       : Math.max(1, Math.min(65535, parsedPort));
     try {
       await onSubmit({
         protocol,
         port: effectivePort,
-        useSshTunnel,
+        useSshTunnel: protocol === "stream" ? false : useSshTunnel,
         username: username.trim(),
-        password,
+        password: protocol === "stream" ? "" : password,
         saveProfile,
       });
     } finally {
@@ -1045,62 +1067,71 @@ export function DesktopLaunchModal({
           value={protocol}
           onChange={handleProtoSwitch}
           options={[
+            { value: "stream", label: "视频流" },
             { value: "rdp", label: "RDP" },
             { value: "vnc", label: "VNC" },
           ]}
         />
       </Field>
 
-      <div className="host-port-grid">
-        <Field label="目标地址">
-          <TextInput
-            mono
-            disabled
-            value={useSshTunnel ? `127.0.0.1 · ↳ ${tunnelJumpName}` : sourceHostname}
-          />
+      {protocol === "stream" ? (
+        <Field label="目标主机">
+          <TextInput mono disabled value={`${sourceHostname} · ${tunnelJumpName}`} />
         </Field>
-        <Field label="端口">
-          <TextInput
-            mono
-            data-testid="desktop-launch-port"
-            value={port}
-            onChange={(e) => setPort(e.target.value)}
-          />
-        </Field>
-      </div>
+      ) : (
+        <>
+          <div className="host-port-grid">
+            <Field label="目标地址">
+              <TextInput
+                mono
+                disabled
+                value={useSshTunnel ? `127.0.0.1 · ↳ ${tunnelJumpName}` : sourceHostname}
+              />
+            </Field>
+            <Field label="端口">
+              <TextInput
+                mono
+                data-testid="desktop-launch-port"
+                value={port}
+                onChange={(e) => setPort(e.target.value)}
+              />
+            </Field>
+          </div>
 
-      <div className="switch-row">
-        <span>通过 SSH 隧道连接</span>
-        <Switch
-          checked={useSshTunnel}
-          onChange={setUseSshTunnel}
-          ariaLabel="通过 SSH 隧道连接"
-          testId="desktop-launch-tunnel-switch"
-        />
-      </div>
+          <div className="switch-row">
+            <span>通过 SSH 隧道连接</span>
+            <Switch
+              checked={useSshTunnel}
+              onChange={setUseSshTunnel}
+              ariaLabel="通过 SSH 隧道连接"
+              testId="desktop-launch-tunnel-switch"
+            />
+          </div>
 
-      <Field label="用户名">
-        <TextInput
-          mono
-          data-testid="desktop-launch-username"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          placeholder={protocol === "vnc" ? "可选" : "Administrator"}
-        />
-      </Field>
+          <Field label="用户名">
+            <TextInput
+              mono
+              data-testid="desktop-launch-username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder={protocol === "vnc" ? "可选" : "Administrator"}
+            />
+          </Field>
 
-      <Field label="密码">
-        <PasswordInput
-          autoFocus
-          data-testid="desktop-launch-password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          placeholder={protocol === "vnc" ? "无密码可留空" : ""}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") void run(false);
-          }}
-        />
-      </Field>
+          <Field label="密码">
+            <PasswordInput
+              autoFocus
+              data-testid="desktop-launch-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder={protocol === "vnc" ? "无密码可留空" : ""}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void run(false);
+              }}
+            />
+          </Field>
+        </>
+      )}
     </Dialog>
   );
 }
@@ -1499,7 +1530,14 @@ export function QuickConnectModal({
         h.username.toLowerCase().includes(q) ||
         proto.includes(q)
       ) {
-        const prefix = proto === "rdp" ? "RDP · " : proto === "vnc" ? "VNC · " : "";
+        const prefix =
+          proto === "stream"
+            ? "视频流 · "
+            : proto === "rdp"
+              ? "RDP · "
+              : proto === "vnc"
+                ? "VNC · "
+                : "";
         const target = h.username ? `${h.username}@${h.hostname}` : h.hostname;
         list.push({
           id: `host:${h.id}`,

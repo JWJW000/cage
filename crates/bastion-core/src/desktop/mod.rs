@@ -1,6 +1,7 @@
 pub mod certs;
 pub mod keymap;
 pub mod rdp;
+pub mod stream;
 pub mod transport;
 pub mod vnc;
 
@@ -20,6 +21,8 @@ pub const FRAME_TYPE_COPY_RECT: u8 = 0x03;
 pub const FRAME_TYPE_CLIPBOARD: u8 = 0x04;
 pub const FRAME_TYPE_STATUS: u8 = 0x05;
 pub const FRAME_TYPE_JPEG_RECT: u8 = 0x06;
+pub const FRAME_TYPE_H264_CONFIG: u8 = 0x07;
+pub const FRAME_TYPE_H264_CHUNK: u8 = 0x08;
 
 pub fn encode_resize_frame(width: u16, height: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
@@ -83,6 +86,24 @@ pub fn encode_status_frame(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + bytes.len());
     out.push(FRAME_TYPE_STATUS);
     out.extend_from_slice(bytes);
+    out
+}
+
+pub fn encode_h264_config_frame(width: u16, height: u16, avcc: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + avcc.len());
+    out.push(FRAME_TYPE_H264_CONFIG);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(avcc);
+    out
+}
+
+pub fn encode_h264_chunk_frame(is_keyframe: bool, ts_us: u64, avcc_data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + avcc_data.len());
+    out.push(FRAME_TYPE_H264_CHUNK);
+    out.push(u8::from(is_keyframe));
+    out.extend_from_slice(&ts_us.to_le_bytes());
+    out.extend_from_slice(avcc_data);
     out
 }
 
@@ -214,6 +235,7 @@ impl DesktopSessionRegistry {
         let proto = match proto.as_str() {
             "vnc" => "vnc",
             "rdp" => "rdp",
+            "stream" => "stream",
             other => {
                 return Err(BastionError::InvalidInput(format!(
                     "不支持的远程桌面协议: {other}"
@@ -221,7 +243,11 @@ impl DesktopSessionRegistry {
             }
         };
         if req.port == 0 {
-            req.port = if proto == "vnc" { 5900 } else { 3389 };
+            req.port = match proto {
+                "vnc" => 5900,
+                "stream" => 22,
+                _ => 3389,
+            };
         }
         req.protocol = proto.to_string();
 
@@ -242,7 +268,18 @@ impl DesktopSessionRegistry {
 
         let (input_tx, input_rx) = mpsc::unbounded_channel::<DesktopInputEvent>();
 
-        let (actual_w, actual_h, task_abort) = if proto == "vnc" {
+        let (actual_w, actual_h, task_abort) = if proto == "stream" {
+            stream::connect_and_spawn(
+                session_id.clone(),
+                &req,
+                existing_tunnel,
+                Arc::clone(&frame_tx),
+                input_rx,
+                exit_tx,
+                &hooks,
+            )
+            .await?
+        } else if proto == "vnc" {
             vnc::connect_and_spawn(
                 session_id.clone(),
                 &req,

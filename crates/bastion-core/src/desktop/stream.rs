@@ -1,0 +1,734 @@
+use super::keymap::dom_code_to_mac_keycode;
+use super::transport::{open_tunneled_stream, DesktopStream};
+use super::{
+    encode_clipboard_frame, encode_h264_chunk_frame, encode_h264_config_frame, encode_resize_frame,
+    encode_status_frame, DesktopConnectRequest, DesktopFrameSender, DesktopInputEvent,
+};
+use crate::ssh::client::{connect_tcp_fast, lazy_keychain_resolver, resolve_jump_spec};
+use crate::ssh::{ConnectHooks, ConnectRequest, ConnectedSshSession, TerminalExitEvent};
+use crate::{BastionError, Result};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use ring::rand::{SecureRandom as _, SystemRandom};
+use russh::ChannelMsg;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::mpsc;
+
+const EMBEDDED_MACOS_AGENT_SWIFT: &str =
+    include_str!("../../../../agents/bastion-stream-macos/main.swift");
+const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.0.1";
+const REMOTE_APP_REL: &str = ".local/share/bastion/BastionStream.app";
+const REMOTE_BIN_REL: &str = ".local/share/bastion/BastionStream.app/Contents/MacOS/bastion-stream";
+
+const TAG_HELLO: u8 = 0x00;
+const TAG_VIDEO_CONFIG: u8 = 0x01;
+const TAG_VIDEO_CHUNK: u8 = 0x02;
+const TAG_CLIPBOARD: u8 = 0x03;
+const TAG_STATUS: u8 = 0x04;
+
+const TAG_MOUSE_MOVE: u8 = 0x10;
+const TAG_MOUSE_BUTTON: u8 = 0x11;
+const TAG_MOUSE_WHEEL: u8 = 0x12;
+const TAG_KEY: u8 = 0x13;
+const TAG_UNICODE_TEXT: u8 = 0x14;
+const TAG_CLIPBOARD_SET: u8 = 0x15;
+const TAG_REQUEST_KEYFRAME: u8 = 0x16;
+
+const DIR_CLIENT_TO_SERVER: u8 = 0x01;
+const DIR_SERVER_TO_CLIENT: u8 = 0x02;
+const MAX_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+const AGENT_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>bastion-stream</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.bastionapp.stream</string>
+  <key>CFBundleName</key>
+  <string>BastionStream</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0.1</string>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>
+"#;
+
+fn make_nonce(direction: u8, seq: u64) -> Nonce {
+    let mut bytes = [0u8; 12];
+    bytes[0] = direction;
+    bytes[4..12].copy_from_slice(&seq.to_be_bytes());
+    Nonce::assume_unique_for_key(bytes)
+}
+
+fn build_aead_key(raw: &[u8; 32]) -> Result<LessSafeKey> {
+    let unbound = UnboundKey::new(&AES_256_GCM, raw)
+        .map_err(|_| BastionError::Desktop("初始化 AES-256-GCM 密钥失败".into()))?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+async fn write_encrypted_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    key: &LessSafeKey,
+    seq: &mut u64,
+    plaintext: &[u8],
+) -> Result<()> {
+    let mut in_out = plaintext.to_vec();
+    let nonce = make_nonce(DIR_CLIENT_TO_SERVER, *seq);
+    *seq = seq.wrapping_add(1);
+    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| BastionError::Desktop("加密视频流控制帧失败".into()))?;
+    let body_len = u32::try_from(in_out.len())
+        .map_err(|_| BastionError::Desktop("控制帧超出长度限制".into()))?;
+    writer
+        .write_all(&body_len.to_be_bytes())
+        .await
+        .map_err(|e| BastionError::Desktop(format!("写入串流帧头失败: {e}")))?;
+    writer
+        .write_all(&in_out)
+        .await
+        .map_err(|e| BastionError::Desktop(format!("写入串流帧数据失败: {e}")))?;
+    Ok(())
+}
+
+async fn read_encrypted_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    key: &LessSafeKey,
+    seq: &mut u64,
+) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| BastionError::Desktop(format!("串流连接中断: {e}")))?;
+    let body_len = u32::from_be_bytes(len_buf) as usize;
+    if !(16..=MAX_STREAM_FRAME_BYTES).contains(&body_len) {
+        return Err(BastionError::Desktop(format!(
+            "串流帧长度异常: {body_len} 字节"
+        )));
+    }
+    let mut buf = vec![0u8; body_len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| BastionError::Desktop(format!("读取串流帧失败: {e}")))?;
+    let nonce = make_nonce(DIR_SERVER_TO_CLIENT, *seq);
+    *seq = seq.wrapping_add(1);
+    let plain = key
+        .open_in_place(nonce, Aad::empty(), &mut buf)
+        .map_err(|_| BastionError::Desktop("串流加密帧校验失败（密钥或数据异常）".into()))?;
+    Ok(plain.to_vec())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn find_local_prebuilt_agent() -> Option<std::path::PathBuf> {
+    if let Ok(env_path) = std::env::var("BASTION_STREAM_BIN") {
+        let p = std::path::PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("bastion-stream");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+async fn ensure_remote_macos_agent(ssh: &ConnectedSshSession, hooks: &ConnectHooks) -> Result<()> {
+    let check_cmd = format!(r#""$HOME/{REMOTE_BIN_REL}" --version 2>/dev/null || true"#);
+    let (_, ver_out, _) = ssh.exec_command(&check_cmd, 6).await?;
+    if ver_out.trim() == EXPECTED_AGENT_VERSION {
+        return Ok(());
+    }
+
+    hooks.emit("handshake", Some("部署远端 60fps 视频流组件".into()));
+
+    let (_, sys_out, _) = ssh.exec_command("uname -s && uname -m", 6).await?;
+    let mut lines = sys_out.lines().map(str::trim);
+    let os_name = lines.next().unwrap_or("");
+    let remote_arch = lines.next().unwrap_or("");
+    if os_name != "Darwin" {
+        return Err(BastionError::Desktop(
+            "60fps 硬件视频流模式目前支持 macOS 主机，Windows/Linux 请使用 RDP 或 VNC".into(),
+        ));
+    }
+
+    let prep_cmd = format!(
+        r#"mkdir -p "$HOME/{REMOTE_APP_REL}/Contents/MacOS" "$HOME/.local/share/bastion""#
+    );
+    let (code, _, stderr) = ssh.exec_command(&prep_cmd, 8).await?;
+    if code != 0 {
+        return Err(BastionError::Desktop(format!(
+            "创建远端组件目录失败: {}",
+            stderr.trim()
+        )));
+    }
+
+    let (_, home_out, _) = ssh.exec_command("printf '%s' \"$HOME\"", 5).await?;
+    let remote_home = home_out.trim().trim_end_matches('/');
+    if remote_home.is_empty() {
+        return Err(BastionError::Desktop("无法定位远端 Mac 用户目录".into()));
+    }
+
+    let sftp = ssh.get_or_open_sftp().await?;
+    let plist_path = format!("{remote_home}/{REMOTE_APP_REL}/Contents/Info.plist");
+    sftp.write(&plist_path, AGENT_INFO_PLIST.as_bytes())
+        .await
+        .map_err(|e| BastionError::Desktop(format!("写入远端 Info.plist 失败: {e}")))?;
+
+    let remote_bin_path = format!("{remote_home}/{REMOTE_BIN_REL}");
+    let local_arch = std::env::consts::ARCH;
+    let can_upload_prebuilt = cfg!(target_os = "macos")
+        && ((local_arch == "aarch64" && remote_arch == "arm64")
+            || (local_arch == "x86_64" && remote_arch == "x86_64"));
+
+    let mut deployed_prebuilt = false;
+    if can_upload_prebuilt {
+        if let Some(prebuilt) = find_local_prebuilt_agent() {
+            if let Ok(bytes) = tokio::fs::read(&prebuilt).await {
+                if !bytes.is_empty() {
+                    sftp.write(&remote_bin_path, &bytes).await.map_err(|e| {
+                        BastionError::Desktop(format!("上传远端视频流组件失败: {e}"))
+                    })?;
+                    deployed_prebuilt = true;
+                }
+            }
+        }
+    }
+
+    if !deployed_prebuilt {
+        let swift_path = format!("{remote_home}/.local/share/bastion/bastion-stream.swift");
+        sftp.write(&swift_path, EMBEDDED_MACOS_AGENT_SWIFT.as_bytes())
+            .await
+            .map_err(|e| BastionError::Desktop(format!("上传远端视频流源码失败: {e}")))?;
+
+        let target_triple = if remote_arch == "x86_64" {
+            "x86_64-apple-macosx13.0"
+        } else {
+            "arm64-apple-macosx13.0"
+        };
+        let compile_cmd = format!(
+            r#"swiftc -O -parse-as-library -target {target_triple} "{swift_path}" \
+  -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia \
+  -framework CoreVideo -framework CoreGraphics -framework AppKit \
+  -framework ApplicationServices -framework CryptoKit \
+  -o "{remote_bin_path}""#
+        );
+        let (ccode, _, cstderr) = ssh.exec_command(&compile_cmd, 45).await?;
+        if ccode != 0 {
+            return Err(BastionError::Desktop(format!(
+                "远端编译 BastionStream 失败（请确认已安装 Xcode 命令行工具或使用正式发行版）: {}",
+                cstderr.trim()
+            )));
+        }
+    }
+
+    let sign_cmd = format!(
+        r#"chmod 755 "{remote_bin_path}" && codesign -s - -f "$HOME/{REMOTE_APP_REL}" >/dev/null 2>&1 || true"#
+    );
+    let _ = ssh.exec_command(&sign_cmd, 15).await;
+
+    let (_, verify_out, _) = ssh.exec_command(&check_cmd, 6).await?;
+    if verify_out.trim() != EXPECTED_AGENT_VERSION {
+        return Err(BastionError::Desktop(format!(
+            "远端视频流组件校验失败: {}",
+            verify_out.trim()
+        )));
+    }
+    Ok(())
+}
+
+async fn resolve_ssh_control_session(
+    req: &DesktopConnectRequest,
+    existing_tunnel: Option<Arc<ConnectedSshSession>>,
+    hooks: &ConnectHooks,
+) -> Result<(Arc<ConnectedSshSession>, Option<String>)> {
+    let default_user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+
+    if let Some(ssh) = existing_tunnel {
+        let direct_host = if !req.hostname.trim().is_empty()
+            && req.hostname.trim() != "127.0.0.1"
+            && !req.hostname.trim().eq_ignore_ascii_case("localhost")
+        {
+            Some(req.hostname.trim().to_string())
+        } else if let Some(jump) = req.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let resolved = resolve_jump_spec(jump, &default_user).await;
+            if resolved.hostname.is_empty() || resolved.hostname == "127.0.0.1" {
+                None
+            } else {
+                Some(resolved.hostname)
+            }
+        } else {
+            None
+        };
+        return Ok((ssh, direct_host));
+    }
+
+    let target_spec = req
+        .proxy_jump
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(req.hostname.trim());
+    if target_spec.is_empty() {
+        return Err(BastionError::InvalidInput("主机地址不能为空".into()));
+    }
+
+    hooks.emit("proxy_jump", Some(target_spec.to_string()));
+    let resolved = resolve_jump_spec(target_spec, &default_user).await;
+    let effective_user = if !req.username.trim().is_empty() && req.proxy_jump.is_none() {
+        req.username.trim().to_string()
+    } else {
+        resolved.username
+    };
+    let effective_port = if req.proxy_jump.is_none() && req.port != 0 && req.port != 3389 && req.port != 5900 {
+        req.port
+    } else {
+        resolved.port
+    };
+    let direct_host = if resolved.nested_proxy_jump.is_none()
+        && !resolved.hostname.is_empty()
+        && resolved.hostname != "127.0.0.1"
+    {
+        Some(resolved.hostname.clone())
+    } else {
+        None
+    };
+
+    let ssh_req = ConnectRequest {
+        hostname: resolved.hostname,
+        port: effective_port,
+        username: effective_user,
+        auth_kind: if resolved.identity_file.is_some() {
+            "key".into()
+        } else {
+            "auto".into()
+        },
+        password: req.password.clone(),
+        identity_file: resolved.identity_file,
+        proxy_jump: resolved.nested_proxy_jump,
+        keepalive_secs: 20,
+        host_key_policy: req.host_key_policy,
+        known_hosts_path: req.known_hosts_path.clone(),
+        ..Default::default()
+    };
+
+    let mut ssh_hooks = hooks.for_jump();
+    ssh_hooks.resolve_password = lazy_keychain_resolver(resolved.keychain_account);
+    let session = Arc::new(ConnectedSshSession::connect_with_hooks(&ssh_req, ssh_hooks).await?);
+    Ok((session, direct_host))
+}
+
+pub async fn connect_and_spawn(
+    session_id: String,
+    req: &DesktopConnectRequest,
+    existing_tunnel: Option<Arc<ConnectedSshSession>>,
+    frame_tx: DesktopFrameSender,
+    mut input_rx: mpsc::UnboundedReceiver<DesktopInputEvent>,
+    exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
+    hooks: &ConnectHooks,
+) -> Result<(u16, u16, tokio::task::AbortHandle)> {
+    let (ssh_session, direct_host) =
+        resolve_ssh_control_session(req, existing_tunnel, hooks).await?;
+
+    ensure_remote_macos_agent(&ssh_session, hooks).await?;
+
+    hooks.emit("handshake", Some("启动 60fps 硬件视频流".into()));
+
+    let mut raw_key = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut raw_key)
+        .map_err(|_| BastionError::Desktop("生成会话加密密钥失败".into()))?;
+    let key_hex = hex_encode(&raw_key);
+    let tx_key = build_aead_key(&raw_key)?;
+    let rx_key = build_aead_key(&raw_key)?;
+
+    let mut ctrl_channel = tokio::time::timeout(
+        Duration::from_secs(10),
+        ssh_session.handle.channel_open_session(),
+    )
+    .await
+    .map_err(|_| BastionError::Desktop("打开 SSH 控制通道超时".into()))?
+    .map_err(|e| BastionError::Desktop(format!("打开 SSH 控制通道失败: {e}")))?;
+
+    // Launch BastionStream.app via LaunchServices (`open -n -g`) so macOS runs it inside the
+    // user's Aqua GUI session with its own `dev.bastionapp.stream` TCC attribution (not sshd).
+    // The ephemeral session key is written to a 0600 file inside a 0700 dir and immediately
+    // unlinked by BastionStream upon reading.
+    let launch_cmd = format!(
+        r#"sh -c '
+umask 077
+DIR=$(mktemp -d /tmp/bastion-stream.XXXXXX) || exit 1
+AGENT_PID=""
+cleanup() {{
+  if [ -n "$AGENT_PID" ]; then kill "$AGENT_PID" 2>/dev/null || true; fi
+  rm -rf "$DIR"
+}}
+trap cleanup EXIT INT TERM HUP
+IFS= read -r CFG_LINE || exit 2
+printf "%s\n" "$CFG_LINE" > "$DIR/cfg"
+mkfifo "$DIR/ready" || exit 3
+open -n -g "$HOME/{REMOTE_APP_REL}" --args --session-file "$DIR/cfg" --ready-file "$DIR/ready" >/dev/null 2>&1 || exit 4
+IFS= read -r READY_LINE < "$DIR/ready" || exit 5
+printf "%s\n" "$READY_LINE"
+case "$READY_LINE" in
+  READY\ *)
+    set -- $READY_LINE
+    AGENT_PID="$7"
+    cat >/dev/null
+    ;;
+esac
+'"#
+    );
+    ctrl_channel
+        .exec(true, launch_cmd)
+        .await
+        .map_err(|e| BastionError::Desktop(format!("启动远端视频流服务失败: {e}")))?;
+
+    let max_w = req.width.clamp(1280, 3840);
+    let max_h = req.height.clamp(720, 2160);
+    let cfg_line = format!("KEY={key_hex} FPS=60 BITRATE=14000000 WIDTH={max_w} HEIGHT={max_h}\n");
+    ctrl_channel
+        .data(cfg_line.as_bytes())
+        .await
+        .map_err(|e| BastionError::Desktop(format!("发送会话密钥失败: {e}")))?;
+
+    // Wait for `READY <port> <encW> <encH> ...` from agent stdout
+    let mut stdout_buf = String::new();
+    let mut stderr_buf = String::new();
+    let ready_info = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(msg) = ctrl_channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    stdout_buf.push_str(&String::from_utf8_lossy(data.as_ref()));
+                    while let Some(pos) = stdout_buf.find('\n') {
+                        let line = stdout_buf[..pos].trim().to_string();
+                        stdout_buf.drain(..=pos);
+                        if let Some(rest) = line.strip_prefix("READY ") {
+                            let parts: Vec<&str> = rest.split_whitespace().collect();
+                            if parts.len() >= 3 {
+                                let port: u16 = parts[0].parse().unwrap_or(0);
+                                let w: u16 = parts[1].parse().unwrap_or(1920);
+                                let h: u16 = parts[2].parse().unwrap_or(1080);
+                                if port > 0 {
+                                    return Ok((port, w, h));
+                                }
+                            }
+                        } else if line == "ERR_PERMISSION:SCREEN_RECORDING" {
+                            return Err(BastionError::Desktop(
+                                "远端 Mac 尚未授予 BastionStream 屏幕录制权限：请在远端打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 BastionStream 后重试"
+                                    .into(),
+                            ));
+                        } else if let Some(err) = line.strip_prefix("ERR_") {
+                            return Err(BastionError::Desktop(format!(
+                                "远端视频流启动失败: {err}"
+                            )));
+                        }
+                    }
+                }
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    stderr_buf.push_str(&String::from_utf8_lossy(data.as_ref()));
+                }
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Err(BastionError::Desktop(if stderr_buf.trim().is_empty() {
+            "远端视频流服务意外退出".into()
+        } else {
+            format!("远端视频流服务退出: {}", stderr_buf.trim())
+        }))
+    })
+    .await
+    .map_err(|_| BastionError::Desktop("等待远端视频流就绪超时".into()))??;
+
+    let (stream_port, enc_w, enc_h) = ready_info;
+
+    // Direct-first LAN TCP (zero SSH double-encryption, raw LAN RTT); automatic SSH tunnel fallback
+    hooks.emit("tcp_connecting", Some(format!("视频流 :{stream_port}")));
+    let stream = if let Some(ref host) = direct_host {
+        match connect_tcp_fast(host, stream_port, Duration::from_millis(1800), hooks).await {
+            Ok(tcp) => DesktopStream::Tcp(tcp),
+            Err(_) => {
+                open_tunneled_stream(Arc::clone(&ssh_session), "127.0.0.1", stream_port, hooks)
+                    .await?
+                    .0
+            }
+        }
+    } else {
+        open_tunneled_stream(Arc::clone(&ssh_session), "127.0.0.1", stream_port, hooks)
+            .await?
+            .0
+    };
+
+    hooks.emit("authenticating", None);
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut tx_seq = 0u64;
+    let mut rx_seq = 0u64;
+    write_encrypted_frame(&mut writer, &tx_key, &mut tx_seq, &[TAG_HELLO]).await?;
+
+    hooks.emit("opening_shell", None);
+
+    let task = tokio::spawn(async move {
+        let _keep_ssh = ssh_session;
+        let _keep_ctrl = ctrl_channel;
+        let reason: String;
+
+        if !(frame_tx)(encode_resize_frame(enc_w, enc_h)) {
+            return;
+        }
+
+        'session: loop {
+            tokio::select! {
+                biased;
+                maybe_in = input_rx.recv() => {
+                    let Some(first_ev) = maybe_in else {
+                        reason = "用户主动断开".into();
+                        break 'session;
+                    };
+                    let mut events = Vec::with_capacity(4);
+                    if let DesktopInputEvent::MouseMove { mut x, mut y } = first_ev {
+                        let mut trailing = None;
+                        while let Ok(next_ev) = input_rx.try_recv() {
+                            match next_ev {
+                                DesktopInputEvent::MouseMove { x: nx, y: ny } => {
+                                    x = nx;
+                                    y = ny;
+                                }
+                                other => {
+                                    trailing = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        events.push(DesktopInputEvent::MouseMove { x, y });
+                        if let Some(other) = trailing {
+                            events.push(other);
+                        }
+                    } else {
+                        events.push(first_ev);
+                    }
+
+                    for ev in events {
+                        match ev {
+                            DesktopInputEvent::Close => {
+                                reason = "用户主动断开".into();
+                                break 'session;
+                            }
+                            other => {
+                                if let Some(payload) = encode_stream_input(other) {
+                                    if write_encrypted_frame(&mut writer, &tx_key, &mut tx_seq, &payload)
+                                        .await
+                                        .is_err()
+                                    {
+                                        reason = "写入视频流控制指令失败".into();
+                                        break 'session;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                frame_res = read_encrypted_frame(&mut reader, &rx_key, &mut rx_seq) => {
+                    let payload = match frame_res {
+                        Ok(p) => p,
+                        Err(e) => {
+                            reason = e.to_string();
+                            break 'session;
+                        }
+                    };
+                    let Some(&tag) = payload.first() else { continue };
+                    let keep_going = match tag {
+                        TAG_VIDEO_CONFIG if payload.len() > 5 => {
+                            let w = u16::from_le_bytes([payload[1], payload[2]]);
+                            let h = u16::from_le_bytes([payload[3], payload[4]]);
+                            (frame_tx)(encode_h264_config_frame(w, h, &payload[5..]))
+                        }
+                        TAG_VIDEO_CHUNK if payload.len() > 10 => {
+                            let is_key = (payload[1] & 1) != 0;
+                            let ts_us = u64::from_le_bytes([
+                                payload[2], payload[3], payload[4], payload[5],
+                                payload[6], payload[7], payload[8], payload[9],
+                            ]);
+                            (frame_tx)(encode_h264_chunk_frame(is_key, ts_us, &payload[10..]))
+                        }
+                        TAG_CLIPBOARD if payload.len() > 1 => {
+                            let text = String::from_utf8_lossy(&payload[1..]);
+                            (frame_tx)(encode_clipboard_frame(&text))
+                        }
+                        TAG_STATUS => {
+                            let text = String::from_utf8_lossy(&payload[1..]);
+                            (frame_tx)(encode_status_frame(&text))
+                        }
+                        _ => true,
+                    };
+                    if !keep_going {
+                        reason = "用户主动断开".into();
+                        break 'session;
+                    }
+                }
+            }
+        }
+
+        let _ = _keep_ctrl.eof().await;
+        let _ = _keep_ctrl.close().await;
+        let _ = exit_tx.send(TerminalExitEvent { session_id, reason });
+    });
+
+    Ok((enc_w, enc_h, task.abort_handle()))
+}
+
+fn encode_stream_input(ev: DesktopInputEvent) -> Option<Vec<u8>> {
+    match ev {
+        DesktopInputEvent::MouseMove { x, y } => {
+            let mut out = Vec::with_capacity(5);
+            out.push(TAG_MOUSE_MOVE);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            Some(out)
+        }
+        DesktopInputEvent::MouseButton {
+            x,
+            y,
+            button,
+            pressed,
+        } => {
+            let mut out = Vec::with_capacity(7);
+            out.push(TAG_MOUSE_BUTTON);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.push(button);
+            out.push(u8::from(pressed));
+            Some(out)
+        }
+        DesktopInputEvent::MouseWheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => {
+            let mut out = Vec::with_capacity(9);
+            out.push(TAG_MOUSE_WHEEL);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&delta_x.to_le_bytes());
+            out.extend_from_slice(&delta_y.to_le_bytes());
+            Some(out)
+        }
+        DesktopInputEvent::Key { code, key, pressed } => {
+            if let Some(kc) = dom_code_to_mac_keycode(&code) {
+                let mut out = Vec::with_capacity(4);
+                out.push(TAG_KEY);
+                out.extend_from_slice(&kc.to_le_bytes());
+                out.push(u8::from(pressed));
+                Some(out)
+            } else if pressed && key.chars().count() == 1 {
+                let mut out = Vec::with_capacity(1 + key.len());
+                out.push(TAG_UNICODE_TEXT);
+                out.extend_from_slice(key.as_bytes());
+                Some(out)
+            } else {
+                None
+            }
+        }
+        DesktopInputEvent::UnicodeText { text } if !text.is_empty() => {
+            let mut out = Vec::with_capacity(1 + text.len());
+            out.push(TAG_UNICODE_TEXT);
+            out.extend_from_slice(text.as_bytes());
+            Some(out)
+        }
+        DesktopInputEvent::ClipboardText { text } if !text.is_empty() => {
+            let mut out = Vec::with_capacity(1 + text.len());
+            out.push(TAG_CLIPBOARD_SET);
+            out.extend_from_slice(text.as_bytes());
+            Some(out)
+        }
+        DesktopInputEvent::Refresh => Some(vec![TAG_REQUEST_KEYFRAME]),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn aes_gcm_stream_frame_roundtrip_and_tamper_rejection() {
+        let raw_key = [0x42u8; 32];
+        let tx_key = build_aead_key(&raw_key).unwrap();
+        let rx_key = build_aead_key(&raw_key).unwrap();
+
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let mut tx_seq = 0u64;
+        // Simulate server->client direction for read_encrypted_frame test
+        let mut msg = b"hello-h264".to_vec();
+        tx_key
+            .seal_in_place_append_tag(make_nonce(DIR_SERVER_TO_CLIENT, 0), Aad::empty(), &mut msg)
+            .unwrap();
+        a.write_all(&(msg.len() as u32).to_be_bytes()).await.unwrap();
+        a.write_all(&msg).await.unwrap();
+
+        let mut rx_seq = 0u64;
+        let plain = read_encrypted_frame(&mut b, &rx_key, &mut rx_seq)
+            .await
+            .unwrap();
+        assert_eq!(plain, b"hello-h264");
+        assert_eq!(rx_seq, 1);
+
+        // Tampered ciphertext must be rejected
+        let mut tampered = b"hello-h264".to_vec();
+        tx_key
+            .seal_in_place_append_tag(make_nonce(DIR_SERVER_TO_CLIENT, 1), Aad::empty(), &mut tampered)
+            .unwrap();
+        tampered[0] ^= 0xff;
+        a.write_all(&(tampered.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        a.write_all(&tampered).await.unwrap();
+        assert!(read_encrypted_frame(&mut b, &rx_key, &mut rx_seq).await.is_err());
+
+        // Client->server write_encrypted_frame produces valid length-prefixed ciphertext+tag
+        write_encrypted_frame(&mut a, &tx_key, &mut tx_seq, &[TAG_HELLO])
+            .await
+            .unwrap();
+        assert_eq!(tx_seq, 1);
+    }
+
+    #[test]
+    fn encodes_h264_config_and_chunk_wire_frames() {
+        let cfg = encode_h264_config_frame(1920, 1080, &[1, 0x64, 0x00, 0x28]);
+        assert_eq!(cfg[0], super::super::FRAME_TYPE_H264_CONFIG);
+        assert_eq!(u16::from_le_bytes([cfg[1], cfg[2]]), 1920);
+        assert_eq!(u16::from_le_bytes([cfg[3], cfg[4]]), 1080);
+        assert_eq!(&cfg[5..], &[1, 0x64, 0x00, 0x28]);
+
+        let chunk = encode_h264_chunk_frame(true, 123_456, &[0, 0, 0, 2, 0x65, 0x88]);
+        assert_eq!(chunk[0], super::super::FRAME_TYPE_H264_CHUNK);
+        assert_eq!(chunk[1], 1);
+        assert_eq!(
+            u64::from_le_bytes(chunk[2..10].try_into().unwrap()),
+            123_456
+        );
+        assert_eq!(&chunk[10..], &[0, 0, 0, 2, 0x65, 0x88]);
+    }
+}

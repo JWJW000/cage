@@ -326,6 +326,7 @@ dependencies = [
  "picky",
  "portable-pty",
  "rand 0.10.4",
+ "ring",
  "russh",
  "russh-sftp",
  "rustls",
@@ -1713,6 +1714,7 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0652df92d1e6a45455cd55ee37c192b999c4de2d03c997efc561c46847b7dfc"
 dependencies = [
+ "ironrdp-cliprdr",
  "ironrdp-connector",
  "ironrdp-core",
  "ironrdp-displaycontrol",
@@ -1734,6 +1736,19 @@ dependencies = [
  "ironrdp-connector",
  "ironrdp-core",
  "ironrdp-pdu",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-cliprdr"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebcd186e24e01d93a468b153d42ce71ae4dfd942ae06fccb7b89b0c1767ea589"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-pdu",
+ "ironrdp-svc",
  "tracing",
 ]
 

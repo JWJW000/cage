@@ -93,7 +93,7 @@ fn format_tunnel_open_error(clean_host: &str, port: u16, err: russh::Error) -> B
     }
 }
 
-async fn open_tunneled_stream(
+pub(crate) async fn open_tunneled_stream(
     ssh_session: Arc<ConnectedSshSession>,
     clean_host: &str,
     port: u16,

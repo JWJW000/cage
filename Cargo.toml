@@ -45,8 +45,10 @@ ironrdp = { version = "0.13", features = [
   "input",
   "dvc",
   "displaycontrol",
+  "cliprdr",
   "svc",
 ] }
+ring = "0.17"
 ironrdp-tokio = "0.7"
 ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
 vnc-rs = "0.6"

@@ -5,6 +5,7 @@ use std::process::Command;
 
 fn main() {
     stage_bastion_cli_sidecar();
+    stage_bastion_stream_sidecar();
     tauri_build::build();
 }
 
@@ -97,6 +98,76 @@ fn stage_bastion_cli_sidecar() {
     );
 
     copy_executable(&built_bin, &dest);
+}
+
+fn stage_bastion_stream_sidecar() {
+    println!("cargo:rerun-if-env-changed=BASTION_STREAM_BIN");
+    println!("cargo:rerun-if-changed=../../../agents/bastion-stream-macos/main.swift");
+
+    let target = env::var("TARGET").expect("TARGET should be set");
+    if !target.contains("apple-darwin") {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"),
+    );
+    let bin_dir = manifest_dir.join("binaries");
+    fs::create_dir_all(&bin_dir).expect("failed to create binaries directory");
+    let dest = bin_dir.join(format!("bastion-stream-{target}"));
+
+    if let Some(prebuilt) = env::var_os("BASTION_STREAM_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        copy_executable(&prebuilt, &dest);
+        return;
+    }
+
+    let raw_root = manifest_dir.join("../../..");
+    let repo_root = raw_root.canonicalize().unwrap_or(raw_root);
+    let swift_src = repo_root.join("agents/bastion-stream-macos/main.swift");
+    let swift_target = if target.starts_with("x86_64") {
+        "x86_64-apple-macosx13.0"
+    } else {
+        "arm64-apple-macosx13.0"
+    };
+
+    let status = Command::new("swiftc")
+        .args([
+            "-O",
+            "-parse-as-library",
+            "-target",
+            swift_target,
+        ])
+        .arg(&swift_src)
+        .args([
+            "-framework",
+            "ScreenCaptureKit",
+            "-framework",
+            "VideoToolbox",
+            "-framework",
+            "CoreMedia",
+            "-framework",
+            "CoreVideo",
+            "-framework",
+            "CoreGraphics",
+            "-framework",
+            "AppKit",
+            "-framework",
+            "ApplicationServices",
+            "-framework",
+            "CryptoKit",
+            "-o",
+        ])
+        .arg(&dest)
+        .status()
+        .expect("failed to invoke swiftc for bastion-stream sidecar");
+    assert!(
+        status.success(),
+        "failed to compile bastion-stream macOS sidecar (exit code: {:?})",
+        status.code()
+    );
 }
 
 fn copy_executable(src: &Path, dest: &Path) {

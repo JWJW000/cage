@@ -2,16 +2,23 @@ use super::certs::{default_known_rdp_certs_path, trust_rdp_cert_at, verify_rdp_c
 use super::keymap::dom_code_to_scancode;
 use super::transport::connect_desktop_transport;
 use super::{
-    encode_resize_frame, encode_rgba_rect_frame, DesktopConnectRequest, DesktopFrameSender,
-    DesktopInputEvent,
+    encode_clipboard_frame, encode_resize_frame, encode_rgba_rect_frame, DesktopConnectRequest,
+    DesktopFrameSender, DesktopInputEvent,
 };
 use crate::known_hosts::HostKeyCheckResult;
 use crate::ssh::{ConnectHooks, ConnectedSshSession, HostKeyPolicy, TerminalExitEvent};
 use crate::{BastionError, Result};
+use ironrdp::cliprdr::backend::CliprdrBackend;
+use ironrdp::cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
+    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+    OwnedFormatDataResponse,
+};
+use ironrdp::cliprdr::CliprdrClient;
 use ironrdp::connector::{
     self, BitmapConfig, ClientConnector, Credentials, DesktopSize, ServerName,
 };
-use ironrdp::core::WriteBuf;
+use ironrdp::core::{AsAny, WriteBuf};
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
@@ -27,8 +34,150 @@ use ironrdp_tokio::{
     TokioFramed,
 };
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+const RDP_FRAME_PACING: Duration = Duration::from_millis(16);
+const MAX_CLIPBOARD_BYTES: usize = 512 * 1024;
+
+#[derive(Debug)]
+enum CliprdrEvent {
+    Ready,
+    RequestFormatList,
+    RemoteFormats(Vec<ClipboardFormatId>),
+    RequestFormatData(ClipboardFormatId),
+    RemoteText(String),
+}
+
+#[derive(Debug)]
+struct BastionCliprdrBackend {
+    tx: mpsc::UnboundedSender<CliprdrEvent>,
+    pending_remote_format: Option<ClipboardFormatId>,
+}
+
+impl BastionCliprdrBackend {
+    fn new(tx: mpsc::UnboundedSender<CliprdrEvent>) -> Self {
+        Self {
+            tx,
+            pending_remote_format: None,
+        }
+    }
+}
+
+impl AsAny for BastionCliprdrBackend {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl CliprdrBackend for BastionCliprdrBackend {
+    fn temporary_directory(&self) -> &str {
+        ".bastion-clip"
+    }
+
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::empty()
+    }
+
+    fn on_ready(&mut self) {
+        let _ = self.tx.send(CliprdrEvent::Ready);
+    }
+
+    fn on_request_format_list(&mut self) {
+        let _ = self.tx.send(CliprdrEvent::RequestFormatList);
+    }
+
+    fn on_process_negotiated_capabilities(
+        &mut self,
+        _capabilities: ClipboardGeneralCapabilityFlags,
+    ) {
+    }
+
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        let ids: Vec<ClipboardFormatId> = available_formats.iter().map(|f| f.id).collect();
+        if ids.contains(&ClipboardFormatId::CF_UNICODETEXT) {
+            self.pending_remote_format = Some(ClipboardFormatId::CF_UNICODETEXT);
+        } else if ids.contains(&ClipboardFormatId::CF_TEXT) {
+            self.pending_remote_format = Some(ClipboardFormatId::CF_TEXT);
+        } else {
+            self.pending_remote_format = None;
+        }
+        let _ = self.tx.send(CliprdrEvent::RemoteFormats(ids));
+    }
+
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        let _ = self.tx.send(CliprdrEvent::RequestFormatData(request.format));
+    }
+
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        if response.is_error() {
+            return;
+        }
+        let data = response.data();
+        if data.is_empty() || data.len() > MAX_CLIPBOARD_BYTES {
+            return;
+        }
+        let text = match self.pending_remote_format {
+            Some(fmt) if fmt == ClipboardFormatId::CF_TEXT => decode_ansi_clipboard(data),
+            _ => decode_utf16le_clipboard(data),
+        };
+        if !text.is_empty() {
+            let _ = self.tx.send(CliprdrEvent::RemoteText(text));
+        }
+    }
+
+    fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
+    fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
+    fn on_lock(&mut self, _data_id: LockDataId) {}
+    fn on_unlock(&mut self, _data_id: LockDataId) {}
+}
+
+fn encode_utf16le_clipboard(text: &str) -> Vec<u8> {
+    // Normalize bare LF to CRLF for native Windows Notepad/editor paste compatibility
+    let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let mut out = Vec::with_capacity((normalized.len() + 1) * 2);
+    for unit in normalized.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn decode_utf16le_clipboard(bytes: &[u8]) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*chunk);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units).replace("\r\n", "\n")
+}
+
+fn decode_ansi_clipboard(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).replace("\r\n", "\n")
+}
+
+fn union_rect(
+    acc: Option<InclusiveRectangle>,
+    next: InclusiveRectangle,
+) -> Option<InclusiveRectangle> {
+    Some(match acc {
+        Some(a) => InclusiveRectangle {
+            left: a.left.min(next.left),
+            top: a.top.min(next.top),
+            right: a.right.max(next.right),
+            bottom: a.bottom.max(next.bottom),
+        },
+        None => next,
+    })
+}
 
 static RUSTLS_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
 
@@ -109,7 +258,10 @@ fn build_rdp_config(req: &DesktopConnectRequest) -> connector::Config {
         request_data: None,
         autologon: !req.password.as_deref().unwrap_or("").is_empty(),
         enable_audio_playback: false,
-        performance_flags: PerformanceFlags::default(),
+        performance_flags: PerformanceFlags::DISABLE_WALLPAPER
+            | PerformanceFlags::DISABLE_FULLWINDOWDRAG
+            | PerformanceFlags::DISABLE_MENUANIMATIONS
+            | PerformanceFlags::ENABLE_FONT_SMOOTHING,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
         enable_server_pointer: true,
@@ -160,10 +312,16 @@ pub async fn connect_and_spawn(
 
     hooks.emit("handshake", Some(format!("{}:{}", req.hostname, req.port)));
 
+    let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<CliprdrEvent>();
     let config = build_rdp_config(req);
-    let mut connector = ClientConnector::new(config, local_addr).with_static_channel(
-        DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
-    );
+    let mut connector = ClientConnector::new(config, local_addr)
+        .with_static_channel(
+            DrdynvcClient::new()
+                .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
+        )
+        .with_static_channel(CliprdrClient::new(Box::new(BastionCliprdrBackend::new(
+            clip_tx,
+        ))));
 
     let mut framed = TokioFramed::new(stream);
     let should_upgrade = tokio::time::timeout(
@@ -321,6 +479,12 @@ pub async fn connect_and_spawn(
         let mut active_stage = ActiveStage::new(conn_result);
         let mut input_db = InputDatabase::new();
         let mut reason = "远程桌面连接已关闭".to_string();
+        let mut cliprdr_ready = false;
+        let mut local_clipboard = String::new();
+        let mut pending_dirty: Option<InclusiveRectangle> = None;
+        let mut last_frame_flush = Instant::now() - RDP_FRAME_PACING;
+        let mut frame_ticker = tokio::time::interval(RDP_FRAME_PACING);
+        frame_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         if !(frame_tx)(encode_resize_frame(desktop_w, desktop_h)) {
             return;
@@ -329,8 +493,85 @@ pub async fn connect_and_spawn(
         'session: loop {
             tokio::select! {
                 biased;
+                maybe_clip = clip_rx.recv() => {
+                    if let Some(ev) = maybe_clip {
+                        match ev {
+                            CliprdrEvent::RequestFormatList => {
+                                let formats = if local_clipboard.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+                                };
+                                if let Some(msgs) = active_stage
+                                    .get_svc_processor::<CliprdrClient>()
+                                    .and_then(|c| c.initiate_copy(&formats).ok())
+                                {
+                                    if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
+                                        if !frame.is_empty() && tls_framed.write_all(&frame).await.is_err() {
+                                            reason = "发送 RDP 剪贴板初始化失败".into();
+                                            break 'session;
+                                        }
+                                    }
+                                }
+                            }
+                            CliprdrEvent::Ready => {
+                                cliprdr_ready = true;
+                            }
+                            CliprdrEvent::RemoteFormats(ids) => {
+                                let wanted = if ids.contains(&ClipboardFormatId::CF_UNICODETEXT) {
+                                    Some(ClipboardFormatId::CF_UNICODETEXT)
+                                } else if ids.contains(&ClipboardFormatId::CF_TEXT) {
+                                    Some(ClipboardFormatId::CF_TEXT)
+                                } else {
+                                    None
+                                };
+                                if let Some(fmt) = wanted {
+                                    if let Some(msgs) = active_stage
+                                        .get_svc_processor::<CliprdrClient>()
+                                        .and_then(|c| c.initiate_paste(fmt).ok())
+                                    {
+                                        if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
+                                            if !frame.is_empty() && tls_framed.write_all(&frame).await.is_err() {
+                                                reason = "请求远端剪贴板失败".into();
+                                                break 'session;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            CliprdrEvent::RequestFormatData(fmt) => {
+                                let resp = if fmt == ClipboardFormatId::CF_UNICODETEXT && !local_clipboard.is_empty() {
+                                    OwnedFormatDataResponse::new_data(encode_utf16le_clipboard(&local_clipboard))
+                                } else if fmt == ClipboardFormatId::CF_TEXT && !local_clipboard.is_empty() {
+                                    let mut bytes = local_clipboard.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
+                                    bytes.push(0);
+                                    OwnedFormatDataResponse::new_data(bytes)
+                                } else {
+                                    OwnedFormatDataResponse::new_error()
+                                };
+                                if let Some(msgs) = active_stage
+                                    .get_svc_processor::<CliprdrClient>()
+                                    .and_then(|c| c.submit_format_data(resp).ok())
+                                {
+                                    if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
+                                        if !frame.is_empty() && tls_framed.write_all(&frame).await.is_err() {
+                                            reason = "发送本地剪贴板数据失败".into();
+                                            break 'session;
+                                        }
+                                    }
+                                }
+                            }
+                            CliprdrEvent::RemoteText(text) => {
+                                if !(frame_tx)(encode_clipboard_frame(&text)) {
+                                    reason = "用户主动断开".into();
+                                    break 'session;
+                                }
+                            }
+                        }
+                    }
+                }
                 maybe_in = input_rx.recv() => {
-                    let Some(ev) = maybe_in else {
+                    let Some(first_ev) = maybe_in else {
                         reason = "用户主动断开".into();
                         if let Ok(outs) = active_stage.graceful_shutdown() {
                             for out in outs {
@@ -341,66 +582,156 @@ pub async fn connect_and_spawn(
                         }
                         break 'session;
                     };
-                    match ev {
-                        DesktopInputEvent::Close => {
-                            reason = "用户主动断开".into();
-                            if let Ok(outs) = active_stage.graceful_shutdown() {
-                                for out in outs {
-                                    if let ActiveStageOutput::ResponseFrame(frame) = out {
-                                        let _ = tls_framed.write_all(&frame).await;
+                    // Coalesce bursts of consecutive MouseMove events to the latest coordinate
+                    let mut events = Vec::with_capacity(4);
+                    if let DesktopInputEvent::MouseMove { mut x, mut y } = first_ev {
+                        let mut trailing: Option<DesktopInputEvent> = None;
+                        while let Ok(next_ev) = input_rx.try_recv() {
+                            match next_ev {
+                                DesktopInputEvent::MouseMove { x: nx, y: ny } => {
+                                    x = nx;
+                                    y = ny;
+                                }
+                                other => {
+                                    trailing = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        events.push(DesktopInputEvent::MouseMove { x, y });
+                        if let Some(other) = trailing {
+                            events.push(other);
+                        }
+                    } else {
+                        events.push(first_ev);
+                    }
+
+                    for ev in events {
+                        match ev {
+                            DesktopInputEvent::Close => {
+                                reason = "用户主动断开".into();
+                                if let Ok(outs) = active_stage.graceful_shutdown() {
+                                    for out in outs {
+                                        if let ActiveStageOutput::ResponseFrame(frame) = out {
+                                            let _ = tls_framed.write_all(&frame).await;
+                                        }
                                     }
                                 }
+                                break 'session;
                             }
-                            break 'session;
-                        }
-                        DesktopInputEvent::Resize { width, height } => {
-                            let w = u32::from((width.clamp(640, 3840) / 2) * 2);
-                            let h = u32::from((height.clamp(480, 2160) / 2) * 2);
-                            if let Some(Ok(frame)) = active_stage.encode_resize(w, h, None, None) {
-                                if tls_framed.write_all(&frame).await.is_err() {
-                                    reason = "写入 RDP 调整尺寸请求失败".into();
-                                    break 'session;
-                                }
-                            }
-                        }
-                        DesktopInputEvent::Refresh => {
-                            let full = InclusiveRectangle {
-                                left: 0,
-                                top: 0,
-                                right: image.width().saturating_sub(1),
-                                bottom: image.height().saturating_sub(1),
-                            };
-                            if let Some((x, y, w, h, rgba)) = extract_packed_rgba_rect(&image, &full) {
-                                if !(frame_tx)(encode_rgba_rect_frame(x, y, w, h, &rgba)) {
-                                    reason = "用户主动断开".into();
-                                    break 'session;
-                                }
-                            }
-                        }
-                        DesktopInputEvent::ClipboardText { text } => {
-                            // Type clipboard text cleanly as RDP Unicode input events when cliprdr is inactive
-                            let mut ops = Vec::with_capacity(text.chars().count() * 2);
-                            for ch in text.chars().take(2048) {
-                                ops.push(Operation::UnicodeKeyPressed(ch));
-                                ops.push(Operation::UnicodeKeyReleased(ch));
-                            }
-                            let fastpath = input_db.apply(ops);
-                            if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &fastpath) {
-                                if !handle_active_outputs(outputs, &mut tls_framed, &image, &frame_tx).await {
-                                    break 'session;
-                                }
-                            }
-                        }
-                        other => {
-                            let ops = translate_rdp_input(other);
-                            if !ops.is_empty() {
-                                let fastpath = input_db.apply(ops);
-                                if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &fastpath) {
-                                    if !handle_active_outputs(outputs, &mut tls_framed, &image, &frame_tx).await {
+                            DesktopInputEvent::Resize { width, height } => {
+                                let w = u32::from((width.clamp(640, 3840) / 2) * 2);
+                                let h = u32::from((height.clamp(480, 2160) / 2) * 2);
+                                if let Some(Ok(frame)) = active_stage.encode_resize(w, h, None, None) {
+                                    if tls_framed.write_all(&frame).await.is_err() {
+                                        reason = "写入 RDP 调整尺寸请求失败".into();
                                         break 'session;
                                     }
                                 }
                             }
+                            DesktopInputEvent::Refresh => {
+                                pending_dirty = None;
+                                let full = InclusiveRectangle {
+                                    left: 0,
+                                    top: 0,
+                                    right: image.width().saturating_sub(1),
+                                    bottom: image.height().saturating_sub(1),
+                                };
+                                if let Some((x, y, w, h, rgba)) = extract_packed_rgba_rect(&image, &full) {
+                                    if !(frame_tx)(encode_rgba_rect_frame(x, y, w, h, &rgba)) {
+                                        reason = "用户主动断开".into();
+                                        break 'session;
+                                    }
+                                    last_frame_flush = Instant::now();
+                                }
+                            }
+                            DesktopInputEvent::ClipboardText { text } => {
+                                if cliprdr_ready {
+                                    local_clipboard = text;
+                                    let formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+                                    if let Some(msgs) = active_stage
+                                        .get_svc_processor::<CliprdrClient>()
+                                        .and_then(|c| c.initiate_copy(&formats).ok())
+                                    {
+                                        if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
+                                            if !frame.is_empty() && tls_framed.write_all(&frame).await.is_err() {
+                                                reason = "同步 RDP 剪贴板失败".into();
+                                                break 'session;
+                                            }
+                                        }
+                                    }
+                                    // Trigger native Ctrl+V immediately after advertising clipboard format
+                                    if let (Some(ctrl), Some(v)) = (
+                                        dom_code_to_scancode("ControlLeft"),
+                                        dom_code_to_scancode("KeyV"),
+                                    ) {
+                                        let fastpath = input_db.apply(vec![
+                                            Operation::KeyPressed(ctrl),
+                                            Operation::KeyPressed(v),
+                                            Operation::KeyReleased(v),
+                                            Operation::KeyReleased(ctrl),
+                                        ]);
+                                        if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &fastpath) {
+                                            if !handle_active_outputs(
+                                                outputs,
+                                                &mut tls_framed,
+                                                &mut pending_dirty,
+                                            )
+                                            .await
+                                            {
+                                                break 'session;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Fallback: type clipboard text as RDP Unicode events when CLIPRDR is inactive
+                                    let mut ops = Vec::with_capacity(text.chars().count() * 2);
+                                    for ch in text.chars().take(2048) {
+                                        ops.push(Operation::UnicodeKeyPressed(ch));
+                                        ops.push(Operation::UnicodeKeyReleased(ch));
+                                    }
+                                    let fastpath = input_db.apply(ops);
+                                    if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &fastpath) {
+                                        if !handle_active_outputs(
+                                            outputs,
+                                            &mut tls_framed,
+                                            &mut pending_dirty,
+                                        )
+                                        .await
+                                        {
+                                            break 'session;
+                                        }
+                                    }
+                                }
+                            }
+                            other => {
+                                let ops = translate_rdp_input(other);
+                                if !ops.is_empty() {
+                                    let fastpath = input_db.apply(ops);
+                                    if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &fastpath) {
+                                        if !handle_active_outputs(
+                                            outputs,
+                                            &mut tls_framed,
+                                            &mut pending_dirty,
+                                        )
+                                        .await
+                                        {
+                                            break 'session;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = frame_ticker.tick(), if pending_dirty.is_some() => {
+                    if let Some(rect) = pending_dirty.take() {
+                        if let Some((x, y, w, h, rgba)) = extract_packed_rgba_rect(&image, &rect) {
+                            if !(frame_tx)(encode_rgba_rect_frame(x, y, w, h, &rgba)) {
+                                reason = "用户主动断开".into();
+                                break 'session;
+                            }
+                            last_frame_flush = Instant::now();
                         }
                     }
                 }
@@ -428,18 +759,14 @@ pub async fn connect_and_spawn(
                                 }
                             }
                             ActiveStageOutput::GraphicsUpdate(rect) => {
-                                if let Some((x, y, w, h, rgba)) = extract_packed_rgba_rect(&image, &rect) {
-                                    if !(frame_tx)(encode_rgba_rect_frame(x, y, w, h, &rgba)) {
-                                        reason = "用户主动断开".into();
-                                        break 'session;
-                                    }
-                                }
+                                pending_dirty = union_rect(pending_dirty, rect);
                             }
                             ActiveStageOutput::Terminate(graceful) => {
                                 reason = format!("远端断开连接 ({})", graceful.description());
                                 break 'session;
                             }
                             ActiveStageOutput::DeactivateAll(mut cas) => {
+                                pending_dirty = None;
                                 // Handle Windows / xrdp resolution change & reactivation sequence
                                 let mut buf = WriteBuf::new();
                                 loop {
@@ -499,6 +826,18 @@ pub async fn connect_and_spawn(
                             _ => {}
                         }
                     }
+                    // Zero-latency flush for first interactive update after idle
+                    if pending_dirty.is_some() && last_frame_flush.elapsed() >= RDP_FRAME_PACING {
+                        if let Some(rect) = pending_dirty.take() {
+                            if let Some((x, y, w, h, rgba)) = extract_packed_rgba_rect(&image, &rect) {
+                                if !(frame_tx)(encode_rgba_rect_frame(x, y, w, h, &rgba)) {
+                                    reason = "用户主动断开".into();
+                                    break 'session;
+                                }
+                                last_frame_flush = Instant::now();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -512,8 +851,7 @@ pub async fn connect_and_spawn(
 async fn handle_active_outputs<S>(
     outputs: Vec<ActiveStageOutput>,
     framed: &mut TokioFramed<S>,
-    image: &DecodedImage,
-    frame_tx: &DesktopFrameSender,
+    pending_dirty: &mut Option<InclusiveRectangle>,
 ) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync,
@@ -526,11 +864,7 @@ where
                 }
             }
             ActiveStageOutput::GraphicsUpdate(rect) => {
-                if let Some((x, y, w, h, rgba)) = extract_packed_rgba_rect(image, &rect) {
-                    if !(frame_tx)(encode_rgba_rect_frame(x, y, w, h, &rgba)) {
-                        return false;
-                    }
-                }
+                *pending_dirty = union_rect(pending_dirty.take(), rect);
             }
             _ => {}
         }
@@ -565,18 +899,28 @@ fn translate_rdp_input(ev: DesktopInputEvent) -> Vec<Operation> {
         } => {
             let mut ops = vec![Operation::MouseMove(MousePosition { x, y })];
             if delta_y != 0 {
-                // RDP positive rotation = wheel up (opposite of browser wheel deltaY)
-                let units = (-delta_y).clamp(-12, 12);
+                // Convert normalized scroll units (1 notch ~ 40px) to smooth RDP wheel rotation
+                let units = ((-delta_y) / 40).clamp(-6, 6);
+                let effective = if units == 0 {
+                    if delta_y < 0 { 1 } else { -1 }
+                } else {
+                    units
+                };
                 ops.push(Operation::WheelRotations(WheelRotations {
                     is_vertical: true,
-                    rotation_units: units,
+                    rotation_units: effective,
                 }));
             }
             if delta_x != 0 {
-                let units = delta_x.clamp(-12, 12);
+                let units = (delta_x / 40).clamp(-6, 6);
+                let effective = if units == 0 {
+                    if delta_x > 0 { 1 } else { -1 }
+                } else {
+                    units
+                };
                 ops.push(Operation::WheelRotations(WheelRotations {
                     is_vertical: false,
-                    rotation_units: units,
+                    rotation_units: effective,
                 }));
             }
             ops
@@ -623,5 +967,40 @@ fn translate_rdp_input(ev: DesktopInputEvent) -> Vec<Operation> {
             ]
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16le_clipboard_roundtrips_unicode_and_newlines() {
+        let sample = "你好 Bastion\n第二行 123";
+        let encoded = encode_utf16le_clipboard(sample);
+        assert!(encoded.ends_with(&[0, 0]));
+        let decoded = decode_utf16le_clipboard(&encoded);
+        assert_eq!(decoded, sample);
+    }
+
+    #[test]
+    fn dirty_rect_union_coalesces_bounds() {
+        let a = InclusiveRectangle {
+            left: 100,
+            top: 50,
+            right: 200,
+            bottom: 120,
+        };
+        let b = InclusiveRectangle {
+            left: 80,
+            top: 90,
+            right: 320,
+            bottom: 240,
+        };
+        let merged = union_rect(union_rect(None, a), b).unwrap();
+        assert_eq!(merged.left, 80);
+        assert_eq!(merged.top, 50);
+        assert_eq!(merged.right, 320);
+        assert_eq!(merged.bottom, 240);
     }
 }

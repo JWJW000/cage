@@ -1,4 +1,4 @@
-export type HostProtocol = "ssh" | "rdp" | "vnc" | string;
+export type HostProtocol = "ssh" | "rdp" | "vnc" | "stream" | string;
 
 export interface HostProfile {
   id: string;
@@ -158,7 +158,7 @@ export interface ConnectRequest {
 export interface DesktopConnectRequest {
   host_id?: string | null;
   name?: string | null;
-  protocol: "rdp" | "vnc" | string;
+  protocol: "rdp" | "vnc" | "stream" | string;
   hostname: string;
   port: number;
   username: string;
@@ -189,6 +189,8 @@ export const DESKTOP_FRAME_COPY_RECT = 0x03;
 export const DESKTOP_FRAME_CLIPBOARD = 0x04;
 export const DESKTOP_FRAME_STATUS = 0x05;
 export const DESKTOP_FRAME_JPEG_RECT = 0x06;
+export const DESKTOP_FRAME_H264_CONFIG = 0x07;
+export const DESKTOP_FRAME_H264_CHUNK = 0x08;
 
 export interface SessionSummary {
   session_id: string;
@@ -198,7 +200,7 @@ export interface SessionSummary {
   port: number;
   username: string;
   connected_at: string;
-  kind: "ssh" | "local" | "rdp" | "vnc" | string;
+  kind: "ssh" | "local" | "rdp" | "vnc" | "stream" | string;
   desktop_width?: number | null;
   desktop_height?: number | null;
 }
@@ -250,7 +252,7 @@ export interface ServerTelemetry {
   load_1m?: string | null;
   uptime_text?: string | null;
   available: boolean;
-  desktop_protocol?: "rdp" | "vnc" | string | null;
+  desktop_protocol?: "rdp" | "vnc" | "stream" | string | null;
   desktop_port?: number | null;
   desktop_env_available?: boolean;
 }

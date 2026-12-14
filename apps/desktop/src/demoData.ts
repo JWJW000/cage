@@ -871,7 +871,7 @@ export class DemoBackend {
     };
   }
 
-  sftpListDir(path: string): SftpDirListing {
+  sftpListDir(path: string, limit = 2000): SftpDirListing {
     const cwd = path === "." || path === "" ? "/srv/app" : path.replace(/\/+$/, "") || "/";
     const entries: SftpEntry[] = [];
     const prefix = cwd === "/" ? "/" : `${cwd}/`;
@@ -893,7 +893,45 @@ export class DemoBackend {
       });
     }
     entries.sort((a, b) => (a.is_dir === b.is_dir ? a.name.localeCompare(b.name) : a.is_dir ? -1 : 1));
-    return { cwd, entries };
+    const truncated = entries.length > limit;
+    return {
+      cwd,
+      entries: truncated ? entries.slice(0, limit) : entries,
+      truncated,
+      has_more: truncated,
+    };
+  }
+
+  sftpSearchDir(path: string, query: string, limit = 300): SftpDirListing {
+    const clean = query.trim();
+    const base = this.sftpListDir(path, Number.MAX_SAFE_INTEGER);
+    const q = clean.toLowerCase();
+    const matched = base.entries.filter((e) => e.name.toLowerCase().includes(q));
+    const truncated = matched.length > limit;
+    return {
+      cwd: base.cwd,
+      entries: truncated ? matched.slice(0, limit) : matched,
+      truncated,
+      has_more: truncated,
+      search_query: clean,
+    };
+  }
+
+  sftpStatEntry(remotePath: string): SftpEntry {
+    const clean = remotePath === "." || remotePath === "" ? "/srv/app" : remotePath.replace(/\/+$/, "") || "/";
+    const node = this.fs.get(clean);
+    if (!node) throw new Error(`路径不存在: ${clean}`);
+    const name = clean === "/" ? "/" : clean.split("/").pop() || clean;
+    return {
+      name,
+      path: clean,
+      is_dir: node.is_dir,
+      is_symlink: false,
+      size: node.content ? new TextEncoder().encode(node.content).length : 4096,
+      permissions: node.permissions,
+      mode_octal: node.mode_octal,
+      modified_at: node.modified_at,
+    };
   }
 
   sftpReadText(remotePath: string): string {

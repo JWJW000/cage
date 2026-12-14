@@ -925,3 +925,106 @@ async fn connect_emits_ordered_phases_and_resolves_password_lazily() {
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn sftp_large_directory_bounded_listing_search_and_direct_stat() {
+    let tmp = make_temp_dir("sftp-large-dir");
+    let sftp_root = tmp.join("remote_root");
+    let huge_dir = sftp_root.join("huge");
+    let exact_dir = sftp_root.join("exact200");
+    let known_hosts = tmp.join("known_hosts");
+    std::fs::create_dir_all(&huge_dir).unwrap();
+    std::fs::create_dir_all(&exact_dir).unwrap();
+
+    // Populate 2,500 files in /huge and 200 files in /exact200
+    for i in 0..2_499 {
+        std::fs::write(huge_dir.join(format!("paper_{i:05}.pdf")), b"pdf").unwrap();
+    }
+    std::fs::write(huge_dir.join("needle_2499.pdf"), b"unique-needle-content").unwrap();
+    for i in 0..200 {
+        std::fs::write(exact_dir.join(format!("item_{i:03}.txt")), b"x").unwrap();
+    }
+
+    let srv = start_test_server(
+        "127.0.0.1:0",
+        TestServerConfig {
+            username: "alice".into(),
+            password: Some("s3cret!".into()),
+            authorized_keys: vec![],
+            sftp_root: sftp_root.clone(),
+            host_key: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: srv.addr.port(),
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: Some("s3cret!".into()),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let session = ConnectedSshSession::connect(&req).await.unwrap();
+
+    // 1. Bounded listing stops cleanly at limit and marks truncated=true
+    let partial = sftp::list_dir_limited(&session, "/huge", 200).await.unwrap();
+    assert_eq!(partial.cwd, "/huge");
+    assert_eq!(partial.entries.len(), 200);
+    assert!(partial.truncated);
+    assert!(partial.has_more);
+
+    // 2. Default limit (2000) also truncates 2,500 files cleanly
+    let default_listing = sftp::list_dir(&session, "/huge").await.unwrap();
+    assert_eq!(default_listing.entries.len(), sftp::DEFAULT_DIR_LIMIT);
+    assert!(default_listing.truncated);
+    assert!(default_listing.has_more);
+
+    // 3. Exact boundary (200 files with limit 200) must NOT mark truncated
+    let exact = sftp::list_dir_limited(&session, "/exact200", 200)
+        .await
+        .unwrap();
+    assert_eq!(exact.entries.len(), 200);
+    assert!(!exact.truncated);
+    assert!(!exact.has_more);
+
+    // 4. Higher limit returns all 2,500 files with truncated=false
+    let full = sftp::list_dir_limited(&session, "/huge", 3_000)
+        .await
+        .unwrap();
+    assert_eq!(full.entries.len(), 2_500);
+    assert!(!full.truncated);
+    assert!(!full.has_more);
+
+    // 5. Remote search finds a specific file even past the default truncation limit
+    let searched = sftp::search_dir(&session, "/huge", "NEEDLE_2499", 50)
+        .await
+        .unwrap();
+    assert_eq!(searched.cwd, "/huge");
+    assert_eq!(searched.search_query.as_deref(), Some("NEEDLE_2499"));
+    assert_eq!(searched.entries.len(), 1);
+    assert_eq!(searched.entries[0].name, "needle_2499.pdf");
+    assert_eq!(searched.entries[0].size, 21);
+    assert!(!searched.truncated);
+
+    // 6. Direct stat_entry locates a regular file without reading the huge directory
+    let st = sftp::stat_entry(&session, "/huge/needle_2499.pdf")
+        .await
+        .unwrap();
+    assert_eq!(st.name, "needle_2499.pdf");
+    assert_eq!(st.path, "/huge/needle_2499.pdf");
+    assert!(!st.is_dir);
+    assert_eq!(st.size, 21);
+
+    // 7. Direct stat_entry detects directories too
+    let dir_st = sftp::stat_entry(&session, "/huge").await.unwrap();
+    assert!(dir_st.is_dir);
+    assert_eq!(dir_st.path, "/huge");
+
+    session.disconnect().await.unwrap();
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

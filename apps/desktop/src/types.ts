@@ -230,6 +230,9 @@ export interface SftpEntry {
 export interface SftpDirListing {
   cwd: string;
   entries: SftpEntry[];
+  truncated?: boolean;
+  has_more?: boolean;
+  search_query?: string | null;
 }
 
 export interface SftpTransferProgress {

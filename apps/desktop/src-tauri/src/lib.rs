@@ -269,6 +269,8 @@ pub fn run() {
             commands::list_active_sessions,
             commands::poll_server_telemetry,
             commands::sftp_list_dir,
+            commands::sftp_search_dir,
+            commands::sftp_stat_entry,
             commands::sftp_read_text,
             commands::sftp_write_text,
             commands::sftp_upload,

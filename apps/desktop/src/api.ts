@@ -21,6 +21,7 @@ import type {
   ServerTelemetry,
   SessionSummary,
   SftpDirListing,
+  SftpEntry,
   SftpTransferProgress,
   SshConfigHostInput,
   SshConfigRawDoc,
@@ -412,9 +413,40 @@ export async function pollServerTelemetry(sessionId: string): Promise<ServerTele
   return invoke<ServerTelemetry>("poll_server_telemetry", { sessionId });
 }
 
-export async function sftpListDir(sessionId: string, path: string): Promise<SftpDirListing> {
-  if (!isTauriRuntime()) return demoBackend.sftpListDir(path);
-  return invoke<SftpDirListing>("sftp_list_dir", { sessionId, path });
+export async function sftpListDir(
+  sessionId: string,
+  path: string,
+  limit?: number,
+): Promise<SftpDirListing> {
+  if (!isTauriRuntime()) return demoBackend.sftpListDir(path, limit);
+  return invoke<SftpDirListing>("sftp_list_dir", {
+    sessionId,
+    path,
+    limit: limit ?? null,
+  });
+}
+
+export async function sftpSearchDir(
+  sessionId: string,
+  path: string,
+  query: string,
+  limit?: number,
+): Promise<SftpDirListing> {
+  if (!isTauriRuntime()) return demoBackend.sftpSearchDir(path, query, limit);
+  return invoke<SftpDirListing>("sftp_search_dir", {
+    sessionId,
+    path,
+    query,
+    limit: limit ?? null,
+  });
+}
+
+export async function sftpStatEntry(
+  sessionId: string,
+  remotePath: string,
+): Promise<SftpEntry> {
+  if (!isTauriRuntime()) return demoBackend.sftpStatEntry(remotePath);
+  return invoke<SftpEntry>("sftp_stat_entry", { sessionId, remotePath });
 }
 
 export async function sftpReadText(sessionId: string, remotePath: string): Promise<string> {

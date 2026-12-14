@@ -352,7 +352,7 @@ struct RootedSftpHandler {
     root: PathBuf,
     next_handle: u64,
     open_files: HashMap<SftpHandle, std::fs::File>,
-    open_dirs: HashMap<SftpHandle, (Vec<File>, bool)>,
+    open_dirs: HashMap<SftpHandle, (Vec<File>, usize)>,
 }
 
 impl RootedSftpHandler {
@@ -514,22 +514,22 @@ impl russh_sftp::server::Handler for RootedSftpHandler {
             }
         }
         let handle = self.alloc_handle("dir");
-        self.open_dirs.insert(handle.clone(), (files, false));
+        self.open_dirs.insert(handle.clone(), (files, 0));
         Ok(Handle { id, handle })
     }
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> std::result::Result<Name, Self::Error> {
-        let Some((files, done)) = self.open_dirs.get_mut(&handle) else {
+        const READDIR_BATCH_SIZE: usize = 100;
+        let Some((files, cursor)) = self.open_dirs.get_mut(&handle) else {
             return Err(StatusCode::Failure);
         };
-        if *done {
+        if *cursor >= files.len() {
             return Err(StatusCode::Eof);
         }
-        *done = true;
-        Ok(Name {
-            id,
-            files: files.clone(),
-        })
+        let end = (*cursor + READDIR_BATCH_SIZE).min(files.len());
+        let batch = files[*cursor..end].to_vec();
+        *cursor = end;
+        Ok(Name { id, files: batch })
     }
 
     async fn open(

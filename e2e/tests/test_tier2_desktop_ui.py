@@ -225,12 +225,20 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("remote-editor-modal").get_by_role("button", name="已保存").wait_for(state="visible")
             page.keyboard.press("Escape")
 
-            # 5b. SFTP direct path jump via inline path input
+            # 5b. SFTP direct path jump via inline path input (directory + direct file)
             page.get_by_test_id("sftp-edit-path-btn").click()
             path_input = page.get_by_test_id("sftp-path-input")
             path_input.wait_for(state="visible")
             path_input.fill("/etc/nginx")
             path_input.press("Enter")
+            page.get_by_test_id("sftp-row-nginx.conf").wait_for(state="visible")
+
+            page.get_by_test_id("sftp-edit-path-btn").click()
+            path_input = page.get_by_test_id("sftp-path-input")
+            path_input.wait_for(state="visible")
+            path_input.fill("/etc/nginx/nginx.conf")
+            path_input.press("Enter")
+            page.get_by_test_id("sftp-focused-file-bar").wait_for(state="visible")
             page.get_by_test_id("sftp-row-nginx.conf").wait_for(state="visible")
 
             # 6. Open Port Forwarding drawer -> verify live metrics & toggle Grafana tunnel switch

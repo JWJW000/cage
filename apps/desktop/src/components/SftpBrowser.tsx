@@ -30,6 +30,8 @@ import {
   sftpMkdir,
   sftpReadText,
   sftpRename,
+  sftpSearchDir,
+  sftpStatEntry,
   sftpUpload,
   sftpWriteText,
 } from "../api";
@@ -99,6 +101,10 @@ function parentRemote(cwd: string): string {
   return idx <= 0 ? "/" : clean.slice(0, idx);
 }
 
+const SFTP_DEFAULT_LIMIT = 2000;
+const SFTP_LOAD_MORE_STEP = 2000;
+const SFTP_MAX_LIMIT = 20000;
+
 export function SftpBrowser({
   sessionId,
   progress,
@@ -109,11 +115,19 @@ export function SftpBrowser({
 }: SftpBrowserProps) {
   const drawerRef = useRef<HTMLElement | null>(null);
   const cwdRef = useRef(".");
+  const requestSeqRef = useRef(0);
   const [cwd, setCwd] = useState(".");
   const [editingPath, setEditingPath] = useState(false);
   const [pathDraft, setPathDraft] = useState("");
   const [entries, setEntries] = useState<SftpEntry[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [truncated, setTruncated] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadedLimit, setLoadedLimit] = useState(SFTP_DEFAULT_LIMIT);
+  const [remoteSearchQuery, setRemoteSearchQuery] = useState<string | null>(null);
+  const [searchingRemote, setSearchingRemote] = useState(false);
+  const [focusedFilePath, setFocusedFilePath] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [filter, setFilter] = useState("");
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -133,20 +147,73 @@ export function SftpBrowser({
   cwdRef.current = cwd;
 
   const loadDir = useCallback(
-    async (targetPath: string) => {
-      setLoading(true);
+    async (targetPath: string, limit = SFTP_DEFAULT_LIMIT, isLoadMore = false) => {
+      const seq = ++requestSeqRef.current;
+      if (isLoadMore) {
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
+      }
       try {
-        const res = await sftpListDir(sessionId, targetPath);
+        const res = await sftpListDir(sessionId, targetPath, limit);
+        if (seq !== requestSeqRef.current) return;
         setCwd(res.cwd);
         setEntries(res.entries);
+        setTruncated(Boolean(res.truncated));
+        setHasMore(Boolean(res.has_more ?? res.truncated));
+        setLoadedLimit(limit);
+        setRemoteSearchQuery(null);
+        setFocusedFilePath(null);
       } catch (err) {
+        if (seq !== requestSeqRef.current) return;
         onNotify(parseIpcError(err).message, true);
       } finally {
-        setLoading(false);
+        if (seq === requestSeqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [sessionId, onNotify],
   );
+
+  const runRemoteSearch = useCallback(
+    async (overrideQuery?: string) => {
+      const q = (overrideQuery ?? filter).trim();
+      if (!q) {
+        await loadDir(cwdRef.current);
+        return;
+      }
+      const seq = ++requestSeqRef.current;
+      setSearchingRemote(true);
+      try {
+        const res = await sftpSearchDir(sessionId, cwdRef.current, q);
+        if (seq !== requestSeqRef.current) return;
+        setCwd(res.cwd);
+        setEntries(res.entries);
+        setTruncated(Boolean(res.truncated));
+        setHasMore(Boolean(res.has_more ?? res.truncated));
+        setRemoteSearchQuery(res.search_query ?? q);
+        setFocusedFilePath(null);
+      } catch (err) {
+        if (seq !== requestSeqRef.current) return;
+        onNotify(parseIpcError(err).message, true);
+      } finally {
+        if (seq === requestSeqRef.current) {
+          setSearchingRemote(false);
+        }
+      }
+    },
+    [filter, loadDir, onNotify, sessionId],
+  );
+
+  const handleLoadMore = useCallback(() => {
+    const nextLimit = Math.min(
+      SFTP_MAX_LIMIT,
+      Math.max(loadedLimit, entries.length) + SFTP_LOAD_MORE_STEP,
+    );
+    void loadDir(cwdRef.current, nextLimit, true);
+  }, [entries.length, loadDir, loadedLimit]);
 
   useEffect(() => {
     void loadDir(".");
@@ -218,13 +285,16 @@ export function SftpBrowser({
   }, [uploadLocalPaths]);
 
   const visibleEntries = useMemo(() => {
+    if (focusedFilePath !== null) {
+      return entries;
+    }
     const q = filter.trim().toLowerCase();
     return entries.filter((e) => {
-      if (!showHidden && e.name.startsWith(".")) return false;
+      if (!showHidden && remoteSearchQuery === null && e.name.startsWith(".")) return false;
       if (q && !e.name.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [entries, showHidden, filter]);
+  }, [entries, showHidden, filter, remoteSearchQuery, focusedFilePath]);
 
   const crumbs = useMemo(() => {
     if (cwd === "/" || cwd === ".") return [{ label: "/", path: "/" }];
@@ -344,7 +414,7 @@ export function SftpBrowser({
   };
 
   const startPathEdit = () => {
-    setPathDraft(cwd === "." ? "/" : cwd);
+    setPathDraft(focusedFilePath ?? (cwd === "." ? "/" : cwd));
     setEditingPath(true);
   };
 
@@ -352,7 +422,29 @@ export function SftpBrowser({
     const next = pathDraft.trim();
     setEditingPath(false);
     if (!next) return;
-    void loadDir(next);
+    const seq = ++requestSeqRef.current;
+    setLoading(true);
+    void (async () => {
+      try {
+        const entry = await sftpStatEntry(sessionId, next);
+        if (seq !== requestSeqRef.current) return;
+        if (entry.is_dir) {
+          await loadDir(entry.path);
+        } else {
+          setCwd(parentRemote(entry.path));
+          setEntries([entry]);
+          setTruncated(false);
+          setHasMore(false);
+          setRemoteSearchQuery(null);
+          setFocusedFilePath(entry.path);
+          setFilter("");
+          setLoading(false);
+        }
+      } catch {
+        if (seq !== requestSeqRef.current) return;
+        await loadDir(next);
+      }
+    })();
   };
 
   const pct =
@@ -479,12 +571,94 @@ export function SftpBrowser({
               )}
             </div>
             <div className="drawer-subheader">
-              <TextInput
-                leadingIcon={<Search size={13} />}
-                value={filter}
-                onChange={(e) => setFilter(e.target.value)}
-                placeholder="筛选"
-              />
+              <div className="sftp-search-row">
+                <TextInput
+                  leadingIcon={
+                    searchingRemote ? (
+                      <Loader2 size={13} className="ui-spin" />
+                    ) : (
+                      <Search size={13} />
+                    )
+                  }
+                  data-testid="sftp-search-input"
+                  value={filter}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setFilter(nextVal);
+                    if (!nextVal.trim() && remoteSearchQuery !== null) {
+                      void loadDir(cwdRef.current);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && filter.trim()) {
+                      if (truncated || remoteSearchQuery !== null) {
+                        e.preventDefault();
+                        void runRemoteSearch();
+                      }
+                    } else if (e.key === "Escape" && remoteSearchQuery !== null) {
+                      e.preventDefault();
+                      setFilter("");
+                      void loadDir(cwdRef.current);
+                    }
+                  }}
+                  placeholder={truncated || remoteSearchQuery !== null ? "输入关键词回车搜索" : "筛选"}
+                />
+                {(truncated || remoteSearchQuery !== null) && filter.trim() && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    data-testid="sftp-remote-search-btn"
+                    disabled={searchingRemote}
+                    onClick={() => void runRemoteSearch()}
+                  >
+                    搜索
+                  </Button>
+                )}
+              </div>
+              {focusedFilePath !== null ? (
+                <div className="sftp-limit-bar" data-testid="sftp-focused-file-bar">
+                  <span>已定位文件</span>
+                  <button
+                    type="button"
+                    className="sftp-limit-action"
+                    onClick={() => void loadDir(cwd)}
+                  >
+                    浏览目录
+                  </button>
+                </div>
+              ) : remoteSearchQuery !== null ? (
+                <div className="sftp-limit-bar" data-testid="sftp-search-status-bar">
+                  <span className="mono">
+                    搜索 · {entries.length}
+                    {truncated ? "+" : ""} 项
+                  </span>
+                  <button
+                    type="button"
+                    className="sftp-limit-action"
+                    onClick={() => {
+                      setFilter("");
+                      void loadDir(cwd);
+                    }}
+                  >
+                    返回列表
+                  </button>
+                </div>
+              ) : truncated ? (
+                <div className="sftp-limit-bar" data-testid="sftp-truncated-bar">
+                  <span className="mono">已加载 {entries.length.toLocaleString()} 项</span>
+                  {hasMore && entries.length < SFTP_MAX_LIMIT && (
+                    <button
+                      type="button"
+                      className="sftp-limit-action"
+                      data-testid="sftp-load-more-btn"
+                      disabled={loadingMore}
+                      onClick={handleLoadMore}
+                    >
+                      {loadingMore ? "加载中" : "加载更多"}
+                    </button>
+                  )}
+                </div>
+              ) : null}
               {newFolderOpen && (
                 <div style={{ display: "flex", gap: 6 }}>
                   <TextInput
@@ -590,8 +764,25 @@ export function SftpBrowser({
             <span>加载中</span>
           </div>
         ) : visibleEntries.length === 0 ? (
-          <div style={{ padding: 20, textAlign: "center", color: "var(--text-muted)" }}>
-            空目录
+          <div className="sftp-empty">
+            <span>
+              {remoteSearchQuery !== null
+                ? "无匹配项"
+                : filter.trim()
+                  ? "未匹配到已加载文件"
+                  : "空目录"}
+            </span>
+            {truncated && filter.trim() && remoteSearchQuery === null && (
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="sftp-empty-remote-search-btn"
+                disabled={searchingRemote}
+                onClick={() => void runRemoteSearch()}
+              >
+                {searchingRemote ? "搜索中" : "在当前目录全量搜索"}
+              </Button>
+            )}
           </div>
         ) : (
           <div className="sftp-list">

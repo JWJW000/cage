@@ -6,7 +6,7 @@ use bastion_core::peer::{
     DiscoveredPeer, LocalStreamPermissions, PeerConnectRequest, PeerHostConfigUpdate,
     PeerRuntimeStatus,
 };
-use bastion_core::ssh::sftp::{self, SftpDirListing};
+use bastion_core::ssh::sftp::{self, SftpDirListing, SftpEntry};
 use bastion_core::ssh::telemetry::{self, ServerTelemetry};
 use bastion_core::ssh::{
     ActiveTunnelInfo, ConnectHooks, ConnectRequest, LazyPasswordResolver, SessionSummary,
@@ -787,10 +787,39 @@ pub async fn poll_server_telemetry(
 pub async fn sftp_list_dir(
     session_id: String,
     path: String,
+    limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<SftpDirListing, String> {
     let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
-    sftp::list_dir(&entry.session, &path)
+    let lim = limit.unwrap_or(sftp::DEFAULT_DIR_LIMIT);
+    sftp::list_dir_limited(&entry.session, &path, lim)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_search_dir(
+    session_id: String,
+    path: String,
+    query: String,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<SftpDirListing, String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    let lim = limit.unwrap_or(sftp::DEFAULT_SEARCH_LIMIT);
+    sftp::search_dir(&entry.session, &path, &query, lim)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn sftp_stat_entry(
+    session_id: String,
+    remote_path: String,
+    state: State<'_, AppState>,
+) -> Result<SftpEntry, String> {
+    let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
+    sftp::stat_entry(&entry.session, &remote_path)
         .await
         .map_err(err_to_ipc)
 }

@@ -226,6 +226,7 @@ pub struct ConnectedSshSession {
     forward_agent: bool,
     _jump_guard: Option<Box<ConnectedSshSession>>,
     sftp_cache: Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
+    raw_sftp_cache: Mutex<Option<Arc<russh_sftp::client::RawSftpSession>>>,
     pub(crate) prev_cpu_sample: StdMutex<Option<(u64, u64)>>,
     pub(crate) is_windows_remote: std::sync::atomic::AtomicBool,
 }
@@ -957,6 +958,7 @@ impl ConnectedSshSession {
                 forward_agent: req.forward_agent,
                 _jump_guard: jump_guard,
                 sftp_cache: Mutex::new(None),
+                raw_sftp_cache: Mutex::new(None),
                 prev_cpu_sample: StdMutex::new(None),
                 is_windows_remote: std::sync::atomic::AtomicBool::new(false),
             })
@@ -1155,6 +1157,7 @@ impl ConnectedSshSession {
 
     pub async fn invalidate_sftp(&self) {
         *self.sftp_cache.lock().await = None;
+        *self.raw_sftp_cache.lock().await = None;
     }
 
     pub async fn get_or_open_sftp(&self) -> Result<Arc<russh_sftp::client::SftpSession>> {
@@ -1185,8 +1188,36 @@ impl ConnectedSshSession {
         Ok(arc)
     }
 
+    pub async fn get_or_open_raw_sftp(&self) -> Result<Arc<russh_sftp::client::RawSftpSession>> {
+        let mut cache = self.raw_sftp_cache.lock().await;
+        if let Some(ref existing) = *cache {
+            return Ok(Arc::clone(existing));
+        }
+        let channel = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.handle.channel_open_session(),
+        )
+        .await
+        .map_err(|_| BastionError::Sftp("打开 SFTP 通道超时".into()))?
+        .map_err(|e| BastionError::Sftp(format!("打开 SFTP 通道失败: {e}")))?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| BastionError::Sftp(format!("请求 SFTP 子系统失败: {e}")))?;
+        let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+        raw.set_timeout(20);
+        tokio::time::timeout(Duration::from_secs(10), raw.init())
+            .await
+            .map_err(|_| BastionError::Sftp("初始化 SFTP 会话超时".into()))?
+            .map_err(|e| BastionError::Sftp(format!("初始化 SFTP 会话失败: {e}")))?;
+        let arc = Arc::new(raw);
+        *cache = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
     pub async fn disconnect(&self) -> Result<()> {
         *self.sftp_cache.lock().await = None;
+        *self.raw_sftp_cache.lock().await = None;
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             self.handle.disconnect(Disconnect::ByApplication, "bye", "en"),

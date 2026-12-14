@@ -170,6 +170,10 @@ enum SftpAction {
         #[arg(short = 'i', long)]
         key: Option<String>,
         #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long)]
         trust: bool,
         #[arg(long)]
         json: bool,
@@ -603,12 +607,26 @@ async fn cmd_sftp(action: SftpAction) -> Result<i32> {
             path,
             port,
             key,
+            limit,
+            search,
             trust,
             json,
         } => {
             let req = resolve_connect_request(&target, port, key, None, trust)?;
             let session = ConnectedSshSession::connect(&req).await?;
-            let listing = sftp::list_dir(&session, &path).await?;
+            let listing = if let Some(ref query) = search {
+                sftp::search_dir(
+                    &session,
+                    &path,
+                    query,
+                    limit.unwrap_or(sftp::DEFAULT_SEARCH_LIMIT),
+                )
+                .await?
+            } else if let Some(lim) = limit {
+                sftp::list_dir_limited(&session, &path, lim).await?
+            } else {
+                sftp::list_dir(&session, &path).await?
+            };
             let _ = session.disconnect().await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&listing)?);
@@ -626,6 +644,16 @@ async fn cmd_sftp(action: SftpAction) -> Result<i32> {
                         } else {
                             e.name.clone()
                         }
+                    );
+                }
+                if listing.truncated {
+                    println!(
+                        "  {}",
+                        format!(
+                            "… 仅显示前 {} 项（可使用 --limit 或 --search 精确查找）",
+                            listing.entries.len()
+                        )
+                        .dimmed()
                     );
                 }
             }

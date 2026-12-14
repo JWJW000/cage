@@ -30,6 +30,8 @@ pub struct DiscoveredPeer {
     pub arch: String,
     pub lan_addrs: Vec<String>,
     pub via_lan: bool,
+    #[serde(default)]
+    pub via_tailscale: bool,
     pub via_relay: bool,
     pub has_password: bool,
     pub allow_approval: bool,
@@ -559,6 +561,7 @@ pub async fn relay_list_peers(
                         arch: p.arch,
                         lan_addrs: p.lan_addrs,
                         via_lan: false,
+                        via_tailscale: false,
                         via_relay: true,
                         has_password: p.has_password,
                         allow_approval: p.allow_approval,

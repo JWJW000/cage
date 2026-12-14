@@ -1,7 +1,7 @@
 use super::discovery::{
     bind_discovery_socket, build_signed_beacon, current_os_label, is_probe_packet,
-    list_local_lan_ipv4s, merge_discovered_peers, parse_verified_beacon, probe_lan_peers_once,
-    send_lan_packet, LanPeerCache, LAN_DISCOVERY_PORT,
+    is_tailscale_ipv4, list_local_lan_ipv4s, merge_discovered_peers, parse_verified_beacon,
+    probe_lan_peers_once, probe_tailscale_peers, send_lan_packet, LanPeerCache, LAN_DISCOVERY_PORT,
 };
 #[cfg(target_os = "macos")]
 use super::identity::hex_encode;
@@ -263,11 +263,17 @@ impl PeerHostManager {
                 let task = tokio::spawn(async move {
                     loop {
                         match listener.accept().await {
-                            Ok((stream, _peer)) => {
+                            Ok((stream, peer_addr)) => {
                                 let _ = stream.set_nodelay(true);
+                                let transport = match peer_addr.ip() {
+                                    std::net::IpAddr::V4(v4) if is_tailscale_ipv4(v4) => {
+                                        "Tailscale 直连"
+                                    }
+                                    _ => "局域网直连",
+                                };
                                 let m = Arc::clone(&mgr);
                                 tokio::spawn(async move {
-                                    m.handle_incoming_stream(stream, "局域网直连").await;
+                                    m.handle_incoming_stream(stream, transport).await;
                                 });
                             }
                             Err(_) => {
@@ -434,6 +440,7 @@ impl PeerHostManager {
             approved.requested_height,
             approved.requested_fps,
             approved.requested_bitrate,
+            approved.requested_codec.as_deref(),
         )
         .await;
 
@@ -629,6 +636,8 @@ impl PeerHostManager {
             probe_lan_peers_once(&my_id_lan, Duration::from_millis(320))
         });
 
+        let ts_fut = probe_tailscale_peers(&id, DEFAULT_PEER_TCP_PORT, Duration::from_millis(650));
+
         let relay_fut = async {
             let Some(relay_addr) = id.relay_addr.clone().filter(|s| !s.trim().is_empty()) else {
                 return Vec::new();
@@ -643,7 +652,7 @@ impl PeerHostManager {
                 .unwrap_or_default()
         };
 
-        let (probed_lan_res, relay_peers) = tokio::join!(lan_fut, relay_fut);
+        let (probed_lan_res, ts_peers, relay_peers) = tokio::join!(lan_fut, ts_fut, relay_fut);
         let mut lan_peers = self.lan_cache.snapshot();
         if let Ok(probed) = probed_lan_res {
             for p in probed {
@@ -652,7 +661,12 @@ impl PeerHostManager {
             }
         }
 
-        Ok(merge_discovered_peers(lan_peers, relay_peers, &trusted_pubkeys))
+        Ok(merge_discovered_peers(
+            lan_peers,
+            ts_peers,
+            relay_peers,
+            &trusted_pubkeys,
+        ))
     }
 }
 
@@ -738,6 +752,8 @@ pub fn ensure_local_macos_stream_app() -> Result<PathBuf> {
                 "ApplicationServices",
                 "-framework",
                 "CryptoKit",
+                "-framework",
+                "IOKit",
                 "-o",
                 bin_path.to_string_lossy().as_ref(),
             ])
@@ -854,6 +870,7 @@ async fn spawn_local_macos_stream_for_peer(
     max_h: u16,
     fps: u16,
     bitrate: u32,
+    codec: Option<&str>,
 ) -> Result<(TcpStream, u16, u16)> {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -866,7 +883,7 @@ async fn spawn_local_macos_stream_for_peer(
     let ready_fifo = std::env::temp_dir().join(format!("bastion-peer-ready-{tag}"));
 
     let key_hex = hex_encode(session_key);
-    let cfg_line = format_stream_session_config(&key_hex, fps, bitrate, max_w, max_h);
+    let cfg_line = format_stream_session_config(&key_hex, fps, bitrate, max_w, max_h, codec);
     tokio::fs::write(&sess_file, cfg_line.as_bytes()).await?;
     let _ = std::fs::set_permissions(&sess_file, std::fs::Permissions::from_mode(0o600));
 
@@ -962,6 +979,7 @@ async fn spawn_local_macos_stream_for_peer(
     _max_h: u16,
     _fps: u16,
     _bitrate: u32,
+    _codec: Option<&str>,
 ) -> Result<(TcpStream, u16, u16)> {
     Err(BastionError::Desktop(
         "本机被控视频流托管目前仅支持 macOS".into(),

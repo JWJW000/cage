@@ -1,4 +1,5 @@
-use super::discovery::probe_lan_peers_once;
+use super::discovery::{is_tailscale_endpoint, probe_lan_peers_once, probe_tailscale_peers};
+use super::host::DEFAULT_PEER_TCP_PORT;
 use super::identity::{
     format_device_id, load_or_create_identity, normalize_device_id, RELAY_TOKEN_KEYCHAIN_ACCOUNT,
 };
@@ -25,6 +26,8 @@ pub struct PeerConnectRequest {
     pub request_trust: bool,
     pub width: u16,
     pub height: u16,
+    /// Optional preferred codec negotiated with the host ("hevc" | "h264")
+    pub codec: Option<String>,
 }
 
 async fn try_direct_lan_connect(lan_addrs: &[String]) -> Option<(TcpStream, String)> {
@@ -94,17 +97,26 @@ pub async fn connect_peer_and_spawn(
     let mut resolved_name = req.target_name.clone();
     let mut resolved_pubkey = req.expected_pubkey_b64.clone();
 
-    // If caller only typed a 9-digit Device ID, resolve LAN endpoints via quick UDP probe + Relay roster
+    // If caller only typed a 9-digit Device ID, resolve direct endpoints via LAN UDP + Tailscale + Relay
     if lan_candidates.is_empty() {
         hooks.emit("tcp_connecting", Some("正在查找设备".into()));
         let my_id_probe = my_identity.device_id.clone();
-        let lan_found = tokio::task::spawn_blocking(move || {
+        let lan_fut = tokio::task::spawn_blocking(move || {
             probe_lan_peers_once(&my_id_probe, Duration::from_millis(280))
-        })
-        .await
-        .unwrap_or_default();
+        });
+        let ts_fut = probe_tailscale_peers(
+            &my_identity,
+            DEFAULT_PEER_TCP_PORT,
+            Duration::from_millis(600),
+        );
+        let (lan_res, ts_found) = tokio::join!(lan_fut, ts_fut);
+        let lan_found = lan_res.unwrap_or_default();
 
-        if let Some(p) = lan_found.into_iter().find(|p| p.device_id == target_id) {
+        if let Some(p) = lan_found
+            .into_iter()
+            .chain(ts_found)
+            .find(|p| p.device_id == target_id)
+        {
             lan_candidates.extend(p.lan_addrs);
             if resolved_name.is_none() {
                 resolved_name = Some(p.device_name);
@@ -128,11 +140,16 @@ pub async fn connect_peer_and_spawn(
         }
     }
 
-    // 1. Direct-first LAN TCP race
+    // 1. Direct-first LAN / Tailscale TCP race
     let (mut tcp, transport_label, target_fps, target_bitrate, max_w_cap, max_h_cap) =
         if let Some((stream, endpoint)) = try_direct_lan_connect(&lan_candidates).await {
-            hooks.emit("handshake", Some(format!("局域网直连 {endpoint}")));
-            (stream, "局域网直连", 60u16, 10_000_000u32, 1920u16, 1200u16)
+            if is_tailscale_endpoint(&endpoint) {
+                hooks.emit("handshake", Some(format!("Tailscale 直连 {endpoint}")));
+                (stream, "Tailscale 直连", 60u16, 8_000_000u32, 1920u16, 1200u16)
+            } else {
+                hooks.emit("handshake", Some(format!("局域网直连 {endpoint}")));
+                (stream, "局域网直连", 60u16, 10_000_000u32, 1920u16, 1200u16)
+            }
         } else if let Some(ref r_addr) = relay_addr {
             // 2. Seamless public relay fallback (zero-trust E2E encrypted, WAN-tuned BDP profile)
             hooks.emit("tcp_connecting", Some("正在通过公网中继建立隧道".into()));
@@ -147,7 +164,7 @@ pub async fn connect_peer_and_spawn(
             (stream, "公网中继", 45u16, 2_400_000u32, 1440u16, 900u16)
         } else {
             return Err(BastionError::Desktop(format!(
-                "未能在局域网连接到设备 {}：请确认对方已开启「允许远程控制」，或在设置中配置公网中继以跨网连接",
+                "未能在局域网或 Tailscale 连接到设备 {}：请确认对方已开启「允许远程控制」，或在设置中配置公网中继以跨网连接",
                 format_device_id(&target_id)
             )));
         };
@@ -164,6 +181,7 @@ pub async fn connect_peer_and_spawn(
         req_h,
         target_fps,
         target_bitrate,
+        req.codec.as_deref(),
         hooks,
     )
     .await?;

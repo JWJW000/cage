@@ -1,5 +1,5 @@
 use super::identity::{
-    verify_access_password, verify_ed25519_sig, PeerIdentityFile,
+    pubkey_fingerprint, verify_access_password, verify_ed25519_sig, PeerIdentityFile,
 };
 use crate::ssh::ConnectHooks;
 use crate::{BastionError, Result};
@@ -57,6 +57,8 @@ struct ClientAuth {
     height: u16,
     fps: u16,
     bitrate: u32,
+    #[serde(default)]
+    codec: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +115,16 @@ pub enum ApprovalDecision {
 }
 
 #[derive(Debug, Clone)]
+pub struct ProbedPeerHello {
+    pub device_id: String,
+    pub device_name: String,
+    pub pubkey_b64: String,
+    pub fingerprint: String,
+    pub has_password: bool,
+    pub allow_approval: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct PeerServerApprovedSession {
     pub controller_device_id: String,
     pub controller_name: String,
@@ -123,6 +135,7 @@ pub struct PeerServerApprovedSession {
     pub requested_height: u16,
     pub requested_fps: u16,
     pub requested_bitrate: u32,
+    pub requested_codec: Option<String>,
 }
 
 fn make_ctrl_nonce(dir: u8, seq: u64) -> Nonce {
@@ -266,6 +279,75 @@ fn derive_keys(
     })
 }
 
+/// Read-only, zero-popup peer discovery probe over TCP (e.g. Tailscale `100.x.y.z:21118`).
+/// Exchanges only ClientHello -> ServerHello and verifies the host's Ed25519 signature,
+/// closing immediately before ClientAuth so no approval prompt is ever triggered on the host.
+pub async fn probe_peer_hello(
+    addr: &str,
+    my_identity: &PeerIdentityFile,
+    timeout: Duration,
+) -> Option<ProbedPeerHello> {
+    let mut stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let _ = stream.set_nodelay(true);
+
+    let rng = SystemRandom::new();
+    let eph_priv = EphemeralPrivateKey::generate(&X25519, &rng).ok()?;
+    let eph_pub = eph_priv.compute_public_key().ok()?;
+    let mut nonce_c = [0u8; 32];
+    rng.fill(&mut nonce_c).ok()?;
+
+    let client_hello = ClientHello {
+        version: PEER_PROTOCOL_VERSION,
+        device_id: my_identity.device_id.clone(),
+        device_name: my_identity.device_name.clone(),
+        ed25519_pub_b64: my_identity.pubkey_b64().ok()?,
+        x25519_pub_b64: base64::engine::general_purpose::STANDARD.encode(eph_pub.as_ref()),
+        nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_c),
+    };
+    let client_hello_raw = serde_json::to_vec(&client_hello).ok()?;
+    tokio::time::timeout(timeout, write_framed(&mut stream, &client_hello_raw))
+        .await
+        .ok()?
+        .ok()?;
+    let server_hello_raw = tokio::time::timeout(timeout, read_framed(&mut stream))
+        .await
+        .ok()?
+        .ok()?;
+    let server_hello: ServerHello = serde_json::from_slice(&server_hello_raw).ok()?;
+    if server_hello.version != PEER_PROTOCOL_VERSION
+        || server_hello.device_id == my_identity.device_id
+    {
+        return None;
+    }
+    let sig_input = server_hello_sig_input(
+        &client_hello_raw,
+        &server_hello.x25519_pub_b64,
+        &server_hello.nonce_b64,
+    );
+    verify_ed25519_sig(&server_hello.ed25519_pub_b64, &sig_input, &server_hello.sig_b64).ok()?;
+
+    let has_password = matches!(
+        server_hello.auth_hint.as_str(),
+        "password_or_approve" | "password_only"
+    );
+    let allow_approval = matches!(
+        server_hello.auth_hint.as_str(),
+        "password_or_approve" | "approve_only"
+    );
+    let fingerprint = pubkey_fingerprint(&server_hello.ed25519_pub_b64);
+    Some(ProbedPeerHello {
+        device_id: server_hello.device_id,
+        device_name: server_hello.device_name,
+        pubkey_b64: server_hello.ed25519_pub_b64,
+        fingerprint,
+        has_password,
+        allow_approval,
+    })
+}
+
 /// Controller side of the E2E encrypted peer handshake.
 #[allow(clippy::too_many_arguments)]
 pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
@@ -278,6 +360,7 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     height: u16,
     fps: u16,
     bitrate: u32,
+    preferred_codec: Option<&str>,
     hooks: &ConnectHooks,
 ) -> Result<PeerClientHandshakeOutcome> {
     let rng = SystemRandom::new();
@@ -346,6 +429,9 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         height,
         fps,
         bitrate,
+        codec: preferred_codec
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty()),
     };
     hooks.emit("authenticating", None);
     write_ctrl_json(
@@ -627,6 +713,7 @@ where
         requested_height: client_auth.height.clamp(480, 2160),
         requested_fps: client_auth.fps.clamp(15, 60),
         requested_bitrate: client_auth.bitrate.clamp(500_000, 30_000_000),
+        requested_codec: client_auth.codec,
     };
 
     Ok(Some((approved, ServerHandshakeResponder { ctrl_aead, tx_seq })))
@@ -674,6 +761,7 @@ mod tests {
             1080,
             60,
             12_000_000,
+            Some("hevc"),
             &ConnectHooks::default(),
         )
         .await
@@ -681,6 +769,7 @@ mod tests {
         let s_out = s_task.await.unwrap();
         assert_eq!(c_out.session_key, s_out.session_key);
         assert!(s_out.remember_device);
+        assert_eq!(s_out.requested_codec.as_deref(), Some("hevc"));
         assert_eq!(c_out.width, 1920);
         assert_eq!(c_out.height, 1080);
 
@@ -709,6 +798,7 @@ mod tests {
             900,
             60,
             10_000_000,
+            None,
             &ConnectHooks::default(),
         )
         .await
@@ -746,6 +836,7 @@ mod tests {
             1080,
             60,
             12_000_000,
+            Some("h264"),
             &ConnectHooks::default(),
         )
         .await

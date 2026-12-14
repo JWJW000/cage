@@ -2951,6 +2951,34 @@ svg.lucide {
   pointer-events: none;
 }
 
+.desktop-exited-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: rgba(9, 11, 16, 0.84);
+  color: var(--text-secondary);
+  padding: 20px;
+  text-align: center;
+}
+
+.desktop-exited-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.desktop-exited-reason {
+  max-width: 460px;
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
 .desktop-view-only-pill {
   position: absolute;
   top: 12px;

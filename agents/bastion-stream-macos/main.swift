@@ -6,10 +6,11 @@ import CoreVideo
 import CryptoKit
 import Darwin
 import Foundation
+import IOKit.pwr_mgt
 import ScreenCaptureKit
 import VideoToolbox
 
-let AGENT_VERSION = "1.1.0"
+let AGENT_VERSION = "1.2.0"
 
 // Wire frame tags (encrypted inside AES-256-GCM envelopes)
 let TAG_HELLO: UInt8 = 0x00
@@ -17,6 +18,7 @@ let TAG_VIDEO_CONFIG: UInt8 = 0x01
 let TAG_VIDEO_CHUNK: UInt8 = 0x02
 let TAG_CLIPBOARD: UInt8 = 0x03
 let TAG_STATUS: UInt8 = 0x04
+let TAG_VIDEO_CONFIG_HEVC: UInt8 = 0x05
 
 let TAG_MOUSE_MOVE: UInt8 = 0x10
 let TAG_MOUSE_BUTTON: UInt8 = 0x11
@@ -456,17 +458,65 @@ final class InputInjector: @unchecked Sendable {
     }
 }
 
-// MARK: - VideoToolbox Hardware H.264 Encoder + ScreenCaptureKit Stream
+// MARK: - Display Wake & Idle Sleep Prevention (IOKit)
 
-final class H264Encoder: @unchecked Sendable {
+final class DisplayPowerGuard {
+    private var assertionId: IOPMAssertionID = 0
+    private var active: Bool = false
+
+    func beginSession() {
+        var wakeId: IOPMAssertionID = 0
+        if IOPMAssertionDeclareUserActivity(
+            "Bastion remote desktop session" as CFString,
+            kIOPMUserActiveLocal,
+            &wakeId
+        ) == kIOReturnSuccess {
+            IOPMAssertionRelease(wakeId)
+        }
+        guard !active else { return }
+        var id: IOPMAssertionID = 0
+        if IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            "Bastion active remote desktop session" as CFString,
+            &id
+        ) == kIOReturnSuccess {
+            assertionId = id
+            active = true
+        }
+    }
+
+    func endSession() {
+        guard active else { return }
+        IOPMAssertionRelease(assertionId)
+        assertionId = 0
+        active = false
+    }
+
+    deinit {
+        endSession()
+    }
+}
+
+// MARK: - VideoToolbox Hardware HEVC / H.264 Encoder + ScreenCaptureKit Stream
+
+enum StreamVideoCodec {
+    case h264
+    case hevc
+}
+
+final class VideoEncoder: @unchecked Sendable {
     private var session: VTCompressionSession?
     private let width: Int32
     private let height: Int32
+    private var codec: StreamVideoCodec = .h264
+    private var isLowLatencyRateControl: Bool = false
     private let channel: EncryptedChannel
     private let configLock = NSLock()
-    private var lastAvcc: Data?
+    private var lastConfigAtom: Data?
     private var forceNextKeyframe: Bool = true
     private var currentBitrate: Int
+    private var appliedSettleBitrate: Bool = false
     private let minBitrate: Int
     private let maxBitrate: Int
     private var inFlight: [(tsUs: UInt64, bytes: Int)] = []
@@ -483,71 +533,113 @@ final class H264Encoder: @unchecked Sendable {
         DispatchTime.now().uptimeNanoseconds / 1_000
     }
 
-    init?(width: Int, height: Int, fps: Int, bitrate: Int, channel: EncryptedChannel) {
+    init?(width: Int, height: Int, fps: Int, bitrate: Int, preferredCodec: StreamVideoCodec, channel: EncryptedChannel) {
         self.width = Int32(width)
         self.height = Int32(height)
         self.channel = channel
         self.currentBitrate = bitrate
         self.minBitrate = max(600_000, bitrate / 3)
         self.maxBitrate = min(14_000_000, max(bitrate * 2, 6_000_000))
-        self.lastAdaptUs = H264Encoder.nowMonotonicUs()
+        self.lastAdaptUs = VideoEncoder.nowMonotonicUs()
 
-        var vtSession: VTCompressionSession?
-        let encoderSpec: [CFString: Any] = [
-            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
-        ]
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let status = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: self.width,
-            height: self.height,
-            codecType: kCMVideoCodecType_H264,
-            encoderSpecification: encoderSpec as CFDictionary,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: { refcon, _, status, _, sampleBuffer in
-                guard status == noErr, let refcon = refcon, let sb = sampleBuffer else { return }
-                let encoder = Unmanaged<H264Encoder>.fromOpaque(refcon).takeUnretainedValue()
-                encoder.handleEncodedSample(sb)
-            },
-            refcon: refcon,
-            compressionSessionOut: &vtSession
-        )
-        guard status == noErr, let s = vtSession else { return nil }
+        let outputCb: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
+            guard status == noErr, let refcon = refcon, let sb = sampleBuffer else { return }
+            let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
+            encoder.handleEncodedSample(sb)
+        }
+
+        let candidates: [(StreamVideoCodec, CMVideoCodecType, CFString)] = preferredCodec == .hevc
+            ? [
+                (.hevc, kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel),
+                (.h264, kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel),
+            ]
+            : [
+                (.h264, kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel),
+            ]
+
+        var createdSession: VTCompressionSession?
+        var resolvedCodec: StreamVideoCodec = .h264
+        var resolvedProfile: CFString = kVTProfileLevel_H264_High_AutoLevel
+        var usedLowLatencyRC = false
+
+        for (candCodec, codecType, profileLevel) in candidates {
+            for tryLowLatency in [true, false] {
+                var spec: [CFString: Any] = [
+                    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
+                ]
+                if tryLowLatency {
+                    spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true
+                }
+                var vtSession: VTCompressionSession?
+                let st = VTCompressionSessionCreate(
+                    allocator: kCFAllocatorDefault,
+                    width: self.width,
+                    height: self.height,
+                    codecType: codecType,
+                    encoderSpecification: spec as CFDictionary,
+                    imageBufferAttributes: nil,
+                    compressedDataAllocator: nil,
+                    outputCallback: outputCb,
+                    refcon: refcon,
+                    compressionSessionOut: &vtSession
+                )
+                if st == noErr, let s = vtSession {
+                    createdSession = s
+                    resolvedCodec = candCodec
+                    resolvedProfile = profileLevel
+                    usedLowLatencyRC = tryLowLatency
+                    break
+                }
+            }
+            if createdSession != nil {
+                break
+            }
+        }
+
+        guard let s = createdSession else { return nil }
+        self.codec = resolvedCodec
+        self.isLowLatencyRateControl = usedLowLatencyRC
 
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: resolvedProfile)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        // On reliable ordered TCP, avoid periodic 2s IDR keyframes that cause multi-hundred-KB WAN spikes
+        // On reliable ordered TCP, avoid frequent periodic IDR keyframes that cause multi-hundred-KB WAN spikes
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 30))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 30.0))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
-        H264Encoder.applyBitrate(session: s, bitrate: bitrate)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        VideoEncoder.applyBitrate(session: s, bitrate: bitrate, lowLatencyRC: usedLowLatencyRC)
         VTCompressionSessionPrepareToEncodeFrames(s)
         self.session = s
     }
 
-    private static func applyBitrate(session: VTCompressionSession, bitrate: Int) {
+    private static func applyBitrate(session: VTCompressionSession, bitrate: Int, lowLatencyRC: Bool) {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
-        // Cap 1-second burst strictly to ~1.15x target bitrate (bytes/sec) to prevent cross-border TCP bufferbloat
-        let byteLimit = max(bitrate / 7, 120_000)
-        VTSessionSetProperty(
-            session,
-            key: kVTCompressionPropertyKey_DataRateLimits,
-            value: [NSNumber(value: byteLimit), NSNumber(value: 1.0)] as CFArray
-        )
+        if !lowLatencyRC {
+            // Cap 1-second burst strictly to ~1.15x target bitrate (bytes/sec) when hardware low-latency RC is unavailable
+            let byteLimit = max(bitrate / 7, 120_000)
+            VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_DataRateLimits,
+                value: [NSNumber(value: byteLimit), NSNumber(value: 1.0)] as CFArray
+            )
+        }
     }
 
     func requestKeyframe() {
         configLock.lock()
         forceNextKeyframe = true
-        lastAvcc = nil
+        lastConfigAtom = nil
         configLock.unlock()
     }
 
     func handleFrameAck(ackedTsUs: UInt64) {
-        let nowUs = H264Encoder.nowMonotonicUs()
+        let nowUs = VideoEncoder.nowMonotonicUs()
         configLock.lock()
         var poppedBytes = 0
         while let first = inFlight.first, first.tsUs <= ackedTsUs {
@@ -587,13 +679,14 @@ final class H264Encoder: @unchecked Sendable {
         }
         if abs(nextBitrate - currentBitrate) >= 150_000 {
             currentBitrate = nextBitrate
-            H264Encoder.applyBitrate(session: session, bitrate: nextBitrate)
+            appliedSettleBitrate = false
+            VideoEncoder.applyBitrate(session: session, bitrate: nextBitrate, lowLatencyRC: isLowLatencyRateControl)
         }
     }
 
-    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime) {
+    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime, isSettle: Bool = false) {
         guard let s = session, !channel.isClosed else { return }
-        let nowUs = H264Encoder.nowMonotonicUs()
+        let nowUs = VideoEncoder.nowMonotonicUs()
         let sockQueued = channel.pendingVideoCount
 
         configLock.lock()
@@ -601,7 +694,13 @@ final class H264Encoder: @unchecked Sendable {
 
         let forceKey = forceNextKeyframe
         let staleProbe = lastEncodeUs == 0 || (nowUs > lastEncodeUs + 400_000)
-        if !forceKey && !staleProbe {
+        if isSettle && !forceKey {
+            // Only emit crisp-text settle frames when the link is completely uncongested
+            if sockQueued >= 1 || inFlight.count >= 2 {
+                configLock.unlock()
+                return
+            }
+        } else if !forceKey && !staleProbe {
             if sockQueued >= 2 {
                 skippedInWindow += 1
                 configLock.unlock()
@@ -624,9 +723,23 @@ final class H264Encoder: @unchecked Sendable {
             }
         }
 
+        // Briefly lift the bitrate floor during static post-stop settle frames to sharpen text cleanly
+        if isSettle && !appliedSettleBitrate {
+            let settleTarget = min(maxBitrate, max(currentBitrate, 3_500_000))
+            if settleTarget > currentBitrate {
+                VideoEncoder.applyBitrate(session: s, bitrate: settleTarget, lowLatencyRC: isLowLatencyRateControl)
+                appliedSettleBitrate = true
+            }
+        } else if !isSettle && appliedSettleBitrate {
+            VideoEncoder.applyBitrate(session: s, bitrate: currentBitrate, lowLatencyRC: isLowLatencyRateControl)
+            appliedSettleBitrate = false
+        }
+
         forceNextKeyframe = false
         lastEncodeUs = nowUs
-        encodedInWindow += 1
+        if !isSettle {
+            encodedInWindow += 1
+        }
         configLock.unlock()
 
         var props: CFDictionary? = nil
@@ -659,19 +772,20 @@ final class H264Encoder: @unchecked Sendable {
         let isKeyframe = !notSync
 
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
-            if let avcc = extractAvcC(from: fmt) {
+            if let atom = extractConfigAtom(from: fmt) {
                 configLock.lock()
-                let changed = (lastAvcc != avcc)
-                if changed { lastAvcc = avcc }
+                let changed = (lastConfigAtom != atom)
+                if changed { lastConfigAtom = atom }
                 configLock.unlock()
                 if changed {
-                    var cfg = Data(capacity: 5 + avcc.count)
-                    cfg.append(TAG_VIDEO_CONFIG)
+                    let configTag: UInt8 = (codec == .hevc) ? TAG_VIDEO_CONFIG_HEVC : TAG_VIDEO_CONFIG
+                    var cfg = Data(capacity: 5 + atom.count)
+                    cfg.append(configTag)
                     var w = UInt16(width).littleEndian
                     var h = UInt16(height).littleEndian
                     withUnsafeBytes(of: &w) { cfg.append(contentsOf: $0) }
                     withUnsafeBytes(of: &h) { cfg.append(contentsOf: $0) }
-                    cfg.append(avcc)
+                    cfg.append(atom)
                     channel.sendControl(cfg)
                 }
             }
@@ -681,7 +795,7 @@ final class H264Encoder: @unchecked Sendable {
         let totalLen = CMBlockBufferGetDataLength(blockBuffer)
         guard totalLen > 0 else { return }
 
-        let tsUs = H264Encoder.nowMonotonicUs()
+        let tsUs = VideoEncoder.nowMonotonicUs()
 
         var payload = Data(capacity: 10 + totalLen)
         payload.append(TAG_VIDEO_CHUNK)
@@ -708,24 +822,85 @@ final class H264Encoder: @unchecked Sendable {
         channel.sendVideo(payload, isKeyframe: isKeyframe)
     }
 
-    private func extractAvcC(from formatDesc: CMFormatDescription) -> Data? {
+    private func extractConfigAtom(from formatDesc: CMFormatDescription) -> Data? {
+        let atomKey = (codec == .hevc) ? "hvcC" : "avcC"
         guard let exts = CMFormatDescriptionGetExtensions(formatDesc) as? [CFString: Any],
               let atoms = exts[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] as? [String: Any],
-              let avcc = atoms["avcC"] as? Data,
-              !avcc.isEmpty else {
+              let atom = atoms[atomKey] as? Data,
+              !atom.isEmpty else {
             return nil
         }
-        return avcc
+        return atom
     }
 }
 
 final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    private let encoder: H264Encoder
+    private static let settleDelaysMs = [65, 150, 300]
+    private let encoder: VideoEncoder
+    private let queue: DispatchQueue
     private let onError: (String) -> Void
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var lastPtsNs: Int64 = 0
+    private var settleTimer: DispatchSourceTimer?
+    private var settleStep: Int = 0
 
-    init(encoder: H264Encoder, onError: @escaping (String) -> Void) {
+    init(encoder: VideoEncoder, queue: DispatchQueue, onError: @escaping (String) -> Void) {
         self.encoder = encoder
+        self.queue = queue
         self.onError = onError
+    }
+
+    deinit {
+        settleTimer?.cancel()
+    }
+
+    private static func nowHostNs() -> Int64 {
+        CMTimeConvertScale(CMClockGetTime(CMClockGetHostTimeClock()), timescale: 1_000_000_000, method: .default).value
+    }
+
+    private func cancelSettleLocked() {
+        settleTimer?.cancel()
+        settleTimer = nil
+    }
+
+    private func scheduleNextSettleLocked() {
+        cancelSettleLocked()
+        guard settleStep < Self.settleDelaysMs.count, lastPixelBuffer != nil else { return }
+        let delayMs = Self.settleDelaysMs[settleStep]
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(delayMs), leeway: .milliseconds(8))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.settleTimer = nil
+            guard let buf = self.lastPixelBuffer else { return }
+            self.settleStep += 1
+            let nextNs = max(self.lastPtsNs + 1_000_000, Self.nowHostNs())
+            self.lastPtsNs = nextNs
+            let pts = CMTime(value: nextNs, timescale: 1_000_000_000)
+            self.encoder.encode(pixelBuffer: buf, pts: pts, duration: .invalid, isSettle: true)
+            self.scheduleNextSettleLocked()
+        }
+        settleTimer = timer
+        timer.resume()
+    }
+
+    /// Re-encodes the last captured screen frame immediately as a keyframe when the screen is idle.
+    func triggerImmediateKeyframe() {
+        encoder.requestKeyframe()
+        queue.async { [weak self] in
+            guard let self, let buf = self.lastPixelBuffer else { return }
+            let nextNs = max(self.lastPtsNs + 1_000_000, Self.nowHostNs())
+            self.lastPtsNs = nextNs
+            let pts = CMTime(value: nextNs, timescale: 1_000_000_000)
+            self.encoder.encode(pixelBuffer: buf, pts: pts, duration: .invalid, isSettle: false)
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.cancelSettleLocked()
+            self?.lastPixelBuffer = nil
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
@@ -737,9 +912,19 @@ final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
             return
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        cancelSettleLocked()
+        lastPixelBuffer = pixelBuffer
+        let rawPts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let ptsNs = rawPts.isValid && rawPts.timescale > 0
+            ? CMTimeConvertScale(rawPts, timescale: 1_000_000_000, method: .default).value
+            : Self.nowHostNs()
+        let monotonicNs = max(lastPtsNs + 1_000_000, ptsNs)
+        lastPtsNs = monotonicNs
+        let pts = CMTime(value: monotonicNs, timescale: 1_000_000_000)
         let dur = CMSampleBufferGetDuration(sampleBuffer)
-        encoder.encode(pixelBuffer: pixelBuffer, pts: pts, duration: dur)
+        encoder.encode(pixelBuffer: pixelBuffer, pts: pts, duration: dur, isSettle: false)
+        settleStep = 0
+        scheduleNextSettleLocked()
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -749,12 +934,13 @@ final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
 // MARK: - Main Session Orchestrator
 
-func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bitrate: Int, maxW: Int, maxH: Int)? {
+func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bitrate: Int, maxW: Int, maxH: Int, codec: StreamVideoCodec)? {
     var keyHex = ""
     var fps = 60
     var bitrate = 14_000_000
     var maxW = 1920
     var maxH = 1080
+    var codec: StreamVideoCodec = .h264
     for token in line.split(whereSeparator: { $0.isWhitespace }) {
         let parts = token.split(separator: "=", maxSplits: 1)
         guard parts.count == 2 else { continue }
@@ -766,11 +952,18 @@ func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bit
         case "BITRATE": if let n = Int(v) { bitrate = max(500_000, min(40_000_000, n)) }
         case "WIDTH": if let n = Int(v) { maxW = max(640, min(3840, n)) }
         case "HEIGHT": if let n = Int(v) { maxH = max(480, min(2160, n)) }
+        case "CODEC":
+            let upper = v.uppercased()
+            if upper == "HEVC" || upper == "H265" {
+                codec = .hevc
+            } else {
+                codec = .h264
+            }
         default: break
         }
     }
     guard let key = parseHexKey(keyHex) else { return nil }
-    return (key, fps, bitrate, maxW, maxH)
+    return (key, fps, bitrate, maxW, maxH, codec)
 }
 
 func emitReady(_ msg: String, readyFilePath: String?) {
@@ -881,8 +1074,19 @@ struct BastionStreamMain {
         }
 
         let displayBounds = CGDisplayBounds(display.displayID)
-        let nativeW = max(640, Int(display.width))
-        let nativeH = max(480, Int(display.height))
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let nativeW: Int
+        let nativeH: Int
+        if #available(macOS 14.0, *) {
+            nativeW = max(640, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()))
+            nativeH = max(480, Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded()))
+        } else if let mode = CGDisplayCopyDisplayMode(display.displayID) {
+            nativeW = max(640, mode.pixelWidth)
+            nativeH = max(480, mode.pixelHeight)
+        } else {
+            nativeW = max(640, Int(display.width))
+            nativeH = max(480, Int(display.height))
+        }
         let scale = min(1.0, min(Double(cfg.maxW) / Double(nativeW), Double(cfg.maxH) / Double(nativeH)))
         let encW = max(640, (Int(Double(nativeW) * scale) / 2) * 2)
         let encH = max(480, (Int(Double(nativeH) * scale) / 2) * 2)
@@ -906,25 +1110,27 @@ struct BastionStreamMain {
 
         let channel = EncryptedChannel(fd: clientFd, key: cfg.key)
 
-        // Require authenticated HELLO frame before starting capture
+        // Require authenticated HELLO frame before waking display & starting capture
         guard let hello = channel.readFrame(maxBytes: 1024),
               let tag = hello.first, tag == TAG_HELLO else {
             channel.close()
             exit(7)
         }
 
-        guard let encoder = H264Encoder(
+        let powerGuard = DisplayPowerGuard()
+        powerGuard.beginSession()
+
+        guard let encoder = VideoEncoder(
             width: encW,
             height: encH,
             fps: cfg.fps,
             bitrate: cfg.bitrate,
+            preferredCodec: cfg.codec,
             channel: channel
         ) else {
+            powerGuard.endSession()
             channel.close()
             exit(8)
-        }
-        channel.onNeedsKeyframe = { [weak encoder] in
-            encoder?.requestKeyframe()
         }
 
         let injector = InputInjector(displayBounds: displayBounds, encWidth: encW, encHeight: encH)
@@ -938,26 +1144,32 @@ struct BastionStreamMain {
         }
         let axLock = NSLock()
 
-        let filter = SCContentFilter(display: display, excludingWindows: [])
         let streamCfg = SCStreamConfiguration()
         streamCfg.width = encW
         streamCfg.height = encH
         streamCfg.minimumFrameInterval = CMTime(value: 1, timescale: Int32(cfg.fps))
         streamCfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        streamCfg.colorSpaceName = CGColorSpace.sRGB
+        streamCfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         streamCfg.showsCursor = true
         streamCfg.queueDepth = 3
 
-        let captureOutput = ScreenCaptureOutput(encoder: encoder) { _ in
+        let captureQueue = DispatchQueue(label: "dev.bastionapp.stream.capture", qos: .userInteractive)
+        let captureOutput = ScreenCaptureOutput(encoder: encoder, queue: captureQueue) { _ in
             channel.close()
         }
+        channel.onNeedsKeyframe = { [weak captureOutput] in
+            captureOutput?.triggerImmediateKeyframe()
+        }
         let scStream = SCStream(filter: filter, configuration: streamCfg, delegate: captureOutput)
-        let captureQueue = DispatchQueue(label: "dev.bastionapp.stream.capture", qos: .userInteractive)
 
         do {
             try scStream.addStreamOutput(captureOutput, type: .screen, sampleHandlerQueue: captureQueue)
             try await scStream.startCapture()
         } catch {
+            captureOutput.stop()
             encoder.invalidate()
+            powerGuard.endSession()
             channel.close()
             exit(9)
         }
@@ -1028,7 +1240,7 @@ struct BastionStreamMain {
                             injector.setRemoteClipboard(text)
                         }
                     case TAG_REQUEST_KEYFRAME:
-                        encoder.requestKeyframe()
+                        captureOutput.triggerImmediateKeyframe()
                     case TAG_FRAME_ACK where frame.count >= 9:
                         var ackTs: UInt64 = 0
                         for i in 0..<8 {
@@ -1044,8 +1256,10 @@ struct BastionStreamMain {
         }
 
         clipTimer.cancel()
+        captureOutput.stop()
         try? await scStream.stopCapture()
         encoder.invalidate()
+        powerGuard.endSession()
         channel.close()
         exit(0)
     }

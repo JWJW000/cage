@@ -1,11 +1,13 @@
 use super::identity::{
     pubkey_fingerprint, verify_ed25519_sig, PeerIdentityFile,
 };
+use super::protocol::probe_peer_hello;
 use super::relay::DiscoveredPeer;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -123,6 +125,21 @@ pub fn list_local_lan_ipv4s() -> Vec<String> {
     out
 }
 
+pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+pub fn is_tailscale_endpoint(endpoint: &str) -> bool {
+    let host = endpoint
+        .trim()
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(endpoint.trim())
+        .trim_matches(|c| c == '[' || c == ']');
+    host.parse::<Ipv4Addr>().is_ok_and(is_tailscale_ipv4)
+}
+
 fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
     if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
         return false;
@@ -132,7 +149,183 @@ fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
     o[0] == 10
         || (o[0] == 172 && (16..=31).contains(&o[1]))
         || (o[0] == 192 && o[1] == 168)
-        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || is_tailscale_ipv4(ip)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailscaleNodeCandidate {
+    pub host_name: String,
+    pub os: String,
+    pub ipv4: String,
+}
+
+fn normalize_ts_os_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "macos" | "darwin" => "macOS".into(),
+        "windows" => "Windows".into(),
+        "linux" => "Linux".into(),
+        "ios" => "iOS".into(),
+        "android" => "Android".into(),
+        "" => "Unknown".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Parses `tailscale status --json` output into online peer candidates with IPv4 addresses.
+pub fn parse_tailscale_status_peers(json_str: &str) -> Vec<TailscaleNodeCandidate> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return Vec::new();
+    };
+    if val.get("BackendState").and_then(|v| v.as_str()) != Some("Running") {
+        return Vec::new();
+    }
+    let mut self_ips = HashSet::new();
+    if let Some(arr) = val
+        .get("Self")
+        .and_then(|s| s.get("TailscaleIPs"))
+        .and_then(|a| a.as_array())
+    {
+        for ip in arr.iter().filter_map(|v| v.as_str()) {
+            self_ips.insert(ip.to_string());
+        }
+    }
+
+    let Some(peers_obj) = val.get("Peer").and_then(|p| p.as_object()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut seen_ips = HashSet::new();
+    for peer in peers_obj.values() {
+        if peer.get("Online").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let Some(ips) = peer.get("TailscaleIPs").and_then(|a| a.as_array()) else {
+            continue;
+        };
+        let ipv4 = ips.iter().filter_map(|v| v.as_str()).find(|ip| {
+            !self_ips.contains(*ip) && ip.parse::<Ipv4Addr>().is_ok_and(is_tailscale_ipv4)
+        });
+        let Some(ipv4) = ipv4 else {
+            continue;
+        };
+        if !seen_ips.insert(ipv4.to_string()) {
+            continue;
+        }
+        let host_name = peer
+            .get("HostName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let os = normalize_ts_os_label(peer.get("OS").and_then(|v| v.as_str()).unwrap_or(""));
+        out.push(TailscaleNodeCandidate {
+            host_name,
+            os,
+            ipv4: ipv4.to_string(),
+        });
+    }
+    out
+}
+
+fn find_tailscale_cli() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("tailscale")];
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("bin/tailscale"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/tailscale"));
+    candidates.push(PathBuf::from("/usr/local/bin/tailscale"));
+    #[cfg(target_os = "macos")]
+    candidates.push(PathBuf::from(
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ));
+
+    for cand in candidates {
+        if cand.components().count() == 1 {
+            // Bare name resolved via PATH
+            if std::process::Command::new(&cand)
+                .arg("version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Some(cand);
+            }
+        } else if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Queries the local Tailscale daemon (`tailscale status --json`) for online peers.
+/// Returns an empty list cleanly if Tailscale is not installed or not running.
+pub fn discover_tailscale_online_nodes() -> Vec<TailscaleNodeCandidate> {
+    let Some(bin) = find_tailscale_cli() else {
+        return Vec::new();
+    };
+    let Ok(output) = std::process::Command::new(bin)
+        .args(["status", "--json"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_tailscale_status_peers(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Concurrently probes online Tailscale nodes for listening Bastion hosts via read-only ClientHello.
+pub async fn probe_tailscale_peers(
+    my_identity: &PeerIdentityFile,
+    port: u16,
+    timeout: Duration,
+) -> Vec<DiscoveredPeer> {
+    let nodes = tokio::task::spawn_blocking(discover_tailscale_online_nodes)
+        .await
+        .unwrap_or_default();
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for node in nodes.into_iter().take(24) {
+        let id = my_identity.clone();
+        set.spawn(async move {
+            let endpoint = format!("{}:{}", node.ipv4, port);
+            let probed = probe_peer_hello(&endpoint, &id, timeout).await?;
+            Some(DiscoveredPeer {
+                device_id: probed.device_id,
+                device_name: if probed.device_name.trim().is_empty() {
+                    node.host_name
+                } else {
+                    probed.device_name
+                },
+                pubkey_b64: probed.pubkey_b64,
+                fingerprint: probed.fingerprint,
+                os: node.os,
+                arch: String::new(),
+                lan_addrs: vec![endpoint],
+                via_lan: false,
+                via_tailscale: true,
+                via_relay: false,
+                has_password: probed.has_password,
+                allow_approval: probed.allow_approval,
+                is_trusted: false,
+                last_seen_ms: Utc::now().timestamp_millis(),
+            })
+        });
+    }
+
+    let mut found = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(peer)) = res {
+            found.push(peer);
+        }
+    }
+    found
 }
 
 pub fn bind_discovery_socket(port: u16) -> std::io::Result<UdpSocket> {
@@ -202,6 +395,7 @@ pub fn parse_verified_beacon(
 
     let lan_endpoint = format!("{}:{}", src.ip(), b.tcp_port);
     let fp = pubkey_fingerprint(&b.pubkey_b64);
+    let is_ts = is_tailscale_endpoint(&lan_endpoint);
     Some(DiscoveredPeer {
         device_id: b.device_id,
         device_name: b.device_name,
@@ -210,7 +404,8 @@ pub fn parse_verified_beacon(
         os: b.os,
         arch: b.arch,
         lan_addrs: vec![lan_endpoint],
-        via_lan: true,
+        via_lan: !is_ts,
+        via_tailscale: is_ts,
         via_relay: false,
         has_password: b.has_password,
         allow_approval: b.allow_approval,
@@ -248,10 +443,11 @@ impl LanPeerCache {
     }
 }
 
-/// Merges LAN-discovered peers and Relay-discovered peers into a single deduplicated list,
+/// Merges LAN, Tailscale, and Relay discovered peers into a single deduplicated list,
 /// marking `is_trusted` against the local trusted peers list.
 pub fn merge_discovered_peers(
     lan_peers: Vec<DiscoveredPeer>,
+    tailscale_peers: Vec<DiscoveredPeer>,
     relay_peers: Vec<DiscoveredPeer>,
     trusted_pubkeys: &HashSet<String>,
 ) -> Vec<DiscoveredPeer> {
@@ -259,13 +455,41 @@ pub fn merge_discovered_peers(
 
     for mut p in relay_peers {
         p.is_trusted = trusted_pubkeys.contains(&p.pubkey_b64);
+        if p.lan_addrs.iter().any(|a| is_tailscale_endpoint(a)) {
+            p.via_tailscale = true;
+        }
         map.insert(p.device_id.clone(), p);
+    }
+
+    for mut p in tailscale_peers {
+        p.is_trusted = trusted_pubkeys.contains(&p.pubkey_b64);
+        p.via_tailscale = true;
+        if let Some(existing) = map.get_mut(&p.device_id) {
+            existing.via_tailscale = true;
+            for addr in p.lan_addrs {
+                if !existing.lan_addrs.contains(&addr) {
+                    existing.lan_addrs.insert(0, addr);
+                }
+            }
+            if !p.device_name.is_empty() {
+                existing.device_name = p.device_name;
+            }
+            if existing.os.is_empty() {
+                existing.os = p.os;
+            }
+            existing.has_password = existing.has_password || p.has_password;
+            existing.allow_approval = existing.allow_approval || p.allow_approval;
+            existing.last_seen_ms = existing.last_seen_ms.max(p.last_seen_ms);
+        } else {
+            map.insert(p.device_id.clone(), p);
+        }
     }
 
     for mut p in lan_peers {
         p.is_trusted = trusted_pubkeys.contains(&p.pubkey_b64);
         if let Some(existing) = map.get_mut(&p.device_id) {
-            existing.via_lan = true;
+            existing.via_lan = existing.via_lan || p.via_lan;
+            existing.via_tailscale = existing.via_tailscale || p.via_tailscale;
             for addr in p.lan_addrs {
                 if !existing.lan_addrs.contains(&addr) {
                     existing.lan_addrs.insert(0, addr);
@@ -280,10 +504,17 @@ pub fn merge_discovered_peers(
         }
     }
 
+    // Order each peer's direct addresses: true LAN RFC1918 first, Tailscale 100.x next
+    for peer in map.values_mut() {
+        peer.lan_addrs
+            .sort_by_key(|a| if is_tailscale_endpoint(a) { 1u8 } else { 0u8 });
+    }
+
     let mut list: Vec<DiscoveredPeer> = map.into_values().collect();
     list.sort_by(|a, b| {
         b.via_lan
             .cmp(&a.via_lan)
+            .then_with(|| b.via_tailscale.cmp(&a.via_tailscale))
             .then_with(|| a.device_name.to_lowercase().cmp(&b.device_name.to_lowercase()))
     });
     list
@@ -293,6 +524,26 @@ pub fn merge_discovered_peers(
 mod tests {
     use super::*;
     use crate::peer::identity::load_or_create_identity_at;
+
+    #[test]
+    fn parses_tailscale_status_json_and_excludes_self_and_offline() {
+        let sample = r#"{
+            "BackendState": "Running",
+            "Self": { "TailscaleIPs": ["100.77.162.105", "fd7a:115c:a1e0::1"] },
+            "Peer": {
+                "node1": { "HostName": "mac-mini", "OS": "macOS", "Online": true, "TailscaleIPs": ["100.90.247.34", "fd7a:115c:a1e0::2"] },
+                "node2": { "HostName": "offline-box", "OS": "linux", "Online": false, "TailscaleIPs": ["100.90.247.99"] },
+                "node3": { "HostName": "self-dup", "OS": "macOS", "Online": true, "TailscaleIPs": ["100.77.162.105"] }
+            }
+        }"#;
+        let nodes = parse_tailscale_status_peers(sample);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].host_name, "mac-mini");
+        assert_eq!(nodes[0].os, "macOS");
+        assert_eq!(nodes[0].ipv4, "100.90.247.34");
+        assert!(is_tailscale_endpoint("100.90.247.34:21118"));
+        assert!(!is_tailscale_endpoint("192.168.31.117:21118"));
+    }
 
     #[test]
     fn signs_verifies_and_merges_lan_and_relay_peers() {
@@ -311,20 +562,28 @@ mod tests {
         // Self beacons must be ignored
         assert!(parse_verified_beacon(&raw, src, &id.device_id).is_none());
 
+        let mut ts_peer = parsed.clone();
+        ts_peer.via_lan = false;
+        ts_peer.via_tailscale = true;
+        ts_peer.lan_addrs = vec!["100.90.247.34:21118".into()];
+
         let mut relay_peer = parsed.clone();
         relay_peer.via_lan = false;
+        relay_peer.via_tailscale = false;
         relay_peer.via_relay = true;
         relay_peer.lan_addrs = vec!["10.0.0.5:21118".into()];
 
         let mut trusted = HashSet::new();
         trusted.insert(id.pubkey_b64().unwrap());
 
-        let merged = merge_discovered_peers(vec![parsed], vec![relay_peer], &trusted);
+        let merged = merge_discovered_peers(vec![parsed], vec![ts_peer], vec![relay_peer], &trusted);
         assert_eq!(merged.len(), 1);
         assert!(merged[0].via_lan);
+        assert!(merged[0].via_tailscale);
         assert!(merged[0].via_relay);
         assert!(merged[0].is_trusted);
         assert_eq!(merged[0].lan_addrs[0], "192.168.31.117:21118");
+        assert!(merged[0].lan_addrs.contains(&"100.90.247.34:21118".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

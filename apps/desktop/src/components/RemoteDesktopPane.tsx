@@ -1,11 +1,13 @@
-import { Eye, Loader2 } from "lucide-react";
+import { Eye, Loader2, RotateCw, WifiOff } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { desktopSendInput } from "../api";
+import { Button } from "./ui";
 import {
   DESKTOP_FRAME_CLIPBOARD,
   DESKTOP_FRAME_COPY_RECT,
   DESKTOP_FRAME_H264_CHUNK,
   DESKTOP_FRAME_H264_CONFIG,
+  DESKTOP_FRAME_HEVC_CONFIG,
   DESKTOP_FRAME_JPEG_RECT,
   DESKTOP_FRAME_RESIZE,
   DESKTOP_FRAME_RGBA_RECT,
@@ -18,6 +20,65 @@ function buildAvcCodecString(avcc: Uint8Array): string {
     return `avc1.${hex(avcc[1])}${hex(avcc[2])}${hex(avcc[3])}`;
   }
   return "avc1.640028";
+}
+
+function reverseBits32(val: number): number {
+  let v = val >>> 0;
+  let out = 0;
+  for (let i = 0; i < 32; i++) {
+    out = ((out << 1) | (v & 1)) >>> 0;
+    v >>>= 1;
+  }
+  return out >>> 0;
+}
+
+function buildHevcCodecString(hvcc: Uint8Array): string {
+  if (hvcc.byteLength >= 13 && hvcc[0] === 1) {
+    const b1 = hvcc[1];
+    const profileSpace = ["", "A", "B", "C"][(b1 >> 6) & 0x03] ?? "";
+    const tierChar = (b1 & 0x20) !== 0 ? "H" : "L";
+    const profileIdc = b1 & 0x1f;
+    const compatRaw =
+      (((hvcc[2] << 24) >>> 0) | (hvcc[3] << 16) | (hvcc[4] << 8) | hvcc[5]) >>> 0;
+    const compatHex = reverseBits32(compatRaw).toString(16);
+    const levelIdc = hvcc[12];
+    const constraints: string[] = [];
+    for (let i = 6; i <= 11; i++) {
+      constraints.push(hvcc[i].toString(16).toUpperCase());
+    }
+    while (constraints.length > 1 && constraints[constraints.length - 1] === "0") {
+      constraints.pop();
+    }
+    return `hvc1.${profileSpace}${profileIdc}.${compatHex}.${tierChar}${levelIdc}.${constraints.join(".")}`;
+  }
+  return "hvc1.1.6.L123.B0";
+}
+
+let cachedHevcSupportPromise: Promise<boolean> | null = null;
+
+export function detectHardwareHevcSupport(): Promise<boolean> {
+  if (cachedHevcSupportPromise) return cachedHevcSupportPromise;
+  cachedHevcSupportPromise = (async () => {
+    if (
+      typeof VideoDecoder === "undefined" ||
+      typeof VideoDecoder.isConfigSupported !== "function"
+    ) {
+      return false;
+    }
+    try {
+      const res = await VideoDecoder.isConfigSupported({
+        codec: "hvc1.1.6.L123.B0",
+        codedWidth: 1920,
+        codedHeight: 1080,
+        hardwareAcceleration: "prefer-hardware",
+        optimizeForLatency: true,
+      });
+      return Boolean(res?.supported);
+    } catch {
+      return false;
+    }
+  })();
+  return cachedHevcSupportPromise;
 }
 
 export interface RemoteDesktopController {
@@ -38,6 +99,8 @@ interface RemoteDesktopPaneProps {
   scaleMode: "fit" | "actual";
   viewOnly: boolean;
   exited: boolean;
+  exitReason?: string | null;
+  onReconnect?: () => void;
   onResolutionChange?: (width: number, height: number) => void;
   onRemoteClipboard?: (text: string) => void;
   onFocus?: () => void;
@@ -55,6 +118,8 @@ export function RemoteDesktopPane({
   scaleMode,
   viewOnly,
   exited,
+  exitReason,
+  onReconnect,
   onResolutionChange,
   onRemoteClipboard,
   onFocus,
@@ -231,11 +296,12 @@ export function RemoteDesktopPane({
         return;
       }
 
-      if (tag === DESKTOP_FRAME_H264_CONFIG) {
+      if (tag === DESKTOP_FRAME_H264_CONFIG || tag === DESKTOP_FRAME_HEVC_CONFIG) {
         if (bytes.byteLength <= 5) return;
+        const isHevc = tag === DESKTOP_FRAME_HEVC_CONFIG;
         const w = dv.getUint16(1, true);
         const h = dv.getUint16(3, true);
-        const avcc = bytes.slice(5);
+        const desc = bytes.slice(5);
         if (w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h)) {
           canvas.width = w;
           canvas.height = h;
@@ -243,10 +309,11 @@ export function RemoteDesktopPane({
           onResolutionChangeRef.current?.(w, h);
         }
         if (typeof VideoDecoder === "undefined") {
-          setStatusNotice("当前环境不支持 WebCodecs H.264 硬解");
+          setStatusNotice("当前环境不支持 WebCodecs 硬解");
           return;
         }
-        const avccKey = `${w}x${h}:${avcc.byteLength}:${avcc[1] ?? 0}:${avcc[2] ?? 0}:${avcc[3] ?? 0}`;
+        const codec = isHevc ? buildHevcCodecString(desc) : buildAvcCodecString(desc);
+        const avccKey = `${isHevc ? "hevc" : "h264"}:${w}x${h}:${codec}:${desc.byteLength}`;
         if (
           decoderRef.current &&
           decoderRef.current.state === "configured" &&
@@ -261,7 +328,6 @@ export function RemoteDesktopPane({
         } catch {
           // Ignore close errors
         }
-        const codec = buildAvcCodecString(avcc);
         const decoder = new VideoDecoder({
           output: (frame) => {
             if (pendingVideoFrameRef.current) {
@@ -282,7 +348,7 @@ export function RemoteDesktopPane({
         try {
           decoder.configure({
             codec,
-            description: avcc,
+            description: desc,
             codedWidth: w || undefined,
             codedHeight: h || undefined,
             optimizeForLatency: true,
@@ -292,7 +358,7 @@ export function RemoteDesktopPane({
           lastAvccKeyRef.current = avccKey;
           needsKeyFrameRef.current = true;
         } catch {
-          setStatusNotice("初始化 H.264 硬件解码器失败");
+          setStatusNotice(`初始化 ${isHevc ? "HEVC" : "H.264"} 硬件解码器失败`);
         }
         return;
       }
@@ -690,6 +756,30 @@ export function RemoteDesktopPane({
         <div className="desktop-loading-overlay">
           <Loader2 size={18} className="ui-spin" />
           <span>{statusNotice || "等待画面"}</span>
+        </div>
+      )}
+
+      {exited && (
+        <div className="desktop-exited-overlay" data-testid="desktop-exited-overlay">
+          <WifiOff size={20} />
+          <span className="desktop-exited-title">连接已断开</span>
+          {exitReason && exitReason !== "用户主动断开" && (
+            <span className="desktop-exited-reason mono">{exitReason}</span>
+          )}
+          {onReconnect && (
+            <Button
+              variant="primary"
+              size="sm"
+              data-testid="desktop-overlay-reconnect-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onReconnect();
+              }}
+            >
+              <RotateCw size={13} />
+              重新连接
+            </Button>
+          )}
         </div>
       )}
 

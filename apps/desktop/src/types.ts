@@ -168,6 +168,7 @@ export interface DesktopConnectRequest {
   tunnel_session_id?: string | null;
   width: number;
   height: number;
+  codec?: "hevc" | "h264" | string | null;
   host_key_policy: HostKeyPolicy;
 }
 
@@ -191,6 +192,7 @@ export const DESKTOP_FRAME_STATUS = 0x05;
 export const DESKTOP_FRAME_JPEG_RECT = 0x06;
 export const DESKTOP_FRAME_H264_CONFIG = 0x07;
 export const DESKTOP_FRAME_H264_CHUNK = 0x08;
+export const DESKTOP_FRAME_HEVC_CONFIG = 0x09;
 
 export interface SessionSummary {
   session_id: string;
@@ -359,6 +361,7 @@ export interface DiscoveredPeer {
   arch: string;
   lan_addrs: string[];
   via_lan: boolean;
+  via_tailscale?: boolean;
   via_relay: boolean;
   has_password: boolean;
   allow_approval: boolean;
@@ -375,6 +378,7 @@ export interface PeerConnectRequest {
   request_trust: boolean;
   width: number;
   height: number;
+  codec?: "hevc" | "h264" | string | null;
 }
 
 export interface IncomingApprovalEvent {

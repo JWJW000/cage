@@ -23,6 +23,7 @@ pub const FRAME_TYPE_STATUS: u8 = 0x05;
 pub const FRAME_TYPE_JPEG_RECT: u8 = 0x06;
 pub const FRAME_TYPE_H264_CONFIG: u8 = 0x07;
 pub const FRAME_TYPE_H264_CHUNK: u8 = 0x08;
+pub const FRAME_TYPE_HEVC_CONFIG: u8 = 0x09;
 
 pub fn encode_resize_frame(width: u16, height: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
@@ -98,6 +99,15 @@ pub fn encode_h264_config_frame(width: u16, height: u16, avcc: &[u8]) -> Vec<u8>
     out
 }
 
+pub fn encode_hevc_config_frame(width: u16, height: u16, hvcc: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + hvcc.len());
+    out.push(FRAME_TYPE_HEVC_CONFIG);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(hvcc);
+    out
+}
+
 pub fn encode_h264_chunk_frame(is_keyframe: bool, ts_us: u64, avcc_data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(10 + avcc_data.len());
     out.push(FRAME_TYPE_H264_CHUNK);
@@ -128,6 +138,8 @@ pub struct DesktopConnectRequest {
     pub tunnel_session_id: Option<String>,
     pub width: u16,
     pub height: u16,
+    /// Optional preferred video codec for `stream` protocol ("hevc" | "h264")
+    pub codec: Option<String>,
     pub host_key_policy: HostKeyPolicy,
     pub known_hosts_path: Option<PathBuf>,
     pub known_rdp_certs_path: Option<PathBuf>,
@@ -148,6 +160,7 @@ impl Default for DesktopConnectRequest {
             tunnel_session_id: None,
             width: 1440,
             height: 900,
+            codec: None,
             host_key_policy: HostKeyPolicy::Strict,
             known_hosts_path: None,
             known_rdp_certs_path: None,

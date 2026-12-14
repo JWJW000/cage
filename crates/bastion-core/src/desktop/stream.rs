@@ -1,8 +1,9 @@
 use super::keymap::dom_code_to_mac_keycode;
 use super::transport::{open_tunneled_stream, DesktopStream};
 use super::{
-    encode_clipboard_frame, encode_h264_chunk_frame, encode_h264_config_frame, encode_resize_frame,
-    encode_status_frame, DesktopConnectRequest, DesktopFrameSender, DesktopInputEvent,
+    encode_clipboard_frame, encode_h264_chunk_frame, encode_h264_config_frame,
+    encode_hevc_config_frame, encode_resize_frame, encode_status_frame, DesktopConnectRequest,
+    DesktopFrameSender, DesktopInputEvent,
 };
 use crate::ssh::client::{connect_tcp_fast, lazy_keychain_resolver, resolve_jump_spec};
 use crate::ssh::{ConnectHooks, ConnectRequest, ConnectedSshSession, TerminalExitEvent};
@@ -17,7 +18,7 @@ use tokio::sync::mpsc;
 
 pub(crate) const EMBEDDED_MACOS_AGENT_SWIFT: &str =
     include_str!("../../../../agents/bastion-stream-macos/main.swift");
-pub(crate) const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.1.0";
+pub(crate) const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.2.0";
 pub(crate) const REMOTE_APP_REL: &str = ".local/share/bastion/BastionStream.app";
 pub(crate) const REMOTE_BIN_REL: &str =
     ".local/share/bastion/BastionStream.app/Contents/MacOS/bastion-stream";
@@ -27,6 +28,7 @@ const TAG_VIDEO_CONFIG: u8 = 0x01;
 const TAG_VIDEO_CHUNK: u8 = 0x02;
 const TAG_CLIPBOARD: u8 = 0x03;
 const TAG_STATUS: u8 = 0x04;
+const TAG_VIDEO_CONFIG_HEVC: u8 = 0x05;
 
 const TAG_MOUSE_MOVE: u8 = 0x10;
 const TAG_MOUSE_BUTTON: u8 = 0x11;
@@ -54,7 +56,7 @@ pub(crate) const AGENT_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.1.0</string>
+  <string>1.2.0</string>
   <key>LSUIElement</key>
   <true/>
 </dict>
@@ -143,12 +145,17 @@ pub(crate) fn format_stream_session_config(
     bitrate: u32,
     max_w: u16,
     max_h: u16,
+    codec: Option<&str>,
 ) -> String {
     let fps = fps.clamp(15, 60);
     let bitrate = bitrate.clamp(500_000, 40_000_000);
     let w = max_w.clamp(640, 3840);
     let h = max_h.clamp(480, 2160);
-    format!("KEY={key_hex} FPS={fps} BITRATE={bitrate} WIDTH={w} HEIGHT={h}\n")
+    let codec_token = match codec.map(|c| c.trim().to_ascii_uppercase()).as_deref() {
+        Some("HEVC") | Some("H265") => "HEVC",
+        _ => "H264",
+    };
+    format!("KEY={key_hex} FPS={fps} BITRATE={bitrate} WIDTH={w} HEIGHT={h} CODEC={codec_token}\n")
 }
 
 pub(crate) fn find_local_prebuilt_agent() -> Option<std::path::PathBuf> {
@@ -246,7 +253,7 @@ async fn ensure_remote_macos_agent(ssh: &ConnectedSshSession, hooks: &ConnectHoo
             r#"swiftc -O -parse-as-library -target {target_triple} "{swift_path}" \
   -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia \
   -framework CoreVideo -framework CoreGraphics -framework AppKit \
-  -framework ApplicationServices -framework CryptoKit \
+  -framework ApplicationServices -framework CryptoKit -framework IOKit \
   -o "{remote_bin_path}""#
         );
         let (ccode, _, cstderr) = ssh.exec_command(&compile_cmd, 45).await?;
@@ -428,7 +435,14 @@ esac
 
     let max_w = req.width.clamp(1280, 3840);
     let max_h = req.height.clamp(720, 2160);
-    let cfg_line = format_stream_session_config(&key_hex, 60, 14_000_000, max_w, max_h);
+    let cfg_line = format_stream_session_config(
+        &key_hex,
+        60,
+        14_000_000,
+        max_w,
+        max_h,
+        req.codec.as_deref(),
+    );
     ctrl_channel
         .data(cfg_line.as_bytes())
         .await
@@ -525,8 +539,21 @@ esac
     Ok((enc_w, enc_h, abort))
 }
 
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
 /// Runs the encrypted 60fps H.264 stream + input + clipboard loop over any already-connected
 /// stream (SSH direct/tunneled OR Peer-to-Peer LAN/Relay) using the shared AES-256-GCM key.
+///
+/// Uses independent reader, writer, and input tasks so incoming `read_exact` frames are NEVER
+/// cancelled mid-packet by concurrent mouse/keyboard/resize events in a `tokio::select!`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_authenticated_h264_stream<S, G>(
     session_id: String,
@@ -556,121 +583,140 @@ where
 
     let task = tokio::spawn(async move {
         let _keep_guard = keep_alive_guard;
-        let reason: String;
 
         if !(frame_tx)(encode_resize_frame(enc_w, enc_h)) {
             return;
         }
 
-        let mut frames_since_ack: u32 = 0;
-        let mut last_ack_at = std::time::Instant::now();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let ack_out_tx = out_tx.clone();
 
-        'session: loop {
-            tokio::select! {
-                biased;
-                maybe_in = input_rx.recv() => {
-                    let Some(first_ev) = maybe_in else {
-                        reason = "用户主动断开".into();
-                        break 'session;
-                    };
-                    let mut events = Vec::with_capacity(4);
-                    if let DesktopInputEvent::MouseMove { mut x, mut y } = first_ev {
-                        let mut trailing = None;
-                        while let Ok(next_ev) = input_rx.try_recv() {
-                            match next_ev {
-                                DesktopInputEvent::MouseMove { x: nx, y: ny } => {
-                                    x = nx;
-                                    y = ny;
-                                }
-                                other => {
-                                    trailing = Some(other);
-                                    break;
-                                }
-                            }
-                        }
-                        events.push(DesktopInputEvent::MouseMove { x, y });
-                        if let Some(other) = trailing {
-                            events.push(other);
-                        }
-                    } else {
-                        events.push(first_ev);
-                    }
+        // Dedicated encrypted writer task: serializes both input events and TAG_FRAME_ACK frames.
+        let mut writer_task = tokio::spawn(async move {
+            while let Some(payload) = out_rx.recv().await {
+                if write_encrypted_frame(&mut writer, &tx_key, &mut tx_seq, &payload)
+                    .await
+                    .is_err()
+                {
+                    return "写入视频流控制指令失败".to_string();
+                }
+            }
+            "用户主动断开".to_string()
+        });
 
-                    for ev in events {
-                        match ev {
-                            DesktopInputEvent::Close => {
-                                reason = "用户主动断开".into();
-                                break 'session;
+        // Dedicated input pump: coalesces MouseMove bursts without ever touching the TCP reader.
+        let mut input_task = tokio::spawn(async move {
+            while let Some(first_ev) = input_rx.recv().await {
+                let mut events = Vec::with_capacity(4);
+                if let DesktopInputEvent::MouseMove { mut x, mut y } = first_ev {
+                    let mut trailing = None;
+                    while let Ok(next_ev) = input_rx.try_recv() {
+                        match next_ev {
+                            DesktopInputEvent::MouseMove { x: nx, y: ny } => {
+                                x = nx;
+                                y = ny;
                             }
                             other => {
-                                if let Some(payload) = encode_stream_input(other) {
-                                    if write_encrypted_frame(&mut writer, &tx_key, &mut tx_seq, &payload)
-                                        .await
-                                        .is_err()
-                                    {
-                                        reason = "写入视频流控制指令失败".into();
-                                        break 'session;
-                                    }
-                                }
+                                trailing = Some(other);
+                                break;
                             }
                         }
                     }
+                    events.push(DesktopInputEvent::MouseMove { x, y });
+                    if let Some(other) = trailing {
+                        events.push(other);
+                    }
+                } else {
+                    events.push(first_ev);
                 }
-                frame_res = read_encrypted_frame(&mut reader, &rx_key, &mut rx_seq) => {
-                    let payload = match frame_res {
-                        Ok(p) => p,
-                        Err(e) => {
-                            reason = e.to_string();
-                            break 'session;
-                        }
-                    };
-                    let Some(&tag) = payload.first() else { continue };
-                    let keep_going = match tag {
-                        TAG_VIDEO_CONFIG if payload.len() > 5 => {
-                            let w = u16::from_le_bytes([payload[1], payload[2]]);
-                            let h = u16::from_le_bytes([payload[3], payload[4]]);
-                            (frame_tx)(encode_h264_config_frame(w, h, &payload[5..]))
-                        }
-                        TAG_VIDEO_CHUNK if payload.len() > 10 => {
-                            let is_key = (payload[1] & 1) != 0;
-                            let ts_us = u64::from_le_bytes([
-                                payload[2], payload[3], payload[4], payload[5],
-                                payload[6], payload[7], payload[8], payload[9],
-                            ]);
-                            let ok = (frame_tx)(encode_h264_chunk_frame(is_key, ts_us, &payload[10..]));
-                            frames_since_ack = frames_since_ack.saturating_add(1);
-                            if ok
-                                && (is_key
-                                    || frames_since_ack >= 2
-                                    || last_ack_at.elapsed() >= Duration::from_millis(40))
-                            {
-                                frames_since_ack = 0;
-                                last_ack_at = std::time::Instant::now();
-                                let mut ack = [0u8; 9];
-                                ack[0] = TAG_FRAME_ACK;
-                                ack[1..9].copy_from_slice(&ts_us.to_le_bytes());
-                                let _ = write_encrypted_frame(&mut writer, &tx_key, &mut tx_seq, &ack)
-                                    .await;
+
+                for ev in events {
+                    match ev {
+                        DesktopInputEvent::Close => return "用户主动断开".to_string(),
+                        other => {
+                            if let Some(payload) = encode_stream_input(other) {
+                                if out_tx.send(payload).is_err() {
+                                    return "写入视频流控制指令失败".to_string();
+                                }
                             }
-                            ok
                         }
-                        TAG_CLIPBOARD if payload.len() > 1 => {
-                            let text = String::from_utf8_lossy(&payload[1..]);
-                            (frame_tx)(encode_clipboard_frame(&text))
-                        }
-                        TAG_STATUS => {
-                            let text = String::from_utf8_lossy(&payload[1..]);
-                            (frame_tx)(encode_status_frame(&text))
-                        }
-                        _ => true,
-                    };
-                    if !keep_going {
-                        reason = "用户主动断开".into();
-                        break 'session;
                     }
                 }
             }
-        }
+            "用户主动断开".to_string()
+        });
+
+        // Dedicated encrypted reader task: runs `read_encrypted_frame` uninterrupted end-to-end.
+        let mut reader_task = tokio::spawn(async move {
+            let mut frames_since_ack: u32 = 0;
+            let mut last_ack_at = std::time::Instant::now();
+
+            loop {
+                let payload = match read_encrypted_frame(&mut reader, &rx_key, &mut rx_seq).await {
+                    Ok(p) => p,
+                    Err(e) => return e.to_string(),
+                };
+                let Some(&tag) = payload.first() else { continue };
+                let keep_going = match tag {
+                    TAG_VIDEO_CONFIG if payload.len() > 5 => {
+                        let w = u16::from_le_bytes([payload[1], payload[2]]);
+                        let h = u16::from_le_bytes([payload[3], payload[4]]);
+                        (frame_tx)(encode_h264_config_frame(w, h, &payload[5..]))
+                    }
+                    TAG_VIDEO_CONFIG_HEVC if payload.len() > 5 => {
+                        let w = u16::from_le_bytes([payload[1], payload[2]]);
+                        let h = u16::from_le_bytes([payload[3], payload[4]]);
+                        (frame_tx)(encode_hevc_config_frame(w, h, &payload[5..]))
+                    }
+                    TAG_VIDEO_CHUNK if payload.len() > 10 => {
+                        let is_key = (payload[1] & 1) != 0;
+                        let ts_us = u64::from_le_bytes([
+                            payload[2], payload[3], payload[4], payload[5],
+                            payload[6], payload[7], payload[8], payload[9],
+                        ]);
+                        let ok = (frame_tx)(encode_h264_chunk_frame(is_key, ts_us, &payload[10..]));
+                        frames_since_ack = frames_since_ack.saturating_add(1);
+                        if ok
+                            && (is_key
+                                || frames_since_ack >= 2
+                                || last_ack_at.elapsed() >= Duration::from_millis(40))
+                        {
+                            frames_since_ack = 0;
+                            last_ack_at = std::time::Instant::now();
+                            let mut ack = [0u8; 9];
+                            ack[0] = TAG_FRAME_ACK;
+                            ack[1..9].copy_from_slice(&ts_us.to_le_bytes());
+                            let _ = ack_out_tx.send(ack.to_vec());
+                        }
+                        ok
+                    }
+                    TAG_CLIPBOARD if payload.len() > 1 => {
+                        let text = String::from_utf8_lossy(&payload[1..]);
+                        (frame_tx)(encode_clipboard_frame(&text))
+                    }
+                    TAG_STATUS => {
+                        let text = String::from_utf8_lossy(&payload[1..]);
+                        (frame_tx)(encode_status_frame(&text))
+                    }
+                    _ => true,
+                };
+                if !keep_going {
+                    return "用户主动断开".to_string();
+                }
+            }
+        });
+
+        let _abort_children = AbortOnDrop(vec![
+            reader_task.abort_handle(),
+            writer_task.abort_handle(),
+            input_task.abort_handle(),
+        ]);
+
+        let reason = tokio::select! {
+            r = &mut reader_task => r.unwrap_or_else(|_| "视频流读取任务异常退出".into()),
+            r = &mut writer_task => r.unwrap_or_else(|_| "视频流写入任务异常退出".into()),
+            r = &mut input_task => r.unwrap_or_else(|_| "用户主动断开".into()),
+        };
 
         let _ = exit_tx.send(TerminalExitEvent { session_id, reason });
     });
@@ -802,6 +848,12 @@ mod tests {
         assert_eq!(u16::from_le_bytes([cfg[3], cfg[4]]), 1080);
         assert_eq!(&cfg[5..], &[1, 0x64, 0x00, 0x28]);
 
+        let hevc = encode_hevc_config_frame(2560, 1440, &[1, 0x01, 0x60, 0x00]);
+        assert_eq!(hevc[0], super::super::FRAME_TYPE_HEVC_CONFIG);
+        assert_eq!(u16::from_le_bytes([hevc[1], hevc[2]]), 2560);
+        assert_eq!(u16::from_le_bytes([hevc[3], hevc[4]]), 1440);
+        assert_eq!(&hevc[5..], &[1, 0x01, 0x60, 0x00]);
+
         let chunk = encode_h264_chunk_frame(true, 123_456, &[0, 0, 0, 2, 0x65, 0x88]);
         assert_eq!(chunk[0], super::super::FRAME_TYPE_H264_CHUNK);
         assert_eq!(chunk[1], 1);
@@ -815,10 +867,149 @@ mod tests {
     #[test]
     fn formats_stream_session_config_with_key_value_tokens() {
         let key_hex = "a".repeat(64);
-        let line = format_stream_session_config(&key_hex, 60, 12_000_000, 1920, 1080);
+        let line = format_stream_session_config(&key_hex, 60, 12_000_000, 1920, 1080, None);
         assert_eq!(
             line,
-            format!("KEY={key_hex} FPS=60 BITRATE=12000000 WIDTH=1920 HEIGHT=1080\n")
+            format!("KEY={key_hex} FPS=60 BITRATE=12000000 WIDTH=1920 HEIGHT=1080 CODEC=H264\n")
         );
+        let hevc_line =
+            format_stream_session_config(&key_hex, 60, 12_000_000, 1920, 1080, Some("hevc"));
+        assert_eq!(
+            hevc_line,
+            format!("KEY={key_hex} FPS=60 BITRATE=12000000 WIDTH=1920 HEIGHT=1080 CODEC=HEVC\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_reader_survives_concurrent_input_flood_over_chunked_tcp() {
+        let raw_key = [0x7au8; 32];
+        let srv_tx_key = build_aead_key(&raw_key).unwrap();
+        let srv_rx_key = build_aead_key(&raw_key).unwrap();
+        let (client_stream, server_stream) = tokio::io::duplex(256 * 1024);
+
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<DesktopInputEvent>();
+        let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<TerminalExitEvent>();
+        let received = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let received_cb = Arc::clone(&received);
+        let frame_tx: DesktopFrameSender = Arc::new(move |bytes| {
+            received_cb.lock().unwrap().push(bytes);
+            true
+        });
+
+        let hooks = ConnectHooks::default();
+        let abort = run_authenticated_h264_stream(
+            "stream-cancel-safety".into(),
+            client_stream,
+            raw_key,
+            1280,
+            720,
+            frame_tx,
+            input_rx,
+            exit_tx,
+            &hooks,
+            None::<()>,
+        )
+        .await
+        .unwrap();
+
+        // Drain server-side incoming frames (TAG_HELLO + flooded MouseMove + TAG_FRAME_ACK)
+        let (mut srv_read, mut srv_write) = tokio::io::split(server_stream);
+        let srv_reader = tokio::spawn(async move {
+            let mut seq = 0u64;
+            let mut got_hello = false;
+            let mut got_ack = false;
+            loop {
+                let mut len_buf = [0u8; 4];
+                if srv_read.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut buf = vec![0u8; len];
+                if srv_read.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                let plain = srv_rx_key
+                    .open_in_place(make_nonce(DIR_CLIENT_TO_SERVER, seq), Aad::empty(), &mut buf)
+                    .unwrap();
+                seq += 1;
+                if plain.first() == Some(&TAG_HELLO) {
+                    got_hello = true;
+                } else if plain.first() == Some(&TAG_FRAME_ACK) {
+                    got_ack = true;
+                }
+            }
+            (got_hello, got_ack)
+        });
+
+        // Simultaneously flood input_rx with MouseMove/Resize/Refresh while sending a 32KB keyframe
+        // dripped in 512-byte chunks across yields (would instantly corrupt non-cancel-safe select!).
+        let flood_tx = input_tx.clone();
+        let flooder = tokio::spawn(async move {
+            for i in 0..160u16 {
+                let _ = flood_tx.send(DesktopInputEvent::MouseMove { x: i * 4, y: i * 2 });
+                if i % 10 == 0 {
+                    let _ = flood_tx.send(DesktopInputEvent::Resize {
+                        width: 1280,
+                        height: 720,
+                    });
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut srv_seq = 0u64;
+        // Frame 0: TAG_VIDEO_CONFIG
+        let mut cfg = vec![TAG_VIDEO_CONFIG, 0x00, 0x05, 0xd0, 0x02, 1, 0x64, 0, 0x20];
+        srv_tx_key
+            .seal_in_place_append_tag(make_nonce(DIR_SERVER_TO_CLIENT, srv_seq), Aad::empty(), &mut cfg)
+            .unwrap();
+        srv_seq += 1;
+        srv_write.write_all(&(cfg.len() as u32).to_be_bytes()).await.unwrap();
+        srv_write.write_all(&cfg).await.unwrap();
+
+        // Frame 1..=6: 32KB keyframe + delta chunks split into small 512-byte pieces with yields
+        for idx in 0..6u64 {
+            let mut plain = vec![TAG_VIDEO_CHUNK, if idx == 0 { 1 } else { 0 }];
+            plain.extend_from_slice(&((idx + 1) * 16_666).to_le_bytes());
+            let body_len = if idx == 0 { 32 * 1024 } else { 4 * 1024 };
+            plain.extend(std::iter::repeat_n((idx as u8).wrapping_add(0x33), body_len));
+            srv_tx_key
+                .seal_in_place_append_tag(
+                    make_nonce(DIR_SERVER_TO_CLIENT, srv_seq),
+                    Aad::empty(),
+                    &mut plain,
+                )
+                .unwrap();
+            srv_seq += 1;
+            let mut wire = Vec::with_capacity(4 + plain.len());
+            wire.extend_from_slice(&(plain.len() as u32).to_be_bytes());
+            wire.extend_from_slice(&plain);
+            for chunk in wire.chunks(512) {
+                srv_write.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        }
+
+        flooder.await.unwrap();
+        // Wait briefly for all 1 resize + 1 config + 6 chunks = 8 frames to arrive
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while received.lock().unwrap().len() < 8 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(received.lock().unwrap().len(), 8);
+        assert!(exit_rx.try_recv().is_err(), "stream must not exit prematurely");
+
+        let _ = input_tx.send(DesktopInputEvent::Close);
+        let exit = tokio::time::timeout(Duration::from_secs(2), exit_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit.reason, "用户主动断开");
+
+        drop(srv_write);
+        let (got_hello, got_ack) = srv_reader.await.unwrap();
+        assert!(got_hello);
+        assert!(got_ack);
+        abort.abort();
     }
 }

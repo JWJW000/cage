@@ -158,6 +158,8 @@ fn stage_bastion_stream_sidecar() {
             "ApplicationServices",
             "-framework",
             "CryptoKit",
+            "-framework",
+            "IOKit",
             "-o",
         ])
         .arg(&dest)

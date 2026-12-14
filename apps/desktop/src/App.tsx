@@ -75,6 +75,7 @@ import {
 } from "./components/PeerDevicesView";
 import {
   RemoteDesktopPane,
+  detectHardwareHevcSupport,
   type RemoteDesktopController,
 } from "./components/RemoteDesktopPane";
 import { SftpBrowser } from "./components/SftpBrowser";
@@ -359,6 +360,8 @@ export function App() {
   const pendingDesktopFramesRef = useRef<Map<string, Uint8Array[]>>(new Map());
   const connectReqsRef = useRef<Map<string, ConnectRequest>>(new Map());
   const desktopReqsRef = useRef<Map<string, DesktopConnectRequest>>(new Map());
+  const peerReqsRef = useRef<Map<string, PeerConnectRequest>>(new Map());
+  const [exitReasonBySession, setExitReasonBySession] = useState<Record<string, string>>({});
   const [desktopScaleBySession, setDesktopScaleBySession] = useState<
     Record<string, "fit" | "actual">
   >({});
@@ -602,12 +605,19 @@ export function App() {
       },
       (evt) => {
         setExitedIds((prev) => new Set(prev).add(evt.session_id));
+        if (evt.reason?.trim()) {
+          setExitReasonBySession((prev) => ({ ...prev, [evt.session_id]: evt.reason.trim() }));
+        }
         if (closingIdsRef.current.has(evt.session_id)) {
           closingIdsRef.current.delete(evt.session_id);
           return;
         }
         if (isCleanExitReason(evt.reason)) return;
-        if (!connectReqsRef.current.has(evt.session_id) && !desktopReqsRef.current.has(evt.session_id)) {
+        if (
+          !connectReqsRef.current.has(evt.session_id) &&
+          !desktopReqsRef.current.has(evt.session_id) &&
+          !peerReqsRef.current.has(evt.session_id)
+        ) {
           return;
         }
         setReconnectBySession((prev) => {
@@ -862,6 +872,12 @@ export function App() {
             delete next[replaceSessionId];
             return next;
           });
+          setExitReasonBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
           setExitedIds((prev) => {
             const next = new Set(prev);
             next.delete(replaceSessionId);
@@ -1045,7 +1061,16 @@ export function App() {
       const { onFrame, bindSession } = makeDesktopFrameHandler();
 
       try {
-        const summary = await connectDesktop(req, onFrame, savePasswordToKeychain, connectId);
+        const effectiveReq =
+          proto === "stream" && !req.codec
+            ? { ...req, codec: (await detectHardwareHevcSupport()) ? "hevc" : "h264" }
+            : req;
+        const summary = await connectDesktop(
+          effectiveReq,
+          onFrame,
+          savePasswordToKeychain,
+          connectId,
+        );
 
         if (pendingId && cancelledPendingIdsRef.current.has(pendingId)) {
           cancelledPendingIdsRef.current.delete(pendingId);
@@ -1075,6 +1100,12 @@ export function App() {
           desktopReqsRef.current.delete(replaceSessionId);
           pendingDesktopFramesRef.current.delete(replaceSessionId);
           setReconnectBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
+          setExitReasonBySession((prev) => {
             if (!(replaceSessionId in prev)) return prev;
             const next = { ...prev };
             delete next[replaceSessionId];
@@ -1157,56 +1188,75 @@ export function App() {
     async (
       req: PeerConnectRequest,
       reusePendingId?: string,
+      replaceSessionId?: string,
     ) => {
       const normId = req.target_device_id.replace(/\D/g, "");
       const hostKey = `peer:${normId}`;
-      if (!reusePendingId) {
-        const dup = pendingConnectsRef.current.find(
-          (p) => p.hostKey === hostKey && p.status === "connecting",
-        );
-        if (dup) {
-          setActiveTab(dup.id);
-          return;
+      let pendingId: string | undefined;
+      const label = req.target_name?.trim() || formatPeerId(normId);
+      if (!replaceSessionId) {
+        if (!reusePendingId) {
+          const dup = pendingConnectsRef.current.find(
+            (p) => p.hostKey === hostKey && p.status === "connecting",
+          );
+          if (dup) {
+            setActiveTab(dup.id);
+            return;
+          }
         }
+
+        pendingId =
+          reusePendingId ?? `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        cancelledPendingIdsRef.current.delete(pendingId);
+        const item: PendingConnection = {
+          id: pendingId,
+          hostKey,
+          protocol: "stream",
+          label,
+          username: "",
+          hostname: formatPeerId(normId),
+          port: 0,
+          startedAt: Date.now(),
+          peerReq: { ...req, password: null },
+          status: "connecting",
+          phase: "tcp_connecting",
+          phaseDetail: null,
+        };
+        const nextList = reusePendingId
+          ? pendingConnectsRef.current.some((p) => p.id === reusePendingId)
+            ? pendingConnectsRef.current.map((p) => (p.id === reusePendingId ? item : p))
+            : [...pendingConnectsRef.current, item]
+          : [...pendingConnectsRef.current, item];
+        pendingConnectsRef.current = nextList;
+        setPendingConnects(nextList);
+        setActiveTab(pendingId);
+      } else {
+        setConnectingId(replaceSessionId);
+        setReconnectStartedAtBySession((prev) => ({
+          ...prev,
+          [replaceSessionId]: prev[replaceSessionId] ?? Date.now(),
+        }));
+        setReconnectPhaseBySession((prev) => ({
+          ...prev,
+          [replaceSessionId]: "tcp_connecting",
+        }));
       }
 
-      const pendingId =
-        reusePendingId ?? `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      cancelledPendingIdsRef.current.delete(pendingId);
-      const label = req.target_name?.trim() || formatPeerId(normId);
-      const item: PendingConnection = {
-        id: pendingId,
-        hostKey,
-        protocol: "stream",
-        label,
-        username: "",
-        hostname: formatPeerId(normId),
-        port: 0,
-        startedAt: Date.now(),
-        peerReq: { ...req, password: null },
-        status: "connecting",
-        phase: "tcp_connecting",
-        phaseDetail: null,
-      };
-      const nextList = reusePendingId
-        ? pendingConnectsRef.current.some((p) => p.id === reusePendingId)
-          ? pendingConnectsRef.current.map((p) => (p.id === reusePendingId ? item : p))
-          : [...pendingConnectsRef.current, item]
-        : [...pendingConnectsRef.current, item];
-      pendingConnectsRef.current = nextList;
-      setPendingConnects(nextList);
-      setActiveTab(pendingId);
-
+      const connectId = pendingId ?? (replaceSessionId ? `reconnect:${replaceSessionId}` : undefined);
       const { onFrame, bindSession } = makeDesktopFrameHandler();
       try {
-        const summary = await connectPeerDesktop(req, onFrame, pendingId);
-        if (cancelledPendingIdsRef.current.has(pendingId)) {
+        const effectiveReq = req.codec
+          ? req
+          : { ...req, codec: (await detectHardwareHevcSupport()) ? "hevc" : "h264" };
+        const summary = await connectPeerDesktop(effectiveReq, onFrame, connectId);
+        if (pendingId && cancelledPendingIdsRef.current.has(pendingId)) {
           cancelledPendingIdsRef.current.delete(pendingId);
           void disconnectSession(summary.session_id).catch(() => {});
           return;
         }
 
         bindSession(summary.session_id);
+        peerReqsRef.current.set(summary.session_id, { ...req, password: null });
         if (summary.desktop_width && summary.desktop_height) {
           setDesktopResBySession((prev) => ({
             ...prev,
@@ -1216,16 +1266,45 @@ export function App() {
             },
           }));
         }
-        const remaining = pendingConnectsRef.current.filter((p) => p.id !== pendingId);
-        pendingConnectsRef.current = remaining;
-        setPendingConnects(remaining);
-        setSessions((prev) => [...prev, summary]);
-        setActiveTab((cur) => (cur === pendingId || cur === "hosts" ? summary.session_id : cur));
-        setFocusedPaneId(summary.session_id);
-        setSplitSecondId(null);
-        setRightTool("none");
+        if (pendingId) {
+          const remaining = pendingConnectsRef.current.filter((p) => p.id !== pendingId);
+          pendingConnectsRef.current = remaining;
+          setPendingConnects(remaining);
+        }
+        if (replaceSessionId) {
+          peerReqsRef.current.delete(replaceSessionId);
+          pendingDesktopFramesRef.current.delete(replaceSessionId);
+          setReconnectBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
+          setExitReasonBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
+          setExitedIds((prev) => {
+            const next = new Set(prev);
+            next.delete(replaceSessionId);
+            return next;
+          });
+          setSessions((prev) =>
+            prev.map((s) => (s.session_id === replaceSessionId ? summary : s)),
+          );
+          setActiveTab((cur) => (cur === replaceSessionId ? summary.session_id : cur));
+          setFocusedPaneId((cur) => (cur === replaceSessionId ? summary.session_id : cur));
+        } else {
+          setSessions((prev) => [...prev, summary]);
+          setActiveTab((cur) => (cur === pendingId || cur === "hosts" ? summary.session_id : cur));
+          setFocusedPaneId(summary.session_id);
+          setSplitSecondId(null);
+          setRightTool("none");
+        }
       } catch (rawErr) {
-        if (cancelledPendingIdsRef.current.has(pendingId)) {
+        if (pendingId && cancelledPendingIdsRef.current.has(pendingId)) {
           cancelledPendingIdsRef.current.delete(pendingId);
           return;
         }
@@ -1242,14 +1321,34 @@ export function App() {
           });
           return;
         }
-        const updated = pendingConnectsRef.current.map((p) =>
-          p.id === pendingId ? { ...p, status: "error" as const, errorMessage: err.message } : p,
-        );
-        pendingConnectsRef.current = updated;
-        setPendingConnects(updated);
+        if (pendingId) {
+          const updated = pendingConnectsRef.current.map((p) =>
+            p.id === pendingId ? { ...p, status: "error" as const, errorMessage: err.message } : p,
+          );
+          pendingConnectsRef.current = updated;
+          setPendingConnects(updated);
+        } else {
+          notify(err.message, true);
+        }
+      } finally {
+        if (replaceSessionId) {
+          setConnectingId((cur) => (cur === replaceSessionId ? null : cur));
+          setReconnectPhaseBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
+          setReconnectStartedAtBySession((prev) => {
+            if (!(replaceSessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[replaceSessionId];
+            return next;
+          });
+        }
       }
     },
-    [makeDesktopFrameHandler],
+    [makeDesktopFrameHandler, notify],
   );
 
   const handleConnectHost = useCallback(
@@ -1617,7 +1716,14 @@ export function App() {
       }
       connectReqsRef.current.delete(sessionId);
       desktopReqsRef.current.delete(sessionId);
+      peerReqsRef.current.delete(sessionId);
       pendingDesktopFramesRef.current.delete(sessionId);
+      setExitReasonBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
       setDesktopScaleBySession((prev) => {
         if (!(sessionId in prev)) return prev;
         const next = { ...prev };
@@ -1682,6 +1788,14 @@ export function App() {
   const handleReconnectSession = useCallback(
     async (sessionId: string) => {
       if (connectingId === sessionId) return;
+      const savedPeerReq = peerReqsRef.current.get(sessionId);
+      if (savedPeerReq) {
+        cancelAutoReconnect(sessionId);
+        closingIdsRef.current.add(sessionId);
+        void disconnectSession(sessionId).catch(() => {});
+        await executePeerConnect(savedPeerReq, undefined, sessionId);
+        return;
+      }
       const savedDesktopReq = desktopReqsRef.current.get(sessionId);
       if (savedDesktopReq) {
         setConnectingId(sessionId);
@@ -1710,14 +1824,15 @@ export function App() {
       void disconnectSession(sessionId).catch(() => {});
       await executeConnect(savedReq, undefined, false, sessionId);
     },
-    [cancelAutoReconnect, connectingId, executeConnect, executeDesktopConnect],
+    [cancelAutoReconnect, connectingId, executeConnect, executeDesktopConnect, executePeerConnect],
   );
 
   const attemptAutoReconnect = useCallback(
     async (sessionId: string, attempt: number) => {
+      const savedPeerReq = peerReqsRef.current.get(sessionId);
       const savedDesktopReq = desktopReqsRef.current.get(sessionId);
       const savedReq = connectReqsRef.current.get(sessionId);
-      if (!savedReq && !savedDesktopReq) {
+      if (!savedReq && !savedDesktopReq && !savedPeerReq) {
         cancelAutoReconnect(sessionId);
         return;
       }
@@ -1735,7 +1850,13 @@ export function App() {
       }));
       try {
         let summary: SessionSummary;
-        if (savedDesktopReq) {
+        if (savedPeerReq) {
+          const { onFrame, bindSession } = makeDesktopFrameHandler();
+          summary = await connectPeerDesktop(savedPeerReq, onFrame, `reconnect:${sessionId}`);
+          bindSession(summary.session_id);
+          peerReqsRef.current.delete(sessionId);
+          peerReqsRef.current.set(summary.session_id, { ...savedPeerReq, password: null });
+        } else if (savedDesktopReq) {
           const { onFrame, bindSession } = makeDesktopFrameHandler();
           summary = await connectDesktop(savedDesktopReq, onFrame, false, `reconnect:${sessionId}`);
           bindSession(summary.session_id);
@@ -1751,6 +1872,12 @@ export function App() {
           });
         }
         setReconnectBySession((prev) => {
+          if (!(sessionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+        setExitReasonBySession((prev) => {
           if (!(sessionId in prev)) return prev;
           const next = { ...prev };
           delete next[sessionId];
@@ -2594,12 +2721,13 @@ export function App() {
                     <span className="session-toolbar-endpoint mono" data-testid="desktop-toolbar-meta">
                       {activeSession.username ? `${activeSession.username}@` : ""}
                       {activeSession.hostname}
-                      {activeSession.port !==
-                      (activeSession.kind === "stream"
-                        ? 22
-                        : activeSession.kind === "rdp"
-                          ? 3389
-                          : 5900)
+                      {activeSession.port > 0 &&
+                      activeSession.port !==
+                        (activeSession.kind === "stream"
+                          ? 22
+                          : activeSession.kind === "rdp"
+                            ? 3389
+                            : 5900)
                         ? `:${activeSession.port}`
                         : ""}
                       {(() => {
@@ -3035,6 +3163,8 @@ export function App() {
                             scaleMode={desktopScaleBySession[s.session_id] ?? "fit"}
                             viewOnly={Boolean(desktopViewOnlyBySession[s.session_id])}
                             exited={exitedIds.has(s.session_id)}
+                            exitReason={exitReasonBySession[s.session_id] ?? null}
+                            onReconnect={() => void handleReconnectSession(s.session_id)}
                             onResolutionChange={(width, height) =>
                               setDesktopResBySession((prev) => {
                                 const cur = prev[s.session_id];

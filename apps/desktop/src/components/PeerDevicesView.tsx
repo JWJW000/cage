@@ -231,12 +231,11 @@ export function PeerDevicesView({
         <div className="host-list" data-testid="peer-list">
           {peers.map((peer) => {
             const isConnecting = connectingDeviceIds.has(peer.device_id);
-            const routeText =
-              peer.via_lan && peer.via_relay
-                ? "局域网 · 中继"
-                : peer.via_lan
-                  ? "局域网"
-                  : "中继";
+            const routes: string[] = [];
+            if (peer.via_lan) routes.push("局域网");
+            if (peer.via_tailscale) routes.push("Tailscale");
+            if (peer.via_relay) routes.push("中继");
+            const routeText = routes.length > 0 ? routes.join(" · ") : "直连";
             return (
               <div
                 key={peer.device_id}

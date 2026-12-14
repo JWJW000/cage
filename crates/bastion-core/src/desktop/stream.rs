@@ -258,9 +258,16 @@ async fn ensure_remote_macos_agent(ssh: &ConnectedSshSession, hooks: &ConnectHoo
         }
     }
 
-    let sign_cmd = format!(
-        r#"chmod 755 "{remote_bin_path}" && codesign -s - -f "$HOME/{REMOTE_APP_REL}" >/dev/null 2>&1 || true"#
-    );
+    let was_upgrade = !ver_out.trim().is_empty();
+    let sign_cmd = if was_upgrade {
+        format!(
+            r#"chmod 755 "{remote_bin_path}" && codesign -s - -f "$HOME/{REMOTE_APP_REL}" >/dev/null 2>&1 || true; tccutil reset ScreenCapture dev.bastionapp.stream >/dev/null 2>&1 || true; tccutil reset Accessibility dev.bastionapp.stream >/dev/null 2>&1 || true"#
+        )
+    } else {
+        format!(
+            r#"chmod 755 "{remote_bin_path}" && codesign -s - -f "$HOME/{REMOTE_APP_REL}" >/dev/null 2>&1 || true"#
+        )
+    };
     let _ = ssh.exec_command(&sign_cmd, 15).await;
 
     let (_, verify_out, _) = ssh.exec_command(&check_cmd, 6).await?;
@@ -449,8 +456,13 @@ esac
                                 }
                             }
                         } else if line == "ERR_PERMISSION:SCREEN_RECORDING" {
+                            // Clear any stale ad-hoc CDHash TCC row so System Settings shows a fresh entry
+                            let reset_cmd = format!(
+                                r#"tccutil reset ScreenCapture dev.bastionapp.stream >/dev/null 2>&1 || true; open -n -g "$HOME/{REMOTE_APP_REL}" --args --request-permissions >/dev/null 2>&1 || true"#
+                            );
+                            let _ = ssh_session.exec_command(&reset_cmd, 6).await;
                             return Err(BastionError::Desktop(
-                                "远端 Mac 尚未授予 BastionStream 屏幕录制权限：请在远端打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 BastionStream 后重试"
+                                "远端 Mac 尚未授予当前版本 BastionStream 屏幕录制权限：已自动清理旧版本签名缓存，请在远端重新打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 BastionStream 后重试"
                                     .into(),
                             ));
                         } else if let Some(err) = line.strip_prefix("ERR_") {

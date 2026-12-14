@@ -679,7 +679,8 @@ pub fn ensure_local_macos_stream_app() -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let (app_dir, bin_path, plist_path) = local_stream_app_paths()?;
-    if bin_path.is_file() && plist_path.is_file() {
+    let had_existing = bin_path.is_file();
+    if had_existing && plist_path.is_file() {
         if let Ok(out) = std::process::Command::new(&bin_path).arg("--version").output() {
             if out.status.success()
                 && String::from_utf8_lossy(&out.stdout).trim() == EXPECTED_AGENT_VERSION
@@ -754,7 +755,21 @@ pub fn ensure_local_macos_stream_app() -> Result<PathBuf> {
         .args(["-s", "-", "-f", app_dir.to_string_lossy().as_ref()])
         .output();
 
+    // Upgrading an ad-hoc signed binary changes its CDHash; clear stale TCC rows so System Settings
+    // does not display a misleading checked ghost entry from the previous version.
+    if had_existing {
+        reset_stale_tcc_service("ScreenCapture");
+        reset_stale_tcc_service("Accessibility");
+    }
+
     Ok(app_dir)
+}
+
+#[cfg(target_os = "macos")]
+fn reset_stale_tcc_service(service: &str) {
+    let _ = std::process::Command::new("tccutil")
+        .args(["reset", service, "dev.bastionapp.stream"])
+        .output();
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -817,6 +832,13 @@ pub fn check_local_stream_permissions() -> LocalStreamPermissions {
 
 #[cfg(target_os = "macos")]
 pub fn request_local_stream_permissions() -> LocalStreamPermissions {
+    let current = check_local_stream_permissions();
+    if !current.screen_recording {
+        reset_stale_tcc_service("ScreenCapture");
+    }
+    if !current.accessibility {
+        reset_stale_tcc_service("Accessibility");
+    }
     run_stream_app_perm_flag("--request-permissions")
 }
 
@@ -893,8 +915,12 @@ async fn spawn_local_macos_stream_for_peer(
     };
     let line = raw.lines().next().unwrap_or("").trim();
     if line == "ERR_PERMISSION:SCREEN_RECORDING" {
+        tokio::task::spawn_blocking(|| {
+            reset_stale_tcc_service("ScreenCapture");
+            let _ = run_stream_app_perm_flag("--request-permissions");
+        });
         return Err(BastionError::Desktop(
-            "被控 Mac 尚未授予 BastionStream 屏幕录制权限：请在被控端「系统设置 → 隐私与安全性 → 屏幕录制」勾选 BastionStream 后重试".into(),
+            "被控 Mac 尚未授予当前版本 BastionStream 屏幕录制权限：已自动清理旧版本签名缓存，请在被控端重新打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 BastionStream 后重试".into(),
         ));
     }
     if let Some(err) = line.strip_prefix("ERR_") {

@@ -1,5 +1,5 @@
 cask "bastion" do
-  version "0.14.0"
+  version "0.15.0"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
   url "https://github.com/JWJW000/cage/releases/download/v#{version}/Bastion-v#{version}-macos-arm64.dmg"

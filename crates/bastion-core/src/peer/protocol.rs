@@ -46,6 +46,8 @@ struct ServerHello {
     nonce_b64: String,
     sig_b64: String,
     auth_hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +61,10 @@ struct ClientAuth {
     bitrate: u32,
     #[serde(default)]
     codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_device_cert_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +128,7 @@ pub struct ProbedPeerHello {
     pub fingerprint: String,
     pub has_password: bool,
     pub allow_approval: bool,
+    pub account_tag: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -345,6 +352,7 @@ pub async fn probe_peer_hello(
         fingerprint,
         has_password,
         allow_approval,
+        account_tag: server_hello.account_tag,
     })
 }
 
@@ -432,6 +440,8 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         codec: preferred_codec
             .map(|c| c.trim().to_ascii_lowercase())
             .filter(|c| !c.is_empty()),
+        account_username: my_identity.account_username.clone(),
+        account_device_cert_b64: my_identity.account_device_cert_b64.clone(),
     };
     hooks.emit("authenticating", None);
     write_ctrl_json(
@@ -579,6 +589,7 @@ where
         nonce_b64,
         sig_b64,
         auth_hint: auth_hint.into(),
+        account_tag: host_identity.account_tag(),
     };
     let server_hello_raw = serde_json::to_vec(&server_hello)?;
     write_framed(stream, &server_hello_raw).await?;
@@ -607,8 +618,15 @@ where
         &client_auth.transcript_sig_b64,
     )?;
 
+    let same_account_verified = host_identity.is_same_account_peer(
+        client_auth.account_username.as_deref(),
+        &client_hello.device_id,
+        &client_hello.ed25519_pub_b64,
+        client_auth.account_device_cert_b64.as_deref(),
+    );
+
     let mut remember_device = false;
-    let authorized = if already_trusted {
+    let authorized = if already_trusted || same_account_verified {
         true
     } else if let Some(ref provided_pw) = client_auth.password {
         if let Some(ref hash) = host_identity.access_password_hash {
@@ -843,6 +861,141 @@ mod tests {
         .unwrap();
         let s_out3 = s_task3.await.unwrap();
         assert_eq!(c_out3.session_key, s_out3.session_key);
+
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[tokio::test]
+    async fn same_account_zero_knowledge_cert_auto_approves_and_logout_revokes() {
+        use crate::peer::identity::derive_account_credentials;
+
+        let (mut controller, d1) = make_temp_identity("MacBook");
+        let (mut host, d2) = make_temp_identity("Mac mini");
+        host.allow_approval = false;
+        host.access_password_hash = Some(hash_access_password("unrelated-device-pw").unwrap());
+
+        let c_creds = derive_account_credentials(
+            "JW@Example.com",
+            "account-pass-2026",
+            &controller.device_id,
+            &controller.pubkey_b64().unwrap(),
+        )
+        .unwrap();
+        let h_creds = derive_account_credentials(
+            "jw@example.com",
+            "account-pass-2026",
+            &host.device_id,
+            &host.pubkey_b64().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(c_creds.trust_pub_b64, h_creds.trust_pub_b64);
+        assert_ne!(c_creds.device_cert_b64, h_creds.device_cert_b64);
+
+        controller.account_username = Some(c_creds.username.clone());
+        controller.account_trust_pub_b64 = Some(c_creds.trust_pub_b64.clone());
+        controller.account_device_cert_b64 = Some(c_creds.device_cert_b64.clone());
+
+        host.account_username = Some(h_creds.username.clone());
+        host.account_trust_pub_b64 = Some(h_creds.trust_pub_b64.clone());
+        host.account_device_cert_b64 = Some(h_creds.device_cert_b64.clone());
+        assert_eq!(controller.account_tag(), host.account_tag());
+
+        // 1. Same account connects with zero password and zero approval prompt
+        let (mut c_stream, mut s_stream) = tokio::io::duplex(16 * 1024);
+        let host_clone = host.clone();
+        let s_task = tokio::spawn(async move {
+            let (sess, resp) = server_handshake(&mut s_stream, &host_clone, |_| async {
+                panic!("same-account device must not trigger approval");
+            })
+            .await
+            .unwrap()
+            .expect("same-account E2E cert must auto-approve");
+            resp.send_approved(&mut s_stream, 2560, 1440).await.unwrap();
+            sess
+        });
+        let c_out = client_handshake(
+            &mut c_stream,
+            &controller,
+            None,
+            None,
+            false,
+            2560,
+            1440,
+            60,
+            10_000_000,
+            Some("hevc"),
+            &ConnectHooks::default(),
+        )
+        .await
+        .unwrap();
+        let s_out = s_task.await.unwrap();
+        assert_eq!(c_out.session_key, s_out.session_key);
+        assert!(!s_out.remember_device);
+
+        // 2. Forged cert from a different password must NOT bypass auth
+        let wrong_creds = derive_account_credentials(
+            "jw@example.com",
+            "wrong-password-999",
+            &controller.device_id,
+            &controller.pubkey_b64().unwrap(),
+        )
+        .unwrap();
+        let mut attacker = controller.clone();
+        attacker.account_device_cert_b64 = Some(wrong_creds.device_cert_b64);
+        let (mut c_bad, mut s_bad) = tokio::io::duplex(16 * 1024);
+        let host_clone2 = host.clone();
+        let s_task2 = tokio::spawn(async move {
+            server_handshake(&mut s_bad, &host_clone2, |_| async {
+                ApprovalDecision::Reject
+            })
+            .await
+            .unwrap()
+        });
+        let bad_res = client_handshake(
+            &mut c_bad,
+            &attacker,
+            None,
+            None,
+            false,
+            1920,
+            1080,
+            60,
+            8_000_000,
+            None,
+            &ConnectHooks::default(),
+        )
+        .await;
+        assert!(bad_res.is_err());
+        assert!(s_task2.await.unwrap().is_none());
+
+        // 3. Logging out on host immediately revokes same-account access
+        host.clear_account();
+        let (mut c_rev, mut s_rev) = tokio::io::duplex(16 * 1024);
+        let host_clone3 = host.clone();
+        let s_task3 = tokio::spawn(async move {
+            server_handshake(&mut s_rev, &host_clone3, |_| async {
+                ApprovalDecision::Reject
+            })
+            .await
+            .unwrap()
+        });
+        let rev_res = client_handshake(
+            &mut c_rev,
+            &controller,
+            None,
+            None,
+            false,
+            1920,
+            1080,
+            60,
+            8_000_000,
+            None,
+            &ConnectHooks::default(),
+        )
+        .await;
+        assert!(rev_res.is_err());
+        assert!(s_task3.await.unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&d1);
         let _ = std::fs::remove_dir_all(&d2);

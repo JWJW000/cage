@@ -6,13 +6,16 @@ use super::discovery::{
 #[cfg(target_os = "macos")]
 use super::identity::hex_encode;
 use super::identity::{
-    format_device_id, hash_access_password, load_or_create_identity, normalize_relay_addr,
-    save_identity, PeerIdentityFile, TrustedPeer, RELAY_TOKEN_KEYCHAIN_ACCOUNT,
+    derive_account_credentials, format_device_id, hash_access_password, load_or_create_identity,
+    normalize_relay_addr, save_identity, PeerIdentityFile, TrustedPeer,
+    ACCOUNT_SESSION_KEYCHAIN_ACCOUNT, RELAY_TOKEN_KEYCHAIN_ACCOUNT,
 };
 use super::protocol::{server_handshake, ApprovalDecision, IncomingApprovalRequest};
 use super::relay::{
-    relay_accept_peer_stream, relay_list_peers, run_relay_host_session, DiscoveredPeer,
-    RelayHostRegistration,
+    relay_accept_peer_stream, relay_github_device_poll, relay_github_device_start,
+    relay_list_peers, relay_login_account, relay_logout_account, relay_register_account,
+    run_relay_host_session, DiscoveredPeer, GithubDevicePollResult, GithubDeviceStartResult,
+    RelayAuth, RelayHostRegistration,
 };
 #[cfg(target_os = "macos")]
 use crate::desktop::stream::{
@@ -38,6 +41,10 @@ pub struct LocalStreamPermissions {
     pub accessibility: bool,
     pub agent_ready: bool,
     pub supported: bool,
+    #[serde(default)]
+    pub stable_signer: bool,
+    #[serde(default)]
+    pub signer_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +78,8 @@ pub struct PeerRuntimeStatus {
     pub allow_approval: bool,
     pub has_access_password: bool,
     pub relay_addr: Option<String>,
+    #[serde(default)]
+    pub account_username: Option<String>,
     pub has_relay_token: bool,
     pub relay_connected: bool,
     pub relay_error: Option<String>,
@@ -79,6 +88,13 @@ pub struct PeerRuntimeStatus {
     pub active_incoming: Vec<ActiveIncomingPeerSession>,
     pub trusted_peers: Vec<TrustedPeer>,
     pub permissions: LocalStreamPermissions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PeerGithubPollResponse {
+    Pending { interval: u64 },
+    Completed { status: Box<PeerRuntimeStatus> },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -298,12 +314,7 @@ impl PeerHostManager {
                     if !cur_id.host_enabled {
                         break;
                     }
-                    let token = tokio::task::spawn_blocking(|| {
-                        keychain::get_host_password(RELAY_TOKEN_KEYCHAIN_ACCOUNT)
-                            .unwrap_or_default()
-                    })
-                    .await
-                    .unwrap_or_default();
+                    let relay_auth = resolve_relay_auth(&cur_id).await;
 
                     let lan_addrs: Vec<String> = match bound_port {
                         Some(p) => list_local_lan_ipv4s()
@@ -325,17 +336,18 @@ impl PeerHostManager {
                         lan_addrs,
                         has_password: cur_id.access_password_hash.is_some(),
                         allow_approval: cur_id.allow_approval,
+                        account_tag: cur_id.account_tag(),
                     };
 
                     let mgr_status = Arc::clone(&mgr);
                     let mgr_incoming = Arc::clone(&mgr);
                     let relay_addr_in = relay_addr.clone();
-                    let token_in = token.clone();
+                    let auth_in = relay_auth.clone();
                     let dev_id_in = cur_id.device_id.clone();
 
                     let res = run_relay_host_session(
                         &relay_addr,
-                        &token,
+                        &relay_auth,
                         reg,
                         move |connected, err| {
                             let m = Arc::clone(&mgr_status);
@@ -351,11 +363,11 @@ impl PeerHostManager {
                         move |session_token| {
                             let m = Arc::clone(&mgr_incoming);
                             let r_addr = relay_addr_in.clone();
-                            let r_tok = token_in.clone();
+                            let r_auth = auth_in.clone();
                             let d_id = dev_id_in.clone();
                             tokio::spawn(async move {
                                 if let Ok(bridged) =
-                                    relay_accept_peer_stream(&r_addr, &r_tok, &d_id, &session_token)
+                                    relay_accept_peer_stream(&r_addr, &r_auth, &d_id, &session_token)
                                         .await
                                 {
                                     m.handle_incoming_stream(bridged, "公网中继").await;
@@ -571,6 +583,203 @@ impl PeerHostManager {
         Ok(self.status(false).await)
     }
 
+    pub async fn register_account(
+        self: &Arc<Self>,
+        relay_addr: String,
+        username: String,
+        password: String,
+        invite_code: String,
+    ) -> Result<PeerRuntimeStatus> {
+        let Some(norm_addr) = normalize_relay_addr(&relay_addr) else {
+            return Err(BastionError::InvalidInput("请输入有效的中继服务器地址".into()));
+        };
+        let (device_id, device_name, pubkey_b64) = {
+            let id = self.identity.read().await;
+            (id.device_id.clone(), id.device_name.clone(), id.pubkey_b64()?)
+        };
+        let dev_id_bg = device_id.clone();
+        let pub_bg = pubkey_b64.clone();
+        let creds = tokio::task::spawn_blocking(move || {
+            derive_account_credentials(&username, &password, &dev_id_bg, &pub_bg)
+        })
+        .await
+        .map_err(|_| BastionError::Desktop("派生账号密钥任务失败".into()))??;
+
+        let authed = relay_register_account(
+            &norm_addr,
+            &creds.username,
+            &creds.auth_secret_hex,
+            invite_code.trim(),
+            &device_id,
+            &device_name,
+        )
+        .await?;
+
+        let sess_tok = authed.session_token.clone();
+        tokio::task::spawn_blocking(move || {
+            keychain::save_host_password(ACCOUNT_SESSION_KEYCHAIN_ACCOUNT, &sess_tok)
+        })
+        .await
+        .map_err(|_| BastionError::Desktop("保存账号会话失败".into()))??;
+
+        {
+            let mut id = self.identity.write().await;
+            id.relay_addr = Some(norm_addr);
+            id.account_username = Some(authed.username);
+            id.account_trust_pub_b64 = Some(creds.trust_pub_b64);
+            id.account_device_cert_b64 = Some(creds.device_cert_b64);
+            id.host_enabled = true;
+            save_identity(&id)?;
+        }
+
+        self.sync_host_runtime().await;
+        Ok(self.status(false).await)
+    }
+
+    pub async fn login_account(
+        self: &Arc<Self>,
+        relay_addr: String,
+        username: String,
+        password: String,
+    ) -> Result<PeerRuntimeStatus> {
+        let Some(norm_addr) = normalize_relay_addr(&relay_addr) else {
+            return Err(BastionError::InvalidInput("请输入有效的中继服务器地址".into()));
+        };
+        let (device_id, device_name, pubkey_b64) = {
+            let id = self.identity.read().await;
+            (id.device_id.clone(), id.device_name.clone(), id.pubkey_b64()?)
+        };
+        let dev_id_bg = device_id.clone();
+        let pub_bg = pubkey_b64.clone();
+        let creds = tokio::task::spawn_blocking(move || {
+            derive_account_credentials(&username, &password, &dev_id_bg, &pub_bg)
+        })
+        .await
+        .map_err(|_| BastionError::Desktop("派生账号密钥任务失败".into()))??;
+
+        let authed = relay_login_account(
+            &norm_addr,
+            &creds.username,
+            &creds.auth_secret_hex,
+            &device_id,
+            &device_name,
+        )
+        .await?;
+
+        let sess_tok = authed.session_token.clone();
+        tokio::task::spawn_blocking(move || {
+            keychain::save_host_password(ACCOUNT_SESSION_KEYCHAIN_ACCOUNT, &sess_tok)
+        })
+        .await
+        .map_err(|_| BastionError::Desktop("保存账号会话失败".into()))??;
+
+        {
+            let mut id = self.identity.write().await;
+            id.relay_addr = Some(norm_addr);
+            id.account_username = Some(authed.username);
+            id.account_trust_pub_b64 = Some(creds.trust_pub_b64);
+            id.account_device_cert_b64 = Some(creds.device_cert_b64);
+            id.host_enabled = true;
+            save_identity(&id)?;
+        }
+
+        self.sync_host_runtime().await;
+        Ok(self.status(false).await)
+    }
+
+    pub async fn logout_account(self: &Arc<Self>) -> Result<PeerRuntimeStatus> {
+        let (relay_addr, acct_user, dev_id) = {
+            let id = self.identity.read().await;
+            (
+                id.relay_addr.clone(),
+                id.account_username.clone(),
+                id.device_id.clone(),
+            )
+        };
+        if let (Some(addr), Some(user)) = (relay_addr, acct_user) {
+            let sess_tok = tokio::task::spawn_blocking(|| {
+                keychain::get_host_password(ACCOUNT_SESSION_KEYCHAIN_ACCOUNT).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            if !sess_tok.is_empty() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    relay_logout_account(&addr, &user, &sess_tok, &dev_id),
+                )
+                .await;
+            }
+        }
+        let _ = tokio::task::spawn_blocking(|| {
+            let _ = keychain::delete_host_password(ACCOUNT_SESSION_KEYCHAIN_ACCOUNT);
+        })
+        .await;
+
+        {
+            let mut id = self.identity.write().await;
+            id.clear_account();
+            save_identity(&id)?;
+        }
+        self.sync_host_runtime().await;
+        Ok(self.status(false).await)
+    }
+
+    pub async fn github_device_start(
+        &self,
+        relay_addr: String,
+        invite_code: String,
+    ) -> Result<GithubDeviceStartResult> {
+        let Some(norm_addr) = normalize_relay_addr(&relay_addr) else {
+            return Err(BastionError::InvalidInput("请输入有效的中继服务器地址".into()));
+        };
+        relay_github_device_start(&norm_addr, invite_code.trim()).await
+    }
+
+    pub async fn github_device_poll(
+        self: &Arc<Self>,
+        relay_addr: String,
+        flow_id: String,
+    ) -> Result<PeerGithubPollResponse> {
+        let Some(norm_addr) = normalize_relay_addr(&relay_addr) else {
+            return Err(BastionError::InvalidInput("请输入有效的中继服务器地址".into()));
+        };
+        let (device_id, device_name, pubkey_b64) = {
+            let id = self.identity.read().await;
+            (id.device_id.clone(), id.device_name.clone(), id.pubkey_b64()?)
+        };
+
+        match relay_github_device_poll(&norm_addr, &flow_id, &device_id, &device_name, &pubkey_b64)
+            .await?
+        {
+            GithubDevicePollResult::Pending { interval } => {
+                Ok(PeerGithubPollResponse::Pending { interval })
+            }
+            GithubDevicePollResult::Completed(authed) => {
+                let sess_tok = authed.session_token.clone();
+                tokio::task::spawn_blocking(move || {
+                    keychain::save_host_password(ACCOUNT_SESSION_KEYCHAIN_ACCOUNT, &sess_tok)
+                })
+                .await
+                .map_err(|_| BastionError::Desktop("保存账号会话失败".into()))??;
+
+                {
+                    let mut id = self.identity.write().await;
+                    id.relay_addr = Some(norm_addr);
+                    id.account_username = Some(authed.username);
+                    id.account_trust_pub_b64 = authed.trust_pub_b64;
+                    id.account_device_cert_b64 = authed.device_cert_b64;
+                    id.host_enabled = true;
+                    save_identity(&id)?;
+                }
+
+                self.sync_host_runtime().await;
+                Ok(PeerGithubPollResponse::Completed {
+                    status: Box::new(self.status(false).await),
+                })
+            }
+        }
+    }
+
     pub async fn status(&self, check_perms: bool) -> PeerRuntimeStatus {
         let id = self.identity.read().await.clone();
         let pubkey_b64 = id.pubkey_b64().unwrap_or_default();
@@ -591,8 +800,11 @@ impl PeerHostManager {
             let perms = if check_perms {
                 check_local_stream_permissions()
             } else {
+                let signer = find_macos_signing_identity();
                 LocalStreamPermissions {
                     supported: cfg!(target_os = "macos"),
+                    stable_signer: signer.is_some(),
+                    signer_name: signer.map(|(_, name)| name),
                     ..Default::default()
                 }
             };
@@ -611,6 +823,7 @@ impl PeerHostManager {
             allow_approval: id.allow_approval,
             has_access_password: id.access_password_hash.is_some(),
             relay_addr: id.relay_addr,
+            account_username: id.account_username,
             has_relay_token,
             relay_connected: relay.connected,
             relay_error: relay.error,
@@ -642,12 +855,8 @@ impl PeerHostManager {
             let Some(relay_addr) = id.relay_addr.clone().filter(|s| !s.trim().is_empty()) else {
                 return Vec::new();
             };
-            let token = tokio::task::spawn_blocking(|| {
-                keychain::get_host_password(RELAY_TOKEN_KEYCHAIN_ACCOUNT).unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            relay_list_peers(&relay_addr, &token, &my_id)
+            let auth = resolve_relay_auth(&id).await;
+            relay_list_peers(&relay_addr, &auth, &my_id)
                 .await
                 .unwrap_or_default()
         };
@@ -661,11 +870,13 @@ impl PeerHostManager {
             }
         }
 
+        let my_acct_tag = id.account_tag();
         Ok(merge_discovered_peers(
             lan_peers,
             ts_peers,
             relay_peers,
             &trusted_pubkeys,
+            my_acct_tag.as_deref(),
         ))
     }
 }
@@ -674,6 +885,311 @@ impl Default for PeerHostManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Resolves the active relay credential for this device: prefers a logged-in account's
+/// revocable Keychain session token, falling back cleanly to the legacy shared relay token.
+pub(crate) async fn resolve_relay_auth(identity: &PeerIdentityFile) -> RelayAuth {
+    if let Some(username) = identity
+        .account_username
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let session_token = tokio::task::spawn_blocking(|| {
+            keychain::get_host_password(ACCOUNT_SESSION_KEYCHAIN_ACCOUNT).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        if !session_token.is_empty() {
+            return RelayAuth::Account {
+                username,
+                session_token,
+            };
+        }
+    }
+    let token = tokio::task::spawn_blocking(|| {
+        keychain::get_host_password(RELAY_TOKEN_KEYCHAIN_ACCOUNT).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    RelayAuth::SharedToken(token)
+}
+
+pub const LOCAL_SIGNER_CN: &str = "BastionStream Local Signer";
+
+/// Parses `security find-identity -v -p codesigning` stdout and selects the best stable
+/// signing identity (preferring Apple Developer ID Application, then our persistent local signer).
+pub(crate) fn parse_codesign_identities(stdout: &str) -> Option<(String, String)> {
+    let mut local_match: Option<(String, String)> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(after_idx) = trimmed.split_once(')').map(|(_, r)| r.trim()) else {
+            continue;
+        };
+        let Some((hash_part, rest)) = after_idx.split_once(' ') else {
+            continue;
+        };
+        let hash = hash_part.trim();
+        if hash.len() != 40 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rest = rest.trim();
+        let Some(name) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            continue;
+        };
+        if name.starts_with("Developer ID Application:") {
+            return Some((hash.to_string(), name.to_string()));
+        }
+        if name == LOCAL_SIGNER_CN && local_match.is_none() {
+            local_match = Some((hash.to_string(), name.to_string()));
+        }
+    }
+    local_match
+}
+
+#[cfg(target_os = "macos")]
+pub fn find_macos_signing_identity() -> Option<(String, String)> {
+    let out = std::process::Command::new("/usr/bin/security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_codesign_identities(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn find_macos_signing_identity() -> Option<(String, String)> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn is_app_signed_with_certificate(app_dir: &std::path::Path) -> bool {
+    let Ok(out) = std::process::Command::new("/usr/bin/codesign")
+        .args(["-dv", app_dir.to_string_lossy().as_ref()])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stderr.lines().any(|line| {
+        let t = line.trim();
+        t == format!("Authority={LOCAL_SIGNER_CN}")
+            || t.starts_with("Authority=Developer ID Application:")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_login_keychain_path() -> Result<PathBuf> {
+    if let Ok(out) = std::process::Command::new("/usr/bin/security")
+        .args(["default-keychain", "-d", "user"])
+        .output()
+    {
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            if !raw.is_empty() {
+                return Ok(PathBuf::from(raw));
+            }
+        }
+    }
+    let home = dirs::home_dir()
+        .ok_or_else(|| BastionError::InvalidInput("无法定位用户主目录".into()))?;
+    Ok(home.join("Library/Keychains/login.keychain-db"))
+}
+
+#[cfg(target_os = "macos")]
+struct TempDirGuard(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One-time setup of a persistent self-signed macOS Code Signing certificate in the user's
+/// login keychain (`BastionStream Local Signer`), trusted strictly for `codeSign` policy.
+/// Once enabled, future `BastionStream` upgrades retain their Designated Requirement so macOS
+/// TCC never requires re-granting Screen Recording or Accessibility permissions.
+#[cfg(target_os = "macos")]
+pub fn setup_local_macos_signer() -> Result<LocalStreamPermissions> {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if find_macos_signing_identity().is_none() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bastion-signer-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir)?;
+        let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
+        let _guard = TempDirGuard(tmp_dir.clone());
+
+        let cnf_path = tmp_dir.join("cert.cnf");
+        let key_path = tmp_dir.join("key.pem");
+        let cert_path = tmp_dir.join("cert.pem");
+        let p12_path = tmp_dir.join("signer.p12");
+
+        let openssl_cnf = format!(
+            "[req]\n\
+             distinguished_name = dn\n\
+             x509_extensions = v3_codesign\n\
+             prompt = no\n\
+             [dn]\n\
+             CN = {LOCAL_SIGNER_CN}\n\
+             [v3_codesign]\n\
+             basicConstraints = critical,CA:FALSE\n\
+             keyUsage = critical,digitalSignature\n\
+             extendedKeyUsage = critical,codeSigning\n\
+             subjectKeyIdentifier = hash\n"
+        );
+        std::fs::write(&cnf_path, openssl_cnf)?;
+
+        let req_out = std::process::Command::new("/usr/bin/openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key_path.to_string_lossy().as_ref(),
+                "-out",
+                cert_path.to_string_lossy().as_ref(),
+                "-days",
+                "7300",
+                "-config",
+                cnf_path.to_string_lossy().as_ref(),
+            ])
+            .output()
+            .map_err(|e| BastionError::Desktop(format!("调用 openssl 生成签名证书失败: {e}")))?;
+        if !req_out.status.success() {
+            return Err(BastionError::Desktop(format!(
+                "生成本地签名证书失败: {}",
+                String::from_utf8_lossy(&req_out.stderr).trim()
+            )));
+        }
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+
+        let mut pass_bytes = [0u8; 20];
+        SystemRandom::new()
+            .fill(&mut pass_bytes)
+            .map_err(|_| BastionError::Desktop("生成临时证书口令失败".into()))?;
+        let p12_pass = hex_encode(&pass_bytes);
+
+        let p12_out = std::process::Command::new("/usr/bin/openssl")
+            .args([
+                "pkcs12",
+                "-export",
+                "-inkey",
+                key_path.to_string_lossy().as_ref(),
+                "-in",
+                cert_path.to_string_lossy().as_ref(),
+                "-out",
+                p12_path.to_string_lossy().as_ref(),
+                "-passout",
+                "env:BASTION_P12_PASS",
+            ])
+            .env("BASTION_P12_PASS", &p12_pass)
+            .output()
+            .map_err(|e| BastionError::Desktop(format!("导出签名证书包失败: {e}")))?;
+        if !p12_out.status.success() {
+            return Err(BastionError::Desktop(format!(
+                "导出签名证书包失败: {}",
+                String::from_utf8_lossy(&p12_out.stderr).trim()
+            )));
+        }
+        let _ = std::fs::set_permissions(&p12_path, std::fs::Permissions::from_mode(0o600));
+
+        let kc_path = resolve_login_keychain_path()?;
+        let kc_str = kc_path.to_string_lossy().to_string();
+
+        let import_out = std::process::Command::new("/usr/bin/security")
+            .args([
+                "import",
+                p12_path.to_string_lossy().as_ref(),
+                "-k",
+                &kc_str,
+                "-f",
+                "pkcs12",
+                "-P",
+                &p12_pass,
+                "-T",
+                "/usr/bin/codesign",
+                "-T",
+                "/usr/bin/security",
+            ])
+            .output()
+            .map_err(|e| BastionError::Desktop(format!("导入签名证书到钥匙串失败: {e}")))?;
+        if !import_out.status.success() {
+            return Err(BastionError::Desktop(format!(
+                "导入签名证书到钥匙串失败: {}",
+                String::from_utf8_lossy(&import_out.stderr).trim()
+            )));
+        }
+
+        let trust_out = std::process::Command::new("/usr/bin/security")
+            .args([
+                "add-trusted-cert",
+                "-r",
+                "trustRoot",
+                "-p",
+                "codeSign",
+                "-k",
+                &kc_str,
+                cert_path.to_string_lossy().as_ref(),
+            ])
+            .output()
+            .map_err(|e| BastionError::Desktop(format!("信任代码签名证书失败: {e}")))?;
+        if !trust_out.status.success() {
+            let err_text = String::from_utf8_lossy(&trust_out.stderr).trim().to_string();
+            return Err(BastionError::Desktop(if err_text.contains("canceled") || err_text.contains("User interaction") {
+                "已取消信任本地签名证书".into()
+            } else {
+                format!("信任本地签名证书失败: {err_text}")
+            }));
+        }
+    }
+
+    let Some((sha1, _)) = find_macos_signing_identity() else {
+        return Err(BastionError::Desktop(
+            "未能在钥匙串中检测到有效的代码签名证书".into(),
+        ));
+    };
+
+    let app_dir = ensure_local_macos_stream_app()?;
+    let was_cert_signed = is_app_signed_with_certificate(&app_dir);
+    let sign_out = std::process::Command::new("/usr/bin/codesign")
+        .args(["-s", &sha1, "-f", app_dir.to_string_lossy().as_ref()])
+        .output()
+        .map_err(|e| BastionError::Desktop(format!("使用固定证书签名 BastionStream 失败: {e}")))?;
+    if !sign_out.status.success() {
+        return Err(BastionError::Desktop(format!(
+            "签名 BastionStream 失败: {}",
+            String::from_utf8_lossy(&sign_out.stderr).trim()
+        )));
+    }
+
+    // One final TCC reset when migrating from ad-hoc -> persistent certificate so the user ticks
+    // BastionStream once under its permanent Designated Requirement.
+    if !was_cert_signed {
+        reset_stale_tcc_service("ScreenCapture");
+        reset_stale_tcc_service("Accessibility");
+    }
+
+    Ok(check_local_stream_permissions())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn setup_local_macos_signer() -> Result<LocalStreamPermissions> {
+    Err(BastionError::Desktop("本地代码签名证书仅支持 macOS".into()))
 }
 
 #[cfg(target_os = "macos")]
@@ -688,12 +1204,15 @@ fn local_stream_app_paths() -> Result<(PathBuf, PathBuf, PathBuf)> {
 
 /// Ensures `~/.local/share/bastion/BastionStream.app` exists at `EXPECTED_AGENT_VERSION`.
 /// Skips rewriting when version already matches so macOS TCC permissions remain intact.
+/// When a persistent signing identity (`BastionStream Local Signer` or Developer ID) is available,
+/// signs with it and preserves macOS TCC grants seamlessly across future upgrades.
 #[cfg(target_os = "macos")]
 pub fn ensure_local_macos_stream_app() -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let (app_dir, bin_path, plist_path) = local_stream_app_paths()?;
     let had_existing = bin_path.is_file();
+    let was_cert_signed = had_existing && is_app_signed_with_certificate(&app_dir);
     if had_existing && plist_path.is_file() {
         if let Ok(out) = std::process::Command::new(&bin_path).arg("--version").output() {
             if out.status.success()
@@ -767,13 +1286,27 @@ pub fn ensure_local_macos_stream_app() -> Result<PathBuf> {
     }
 
     let _ = std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755));
-    let _ = std::process::Command::new("codesign")
-        .args(["-s", "-", "-f", app_dir.to_string_lossy().as_ref()])
-        .output();
+    let stable_signer = find_macos_signing_identity();
+    let sign_target = stable_signer
+        .as_ref()
+        .map(|(sha1, _)| sha1.as_str())
+        .unwrap_or("-");
+    let signed_ok = std::process::Command::new("/usr/bin/codesign")
+        .args(["-s", sign_target, "-f", app_dir.to_string_lossy().as_ref()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let used_stable = stable_signer.is_some() && signed_ok;
+    if !signed_ok && sign_target != "-" {
+        let _ = std::process::Command::new("/usr/bin/codesign")
+            .args(["-s", "-", "-f", app_dir.to_string_lossy().as_ref()])
+            .output();
+    }
 
-    // Upgrading an ad-hoc signed binary changes its CDHash; clear stale TCC rows so System Settings
-    // does not display a misleading checked ghost entry from the previous version.
-    if had_existing {
+    // Only reset stale TCC rows when upgrading under ad-hoc signing (or transitioning from ad-hoc
+    // to a certificate). Certificate-to-certificate upgrades keep the exact same Designated
+    // Requirement so macOS TCC preserves existing ScreenCapture & Accessibility grants.
+    if had_existing && !(was_cert_signed && used_stable) {
         reset_stale_tcc_service("ScreenCapture");
         reset_stale_tcc_service("Accessibility");
     }
@@ -828,11 +1361,14 @@ fn run_stream_app_perm_flag(flag: &str) -> LocalStreamPermissions {
     let raw = std::fs::read_to_string(&out_file).unwrap_or_default();
     let _ = std::fs::remove_file(&out_file);
     let (screen_recording, accessibility) = parse_perm_output(&raw);
+    let signer = find_macos_signing_identity();
     LocalStreamPermissions {
         screen_recording,
         accessibility,
         agent_ready: true,
         supported: true,
+        stable_signer: signer.is_some(),
+        signer_name: signer.map(|(_, name)| name),
     }
 }
 
@@ -883,7 +1419,7 @@ async fn spawn_local_macos_stream_for_peer(
     let ready_fifo = std::env::temp_dir().join(format!("bastion-peer-ready-{tag}"));
 
     let key_hex = hex_encode(session_key);
-    let cfg_line = format_stream_session_config(&key_hex, fps, bitrate, max_w, max_h, codec);
+    let cfg_line = format_stream_session_config(&key_hex, fps, bitrate, max_w, max_h, codec, false);
     tokio::fs::write(&sess_file, cfg_line.as_bytes()).await?;
     let _ = std::fs::set_permissions(&sess_file, std::fs::Permissions::from_mode(0o600));
 
@@ -984,4 +1520,40 @@ async fn spawn_local_macos_stream_for_peer(
     Err(BastionError::Desktop(
         "本机被控视频流托管目前仅支持 macOS".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_codesign_identities_preferring_developer_id_then_local_signer() {
+        let local_only = r#"
+  1) 0123456789ABCDEF0123456789ABCDEF01234567 "Apple Development: someone@example.com"
+  2) AABBCCDDEEFF00112233445566778899AABBCCDD "BastionStream Local Signer"
+     2 valid identities found
+"#;
+        assert_eq!(
+            parse_codesign_identities(local_only),
+            Some((
+                "AABBCCDDEEFF00112233445566778899AABBCCDD".to_string(),
+                "BastionStream Local Signer".to_string()
+            ))
+        );
+
+        let with_dev_id = r#"
+  1) AABBCCDDEEFF00112233445566778899AABBCCDD "BastionStream Local Signer"
+  2) 1111222233334444555566667777888899990000 "Developer ID Application: Bastion Labs (ABCDE12345)"
+     2 valid identities found
+"#;
+        assert_eq!(
+            parse_codesign_identities(with_dev_id),
+            Some((
+                "1111222233334444555566667777888899990000".to_string(),
+                "Developer ID Application: Bastion Labs (ABCDE12345)".to_string()
+            ))
+        );
+
+        assert_eq!(parse_codesign_identities("     0 valid identities found\n"), None);
+    }
 }

@@ -1,24 +1,43 @@
 import {
   Check,
   Copy,
+  ExternalLink,
   KeyRound,
   Laptop,
   Loader2,
+  LogOut,
   PowerOff,
   Radio,
   RefreshCw,
   Settings2,
   ShieldCheck,
   Trash2,
+  UserRound,
 } from "lucide-react";
-import { useEffect, useState } from "react";
-import type {
-  DiscoveredPeer,
-  IncomingApprovalEvent,
-  PeerHostConfigUpdate,
-  PeerRuntimeStatus,
+import { useEffect, useRef, useState } from "react";
+import {
+  openExternalUrl,
+  peerGithubDevicePoll,
+  peerGithubDeviceStart,
+} from "../api";
+import {
+  parseIpcError,
+  type DiscoveredPeer,
+  type GithubDeviceStartResult,
+  type IncomingApprovalEvent,
+  type PeerHostConfigUpdate,
+  type PeerRuntimeStatus,
 } from "../types";
-import { Button, Dialog, EmptyState, Field, PasswordInput, Switch, TextInput } from "./ui";
+import {
+  Button,
+  Dialog,
+  EmptyState,
+  Field,
+  PasswordInput,
+  SegmentedControl,
+  Switch,
+  TextInput,
+} from "./ui";
 
 export function formatPeerId(raw: string): string {
   const digits = raw.replace(/\D/g, "");
@@ -35,9 +54,11 @@ export function PeerDevicesView({
   connectingDeviceIds,
   onRefresh,
   onToggleHost,
+  onOpenAccount,
   onOpenSettings,
   onDisconnectIncoming,
   onRequestPermissions,
+  onSetupLocalSigner,
   onOpenPrivacyPane,
   onConnectPeer,
   onConnectPeerWithPassword,
@@ -48,15 +69,18 @@ export function PeerDevicesView({
   connectingDeviceIds: Set<string>;
   onRefresh: () => Promise<void>;
   onToggleHost: (enabled: boolean) => Promise<void>;
+  onOpenAccount: () => void;
   onOpenSettings: () => void;
   onDisconnectIncoming: () => Promise<void>;
   onRequestPermissions: () => Promise<void>;
+  onSetupLocalSigner: () => Promise<void>;
   onOpenPrivacyPane: (pane: "screen_recording" | "accessibility") => Promise<void>;
   onConnectPeer: (peer: DiscoveredPeer) => Promise<void>;
   onConnectPeerWithPassword: (peer: DiscoveredPeer) => void;
 }) {
   const [copiedId, setCopiedId] = useState(false);
   const [toggling, setToggling] = useState(false);
+  const [settingSigner, setSettingSigner] = useState(false);
 
   const handleCopyId = () => {
     if (!status?.formatted_device_id) return;
@@ -154,6 +178,15 @@ export function PeerDevicesView({
             />
           </div>
           <Button
+            variant={status?.account_username ? "ghost" : "secondary"}
+            size="sm"
+            data-testid="peer-account-btn"
+            onClick={onOpenAccount}
+          >
+            <UserRound size={13} />
+            {status?.account_username ? status.account_username : "登录账号"}
+          </Button>
+          <Button
             variant="secondary"
             size="sm"
             data-testid="peer-settings-btn"
@@ -175,6 +208,24 @@ export function PeerDevicesView({
                 : "缺少辅助功能权限"}
           </span>
           <div className="peer-perm-actions">
+            {status && !status.permissions.stable_signer && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={settingSigner}
+                title="安装本机固定代码签名证书，后续升级免重新勾选权限"
+                onClick={async () => {
+                  setSettingSigner(true);
+                  try {
+                    await onSetupLocalSigner();
+                  } finally {
+                    setSettingSigner(false);
+                  }
+                }}
+              >
+                {settingSigner ? "安装中" : "启用固定签名"}
+              </Button>
+            )}
             <Button size="sm" variant="secondary" onClick={() => void onRequestPermissions()}>
               授权
             </Button>
@@ -221,10 +272,18 @@ export function PeerDevicesView({
           icon={<Radio size={20} />}
           title="暂无在线 Bastion 设备"
           actions={
-            <Button variant="secondary" size="sm" onClick={onOpenSettings}>
-              <Settings2 size={13} />
-              配置中继与本机权限
-            </Button>
+            <>
+              {!status?.account_username && (
+                <Button variant="primary" size="sm" onClick={onOpenAccount}>
+                  <UserRound size={13} />
+                  登录账号
+                </Button>
+              )}
+              <Button variant="secondary" size="sm" onClick={onOpenSettings}>
+                <Settings2 size={13} />
+                配置中继与本机权限
+              </Button>
+            </>
           }
         />
       ) : (
@@ -259,8 +318,11 @@ export function PeerDevicesView({
                   <div className="host-title-stack">
                     <div className="host-name-line">
                       <span className="host-name">{peer.device_name}</span>
+                      {peer.same_account && (
+                        <span className="host-meta-pill is-account">同账号</span>
+                      )}
                       <span className="host-meta-pill">{routeText}</span>
-                      {peer.is_trusted && (
+                      {peer.is_trusted && !peer.same_account && (
                         <span className="host-meta-pill" title="已信任设备">
                           <ShieldCheck size={11} />
                         </span>
@@ -327,6 +389,7 @@ export function PeerSettingsModal({
   onRevokeTrusted,
   onCheckPermissions,
   onRequestPermissions,
+  onSetupLocalSigner,
   onOpenPrivacyPane,
   onClose,
 }: {
@@ -336,6 +399,7 @@ export function PeerSettingsModal({
   onRevokeTrusted: (pubkeyB64: string) => Promise<void>;
   onCheckPermissions: () => Promise<void>;
   onRequestPermissions: () => Promise<void>;
+  onSetupLocalSigner: () => Promise<void>;
   onOpenPrivacyPane: (pane: "screen_recording" | "accessibility") => Promise<void>;
   onClose: () => void;
 }) {
@@ -349,9 +413,16 @@ export function PeerSettingsModal({
   const [clearRelayToken, setClearRelayToken] = useState(false);
   const [saving, setSaving] = useState(false);
   const [checkingPerms, setCheckingPerms] = useState(false);
+  const [settingSigner, setSettingSigner] = useState(false);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open || !status) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current || !status) return;
+    wasOpenRef.current = true;
     setDeviceName(status.device_name);
     setHostEnabled(status.host_enabled);
     setAllowApproval(status.allow_approval);
@@ -553,6 +624,30 @@ export function PeerSettingsModal({
                     {status.permissions.accessibility ? "已授权" : "去设置"}
                   </span>
                 </button>
+                <button
+                  type="button"
+                  data-testid="peer-setup-signer-btn"
+                  disabled={settingSigner}
+                  title="安装本机固定代码签名证书，后续升级免重新勾选屏幕录制与辅助功能"
+                  className={`peer-perm-pill is-wide${status.permissions.stable_signer ? " is-ok" : ""}`}
+                  onClick={async () => {
+                    setSettingSigner(true);
+                    try {
+                      await onSetupLocalSigner();
+                    } finally {
+                      setSettingSigner(false);
+                    }
+                  }}
+                >
+                  <span>固定签名</span>
+                  <span className="mono">
+                    {settingSigner
+                      ? "安装中"
+                      : status.permissions.stable_signer
+                        ? "已启用"
+                        : "启用"}
+                  </span>
+                </button>
               </div>
             </div>
           </>
@@ -733,6 +828,382 @@ export function PeerPasswordModal({
           <span>记住此设备</span>
           <Switch checked={remember} onChange={setRemember} ariaLabel="记住此设备" />
         </div>
+      </div>
+    </Dialog>
+  );
+}
+
+export function PeerAccountModal({
+  open,
+  status,
+  onLogin,
+  onRegister,
+  onGithubLoggedIn,
+  onLogout,
+  onClose,
+}: {
+  open: boolean;
+  status: PeerRuntimeStatus | null;
+  onLogin: (relayAddr: string, username: string, password: string) => Promise<void>;
+  onRegister: (
+    relayAddr: string,
+    username: string,
+    password: string,
+    inviteCode: string,
+  ) => Promise<void>;
+  onGithubLoggedIn: (nextStatus: PeerRuntimeStatus) => void;
+  onLogout: () => Promise<void>;
+  onClose: () => void;
+}) {
+  const [mode, setMode] = useState<"github" | "login" | "register">("github");
+  const [relayAddr, setRelayAddr] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [ghFlow, setGhFlow] = useState<GithubDeviceStartResult | null>(null);
+  const [ghCopied, setGhCopied] = useState(false);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollCancelledRef = useRef(false);
+  const wasOpenRef = useRef(false);
+
+  const stopGithubPolling = () => {
+    pollCancelledRef.current = true;
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    setGhFlow(null);
+  };
+
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      stopGithubPolling();
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    setRelayAddr(status?.relay_addr ?? "");
+    setUsername("");
+    setPassword("");
+    setInviteCode("");
+    setErrorMsg(null);
+    setGhFlow(null);
+    setGhCopied(false);
+    setMode("github");
+  }, [open, status?.relay_addr]);
+
+  useEffect(() => {
+    return () => {
+      pollCancelledRef.current = true;
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+      }
+    };
+  }, []);
+
+  if (!open) return null;
+
+  const loggedInUser = status?.account_username ?? null;
+
+  const scheduleGithubPoll = (addr: string, flowId: string, delaySecs: number) => {
+    if (pollCancelledRef.current) return;
+    pollTimerRef.current = window.setTimeout(async () => {
+      pollTimerRef.current = null;
+      if (pollCancelledRef.current) return;
+      try {
+        const res = await peerGithubDevicePoll(addr, flowId);
+        if (pollCancelledRef.current) return;
+        if (res.state === "completed") {
+          stopGithubPolling();
+          onGithubLoggedIn(res.status);
+          onClose();
+        } else {
+          scheduleGithubPoll(addr, flowId, Math.max(1, res.interval));
+        }
+      } catch (err) {
+        if (pollCancelledRef.current) return;
+        stopGithubPolling();
+        setErrorMsg(parseIpcError(err).message);
+      }
+    }, Math.max(1, delaySecs) * 1000);
+  };
+
+  const startGithubLogin = async () => {
+    const addr = relayAddr.trim();
+    if (!addr || busy) return;
+    stopGithubPolling();
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const started = await peerGithubDeviceStart(addr, inviteCode.trim());
+      setGhFlow(started);
+      try {
+        await navigator.clipboard.writeText(started.user_code);
+        setGhCopied(true);
+        window.setTimeout(() => setGhCopied(false), 1800);
+      } catch {
+        // Ignore clipboard denial in headless tests
+      }
+      void openExternalUrl(started.verification_uri).catch(() => {});
+      pollCancelledRef.current = false;
+      scheduleGithubPoll(addr, started.flow_id, started.interval);
+    } catch (err) {
+      setErrorMsg(parseIpcError(err).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submit = async () => {
+    if (mode === "github") {
+      await startGithubLogin();
+      return;
+    }
+    if (!relayAddr.trim() || !username.trim() || !password) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      if (mode === "register") {
+        await onRegister(relayAddr.trim(), username.trim(), password, inviteCode.trim());
+      } else {
+        await onLogin(relayAddr.trim(), username.trim(), password);
+      }
+      onClose();
+    } catch (err) {
+      setErrorMsg(parseIpcError(err).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await onLogout();
+      onClose();
+    } catch (err) {
+      setErrorMsg(parseIpcError(err).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (loggedInUser) {
+    return (
+      <Dialog
+        open={open}
+        onClose={onClose}
+        title="账号"
+        size="sm"
+        testId="peer-account-modal"
+        footer={
+          <>
+            <Button variant="secondary" onClick={onClose}>
+              关闭
+            </Button>
+            <Button
+              variant="danger"
+              disabled={busy}
+              data-testid="peer-account-logout-btn"
+              onClick={() => void handleLogout()}
+            >
+              <LogOut size={13} />
+              {busy ? "退出中" : "退出登录"}
+            </Button>
+          </>
+        }
+      >
+        <div className="peer-settings-grid">
+          <div className="peer-account-card">
+            <div>
+              <div className="peer-account-user">{loggedInUser}</div>
+              <div className="peer-account-meta mono">
+                {status?.relay_addr ?? "未配置中继"}
+                {status?.host_enabled
+                  ? ` · ${status.relay_connected ? "在线" : "连接中"}`
+                  : " · 未开启被控"}
+              </div>
+            </div>
+            <span className={`peer-dot${status?.relay_connected ? " is-live" : ""}`} />
+          </div>
+          {errorMsg && <div className="peer-account-error">{errorMsg}</div>}
+        </div>
+      </Dialog>
+    );
+  }
+
+  const canSubmit =
+    mode === "github"
+      ? Boolean(relayAddr.trim() && !busy && !ghFlow)
+      : Boolean(relayAddr.trim() && username.trim() && password.length >= 6 && !busy);
+
+  return (
+    <Dialog
+      open={open}
+      onClose={() => {
+        stopGithubPolling();
+        onClose();
+      }}
+      title="账号登录"
+      size="sm"
+      testId="peer-account-modal"
+      footer={
+        <>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              stopGithubPolling();
+              onClose();
+            }}
+          >
+            取消
+          </Button>
+          {!ghFlow && (
+            <Button
+              variant="primary"
+              disabled={!canSubmit}
+              data-testid="peer-account-submit-btn"
+              onClick={() => void submit()}
+            >
+              {busy
+                ? "连接中"
+                : mode === "github"
+                  ? "使用 GitHub 登录"
+                  : mode === "register"
+                    ? "注册并登录"
+                    : "登录"}
+            </Button>
+          )}
+        </>
+      }
+    >
+      <div className="peer-settings-grid">
+        <SegmentedControl
+          value={mode}
+          fullWidth
+          testId="peer-account-mode-seg"
+          options={[
+            { value: "github", label: "GitHub" },
+            { value: "login", label: "账号登录" },
+            { value: "register", label: "注册" },
+          ]}
+          onChange={(v) => {
+            stopGithubPolling();
+            setMode(v);
+            setErrorMsg(null);
+          }}
+        />
+
+        <Field label="中继地址" full>
+          <TextInput
+            mono
+            disabled={Boolean(ghFlow)}
+            value={relayAddr}
+            onChange={(e) => setRelayAddr(e.target.value)}
+            placeholder="host:24433"
+            data-testid="peer-account-relay-input"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && canSubmit) void submit();
+            }}
+          />
+        </Field>
+
+        {mode === "github" ? (
+          ghFlow ? (
+            <div className="peer-github-box" data-testid="peer-github-code-box">
+              <div className="peer-github-code-row">
+                <span className="peer-github-code mono" data-testid="peer-github-user-code">
+                  {ghFlow.user_code}
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(ghFlow.user_code);
+                    setGhCopied(true);
+                    window.setTimeout(() => setGhCopied(false), 1600);
+                  }}
+                >
+                  {ghCopied ? <Check size={13} /> : <Copy size={13} />}
+                  {ghCopied ? "已复制" : "复制"}
+                </Button>
+              </div>
+              <div className="peer-github-status">
+                <Loader2 size={13} className="ui-spin" />
+                <span>等待 GitHub 授权</span>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  style={{ marginLeft: "auto" }}
+                  onClick={() => void openExternalUrl(ghFlow.verification_uri)}
+                >
+                  <ExternalLink size={12} />
+                  打开 GitHub
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Field label="邀请码" full>
+              <PasswordInput
+                value={inviteCode}
+                onChange={(e) => setInviteCode(e.target.value)}
+                placeholder="白名单账号或已登录过可留空"
+                data-testid="peer-account-invite-input"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && canSubmit) void submit();
+                }}
+              />
+            </Field>
+          )
+        ) : (
+          <>
+            <Field label="账号" full>
+              <TextInput
+                autoFocus
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="用户名或邮箱"
+                data-testid="peer-account-username-input"
+              />
+            </Field>
+
+            <Field label="密码" full>
+              <PasswordInput
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="至少 6 位"
+                data-testid="peer-account-password-input"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && canSubmit) void submit();
+                }}
+              />
+            </Field>
+
+            {mode === "register" && (
+              <Field label="邀请码" full>
+                <PasswordInput
+                  value={inviteCode}
+                  onChange={(e) => setInviteCode(e.target.value)}
+                  placeholder="中继访问令牌，开放服务器可留空"
+                  data-testid="peer-account-invite-input"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && canSubmit) void submit();
+                  }}
+                />
+              </Field>
+            )}
+          </>
+        )}
+
+        {errorMsg && (
+          <div className="peer-account-error" data-testid="peer-account-error">
+            {errorMsg}
+          </div>
+        )}
       </div>
     </Dialog>
   );

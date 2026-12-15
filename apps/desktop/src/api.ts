@@ -10,12 +10,14 @@ import type {
   DesktopConnectRequest,
   DesktopInputEvent,
   DiscoveredPeer,
+  GithubDeviceStartResult,
   HostProfile,
   IncomingApprovalEvent,
   LocalSshKeyInfo,
   LocalStreamPermissions,
   MonoFontOption,
   PeerConnectRequest,
+  PeerGithubPollResponse,
   PeerHostConfigUpdate,
   PeerRuntimeStatus,
   ServerTelemetry,
@@ -735,6 +737,7 @@ let demoPeerStatus: PeerRuntimeStatus = {
   allow_approval: true,
   has_access_password: false,
   relay_addr: null,
+  account_username: null,
   has_relay_token: false,
   relay_connected: false,
   relay_error: null,
@@ -747,6 +750,8 @@ let demoPeerStatus: PeerRuntimeStatus = {
     accessibility: true,
     agent_ready: true,
     supported: true,
+    stable_signer: false,
+    signer_name: null,
   },
 };
 
@@ -877,9 +882,137 @@ export async function disconnectIncomingPeers(): Promise<number> {
 
 export async function requestLocalStreamPermissions(): Promise<LocalStreamPermissions> {
   if (!isTauriRuntime()) {
-    return { screen_recording: true, accessibility: true, agent_ready: true, supported: true };
+    return {
+      screen_recording: true,
+      accessibility: true,
+      agent_ready: true,
+      supported: true,
+      stable_signer: demoPeerStatus.permissions.stable_signer ?? false,
+      signer_name: demoPeerStatus.permissions.signer_name ?? null,
+    };
   }
   return invoke<LocalStreamPermissions>("request_local_stream_permissions");
+}
+
+export async function setupLocalStreamSigner(): Promise<LocalStreamPermissions> {
+  if (!isTauriRuntime()) {
+    demoPeerStatus.permissions = {
+      ...demoPeerStatus.permissions,
+      stable_signer: true,
+      signer_name: "BastionStream Local Signer",
+    };
+    return structuredClone(demoPeerStatus.permissions);
+  }
+  return invoke<LocalStreamPermissions>("setup_local_stream_signer");
+}
+
+export async function peerAccountRegister(
+  relayAddr: string,
+  username: string,
+  password: string,
+  inviteCode: string,
+): Promise<PeerRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    const cleanedAddr = relayAddr.trim();
+    const normUser = username.trim().toLowerCase();
+    if (!cleanedAddr) throw new Error("请输入有效的中继服务器地址");
+    if (normUser.length < 3) throw new Error("账号长度需在 3 到 48 个字符之间");
+    if (password.length < 6) throw new Error("账号密码至少 6 位");
+    demoPeerStatus.relay_addr = cleanedAddr.includes(":") ? cleanedAddr : `${cleanedAddr}:24433`;
+    demoPeerStatus.account_username = normUser;
+    demoPeerStatus.host_enabled = true;
+    demoPeerStatus.relay_connected = true;
+    demoPeerStatus.lan_listen_port = 21118;
+    for (const p of demoDiscoveredPeers) {
+      p.same_account = true;
+      p.is_trusted = true;
+    }
+    return structuredClone(demoPeerStatus);
+  }
+  return invoke<PeerRuntimeStatus>("peer_account_register", {
+    relayAddr,
+    username,
+    password,
+    inviteCode,
+  });
+}
+
+export async function peerAccountLogin(
+  relayAddr: string,
+  username: string,
+  password: string,
+): Promise<PeerRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    return peerAccountRegister(relayAddr, username, password, "");
+  }
+  return invoke<PeerRuntimeStatus>("peer_account_login", {
+    relayAddr,
+    username,
+    password,
+  });
+}
+
+export async function peerAccountLogout(): Promise<PeerRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    demoPeerStatus.account_username = null;
+    for (const p of demoDiscoveredPeers) {
+      p.same_account = false;
+      p.is_trusted = false;
+    }
+    return structuredClone(demoPeerStatus);
+  }
+  return invoke<PeerRuntimeStatus>("peer_account_logout");
+}
+
+let demoGithubPollCount = 0;
+
+export async function peerGithubDeviceStart(
+  relayAddr: string,
+  inviteCode = "",
+): Promise<GithubDeviceStartResult> {
+  if (!isTauriRuntime()) {
+    const cleanedAddr = relayAddr.trim();
+    if (!cleanedAddr) throw new Error("请输入有效的中继服务器地址");
+    demoGithubPollCount = 0;
+    return {
+      flow_id: `demo-gh-${Date.now()}`,
+      user_code: "BSTN-2026",
+      verification_uri: "https://github.com/login/device",
+      expires_in: 900,
+      interval: 1,
+    };
+  }
+  return invoke<GithubDeviceStartResult>("peer_github_device_start", {
+    relayAddr,
+    inviteCode,
+  });
+}
+
+export async function peerGithubDevicePoll(
+  relayAddr: string,
+  flowId: string,
+): Promise<PeerGithubPollResponse> {
+  if (!isTauriRuntime()) {
+    demoGithubPollCount += 1;
+    if (demoGithubPollCount < 2) {
+      return { state: "pending", interval: 1 };
+    }
+    const cleanedAddr = relayAddr.trim();
+    demoPeerStatus.relay_addr = cleanedAddr.includes(":") ? cleanedAddr : `${cleanedAddr}:24433`;
+    demoPeerStatus.account_username = "@jwjw000";
+    demoPeerStatus.host_enabled = true;
+    demoPeerStatus.relay_connected = true;
+    demoPeerStatus.lan_listen_port = 21118;
+    for (const p of demoDiscoveredPeers) {
+      p.same_account = true;
+      p.is_trusted = true;
+    }
+    return { state: "completed", status: structuredClone(demoPeerStatus) };
+  }
+  return invoke<PeerGithubPollResponse>("peer_github_device_poll", {
+    relayAddr,
+    flowId,
+  });
 }
 
 export async function openMacosPrivacyPane(

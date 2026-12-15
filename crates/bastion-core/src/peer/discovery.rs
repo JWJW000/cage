@@ -34,6 +34,8 @@ struct SignedLanBeacon {
     arch: String,
     has_password: bool,
     allow_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_tag: Option<String>,
     ts_secs: i64,
     sig_b64: String,
 }
@@ -65,6 +67,7 @@ pub fn build_signed_beacon(identity: &PeerIdentityFile, tcp_port: u16) -> Option
         arch: std::env::consts::ARCH.into(),
         has_password: identity.access_password_hash.is_some(),
         allow_approval: identity.allow_approval,
+        account_tag: identity.account_tag(),
         ts_secs: Utc::now().timestamp(),
         sig_b64: String::new(),
     };
@@ -314,6 +317,8 @@ pub async fn probe_tailscale_peers(
                 has_password: probed.has_password,
                 allow_approval: probed.allow_approval,
                 is_trusted: false,
+                same_account: false,
+                account_tag: probed.account_tag,
                 last_seen_ms: Utc::now().timestamp_millis(),
             })
         });
@@ -410,6 +415,8 @@ pub fn parse_verified_beacon(
         has_password: b.has_password,
         allow_approval: b.allow_approval,
         is_trusted: false,
+        same_account: false,
+        account_tag: b.account_tag,
         last_seen_ms: Utc::now().timestamp_millis(),
     })
 }
@@ -444,17 +451,23 @@ impl LanPeerCache {
 }
 
 /// Merges LAN, Tailscale, and Relay discovered peers into a single deduplicated list,
-/// marking `is_trusted` against the local trusted peers list.
+/// marking `is_trusted` and `same_account` against local trust & account identity.
 pub fn merge_discovered_peers(
     lan_peers: Vec<DiscoveredPeer>,
     tailscale_peers: Vec<DiscoveredPeer>,
     relay_peers: Vec<DiscoveredPeer>,
     trusted_pubkeys: &HashSet<String>,
+    my_account_tag: Option<&str>,
 ) -> Vec<DiscoveredPeer> {
     let mut map: HashMap<String, DiscoveredPeer> = HashMap::new();
 
     for mut p in relay_peers {
-        p.is_trusted = trusted_pubkeys.contains(&p.pubkey_b64);
+        if let Some(tag) = my_account_tag {
+            if p.account_tag.as_deref() == Some(tag) {
+                p.same_account = true;
+            }
+        }
+        p.is_trusted = p.same_account || trusted_pubkeys.contains(&p.pubkey_b64);
         if p.lan_addrs.iter().any(|a| is_tailscale_endpoint(a)) {
             p.via_tailscale = true;
         }
@@ -462,10 +475,20 @@ pub fn merge_discovered_peers(
     }
 
     for mut p in tailscale_peers {
-        p.is_trusted = trusted_pubkeys.contains(&p.pubkey_b64);
+        if let Some(tag) = my_account_tag {
+            if p.account_tag.as_deref() == Some(tag) {
+                p.same_account = true;
+            }
+        }
+        p.is_trusted = p.same_account || trusted_pubkeys.contains(&p.pubkey_b64);
         p.via_tailscale = true;
         if let Some(existing) = map.get_mut(&p.device_id) {
             existing.via_tailscale = true;
+            existing.same_account = existing.same_account || p.same_account;
+            existing.is_trusted = existing.is_trusted || p.is_trusted;
+            if existing.account_tag.is_none() {
+                existing.account_tag = p.account_tag;
+            }
             for addr in p.lan_addrs {
                 if !existing.lan_addrs.contains(&addr) {
                     existing.lan_addrs.insert(0, addr);
@@ -486,10 +509,20 @@ pub fn merge_discovered_peers(
     }
 
     for mut p in lan_peers {
-        p.is_trusted = trusted_pubkeys.contains(&p.pubkey_b64);
+        if let Some(tag) = my_account_tag {
+            if p.account_tag.as_deref() == Some(tag) {
+                p.same_account = true;
+            }
+        }
+        p.is_trusted = p.same_account || trusted_pubkeys.contains(&p.pubkey_b64);
         if let Some(existing) = map.get_mut(&p.device_id) {
             existing.via_lan = existing.via_lan || p.via_lan;
             existing.via_tailscale = existing.via_tailscale || p.via_tailscale;
+            existing.same_account = existing.same_account || p.same_account;
+            existing.is_trusted = existing.is_trusted || p.is_trusted;
+            if existing.account_tag.is_none() {
+                existing.account_tag = p.account_tag;
+            }
             for addr in p.lan_addrs {
                 if !existing.lan_addrs.contains(&addr) {
                     existing.lan_addrs.insert(0, addr);
@@ -512,8 +545,9 @@ pub fn merge_discovered_peers(
 
     let mut list: Vec<DiscoveredPeer> = map.into_values().collect();
     list.sort_by(|a, b| {
-        b.via_lan
-            .cmp(&a.via_lan)
+        b.same_account
+            .cmp(&a.same_account)
+            .then_with(|| b.via_lan.cmp(&a.via_lan))
             .then_with(|| b.via_tailscale.cmp(&a.via_tailscale))
             .then_with(|| a.device_name.to_lowercase().cmp(&b.device_name.to_lowercase()))
     });
@@ -576,7 +610,7 @@ mod tests {
         let mut trusted = HashSet::new();
         trusted.insert(id.pubkey_b64().unwrap());
 
-        let merged = merge_discovered_peers(vec![parsed], vec![ts_peer], vec![relay_peer], &trusted);
+        let merged = merge_discovered_peers(vec![parsed], vec![ts_peer], vec![relay_peer], &trusted, None);
         assert_eq!(merged.len(), 1);
         assert!(merged[0].via_lan);
         assert!(merged[0].via_tailscale);

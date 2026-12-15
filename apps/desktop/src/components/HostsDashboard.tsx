@@ -13,6 +13,7 @@ import {
   Server,
   Terminal,
   Trash2,
+  UserRound,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { DiscoveredPeer, HostProfile, PeerRuntimeStatus } from "../types";
@@ -89,9 +90,11 @@ interface HostsDashboardProps {
   connectingPeerIds: Set<string>;
   onRefreshPeers: () => Promise<void>;
   onTogglePeerHost: (enabled: boolean) => Promise<void>;
+  onOpenPeerAccount: () => void;
   onOpenPeerSettings: () => void;
   onDisconnectIncomingPeers: () => Promise<void>;
   onRequestPeerPermissions: () => Promise<void>;
+  onSetupLocalSigner: () => Promise<void>;
   onOpenPeerPrivacyPane: (pane: "screen_recording" | "accessibility") => Promise<void>;
   onConnectPeer: (peer: DiscoveredPeer) => Promise<void>;
   onConnectPeerWithPassword: (peer: DiscoveredPeer) => void;
@@ -121,9 +124,11 @@ export function HostsDashboard({
   connectingPeerIds,
   onRefreshPeers,
   onTogglePeerHost,
+  onOpenPeerAccount,
   onOpenPeerSettings,
   onDisconnectIncomingPeers,
   onRequestPeerPermissions,
+  onSetupLocalSigner,
   onOpenPeerPrivacyPane,
   onConnectPeer,
   onConnectPeerWithPassword,
@@ -281,6 +286,20 @@ export function HostsDashboard({
           <button
             type="button"
             className="nav-item"
+            data-testid="sidebar-account-btn"
+            onClick={onOpenPeerAccount}
+          >
+            <span className="nav-item-label">
+              <UserRound size={13} />
+              <span>{peerStatus?.account_username ?? "登录账号"}</span>
+              {peerStatus?.account_username && peerStatus.relay_connected && (
+                <span className="nav-live-dot" />
+              )}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="nav-item"
             data-testid="open-local-shell-btn"
             disabled={openingLocal}
             onClick={() => void onOpenLocalShell()}
@@ -353,9 +372,11 @@ export function HostsDashboard({
               connectingDeviceIds={connectingPeerIds}
               onRefresh={onRefreshPeers}
               onToggleHost={onTogglePeerHost}
+              onOpenAccount={onOpenPeerAccount}
               onOpenSettings={onOpenPeerSettings}
               onDisconnectIncoming={onDisconnectIncomingPeers}
               onRequestPermissions={onRequestPeerPermissions}
+              onSetupLocalSigner={onSetupLocalSigner}
               onOpenPrivacyPane={onOpenPeerPrivacyPane}
               onConnectPeer={onConnectPeer}
               onConnectPeerWithPassword={onConnectPeerWithPassword}

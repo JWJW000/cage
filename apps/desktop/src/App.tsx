@@ -42,11 +42,15 @@ import {
   listActiveTunnels,
   openLocalShell,
   openMacosPrivacyPane,
+  peerAccountLogin,
+  peerAccountLogout,
+  peerAccountRegister,
   pollServerTelemetry,
   requestLocalStreamPermissions,
   respondPeerApproval,
   revokeTrustedPeer,
   saveSettings,
+  setupLocalStreamSigner,
   subscribeConnectPhases,
   subscribeMenuEvents,
   subscribePeerEvents,
@@ -68,6 +72,7 @@ import {
   SshConfigEditorModal,
 } from "./components/Modals";
 import {
+  PeerAccountModal,
   PeerApprovalModal,
   PeerPasswordModal,
   PeerSettingsModal,
@@ -252,9 +257,12 @@ function metricLevelClass(pct: number): string {
   return "";
 }
 
-function estimateDesktopSize(): { width: number; height: number } {
-  const usableW = Math.max(800, Math.min(1920, (window.innerWidth - 24) & ~1));
-  const usableH = Math.max(600, Math.min(1200, (window.innerHeight - 96) & ~1));
+function estimateDesktopSize(highDpi = false): { width: number; height: number } {
+  const scale = highDpi ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+  const maxW = highDpi ? 2560 : 1920;
+  const maxH = highDpi ? 1600 : 1200;
+  const usableW = Math.max(800, Math.min(maxW, Math.round((window.innerWidth - 24) * scale) & ~1));
+  const usableH = Math.max(600, Math.min(maxH, Math.round((window.innerHeight - 96) * scale) & ~1));
   return { width: usableW, height: usableH };
 }
 
@@ -385,6 +393,7 @@ export function App() {
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredPeer[]>([]);
   const [discoveringPeers, setDiscoveringPeers] = useState(false);
   const [peerSettingsOpen, setPeerSettingsOpen] = useState(false);
+  const [peerAccountOpen, setPeerAccountOpen] = useState(false);
   const [incomingApproval, setIncomingApproval] = useState<IncomingApprovalEvent | null>(null);
   const [peerPasswordPrompt, setPeerPasswordPrompt] = useState<{
     deviceId: string;
@@ -1363,7 +1372,7 @@ export function App() {
       const proto = (host.protocol || "ssh").toLowerCase();
 
       if (proto === "rdp" || proto === "vnc" || proto === "stream") {
-        const est = estimateDesktopSize();
+        const est = estimateDesktopSize(proto === "stream");
         const width = host.desktop_width || est.width;
         const height = host.desktop_height || est.height;
         const matchingLiveSsh = sessions.find(
@@ -1498,7 +1507,7 @@ export function App() {
 
       // On macOS targets, prefer native 60fps hardware H.264 stream (zero Screen Sharing ACL friction)
       if (isDarwin) {
-        const est = estimateDesktopSize();
+        const est = estimateDesktopSize(true);
         const policy: HostKeyPolicy =
           boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
         const desktopReq: DesktopConnectRequest = {
@@ -1622,7 +1631,7 @@ export function App() {
         const digits = trimmed.replace(/^peer:\/\//i, "").replace(/\D/g, "");
         if (digits.length === 9) {
           const found = discoveredPeers.find((p) => p.device_id === digits);
-          const est = estimateDesktopSize();
+          const est = estimateDesktopSize(true);
           await executePeerConnect({
             target_device_id: digits,
             target_name: found?.device_name ?? null,
@@ -1652,7 +1661,7 @@ export function App() {
       const policy: HostKeyPolicy =
         boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
       if (parsed.protocol === "rdp" || parsed.protocol === "vnc" || parsed.protocol === "stream") {
-        const est = estimateDesktopSize();
+        const est = estimateDesktopSize(parsed.protocol === "stream");
         const desktopReq: DesktopConnectRequest = {
           protocol: parsed.protocol,
           hostname: parsed.hostname,
@@ -2498,6 +2507,10 @@ export function App() {
                 notify(parseIpcError(err).message, true);
               }
             }}
+            onOpenPeerAccount={() => {
+              setPeerAccountOpen(true);
+              void refreshPeerStatus(false);
+            }}
             onOpenPeerSettings={() => {
               setPeerSettingsOpen(true);
               void refreshPeerStatus(true);
@@ -2514,6 +2527,15 @@ export function App() {
                 notify(parseIpcError(err).message, true);
               }
             }}
+            onSetupLocalSigner={async () => {
+              try {
+                const perms = await setupLocalStreamSigner();
+                setPeerStatus((prev) => (prev ? { ...prev, permissions: perms } : prev));
+                notify("已启用固定签名，后续升级无需重新勾选系统权限");
+              } catch (err) {
+                notify(parseIpcError(err).message, true);
+              }
+            }}
             onOpenPeerPrivacyPane={async (pane) => {
               try {
                 await openMacosPrivacyPane(pane);
@@ -2522,7 +2544,7 @@ export function App() {
               }
             }}
             onConnectPeer={async (peer) => {
-              const est = estimateDesktopSize();
+              const est = estimateDesktopSize(true);
               if (!peer.is_trusted && peer.has_password && !peer.allow_approval) {
                 setPeerPasswordPrompt({
                   deviceId: peer.device_id,
@@ -3455,7 +3477,7 @@ export function App() {
           onSubmit={async (payload) => {
             const ctx = desktopLaunch;
             setDesktopLaunch(null);
-            const est = estimateDesktopSize();
+            const est = estimateDesktopSize(payload.protocol === "stream");
             const policy: HostKeyPolicy =
               boot?.settings.strict_host_key === false ? "trust_and_save" : "strict";
             const isStream = payload.protocol === "stream";
@@ -3731,6 +3753,15 @@ export function App() {
             notify(parseIpcError(err).message, true);
           }
         }}
+        onSetupLocalSigner={async () => {
+          try {
+            const perms = await setupLocalStreamSigner();
+            setPeerStatus((prev) => (prev ? { ...prev, permissions: perms } : prev));
+            notify("已启用固定签名，后续升级无需重新勾选系统权限");
+          } catch (err) {
+            notify(parseIpcError(err).message, true);
+          }
+        }}
         onOpenPrivacyPane={async (pane) => {
           try {
             await openMacosPrivacyPane(pane);
@@ -3739,6 +3770,38 @@ export function App() {
           }
         }}
         onClose={() => setPeerSettingsOpen(false)}
+      />
+
+      <PeerAccountModal
+        open={peerAccountOpen}
+        status={peerStatus}
+        onLogin={async (relayAddr, username, password) => {
+          const next = await peerAccountLogin(relayAddr, username, password);
+          setPeerStatus(next);
+          void refreshPeerStatus(true);
+          void refreshDiscoveredPeers();
+          notify(`已登录 ${next.account_username ?? username}`);
+        }}
+        onRegister={async (relayAddr, username, password, inviteCode) => {
+          const next = await peerAccountRegister(relayAddr, username, password, inviteCode);
+          setPeerStatus(next);
+          void refreshPeerStatus(true);
+          void refreshDiscoveredPeers();
+          notify(`已注册并登录 ${next.account_username ?? username}`);
+        }}
+        onGithubLoggedIn={(next) => {
+          setPeerStatus(next);
+          void refreshPeerStatus(true);
+          void refreshDiscoveredPeers();
+          notify(`已登录 ${next.account_username ?? "GitHub"}`);
+        }}
+        onLogout={async () => {
+          const next = await peerAccountLogout();
+          setPeerStatus(next);
+          void refreshDiscoveredPeers();
+          notify("已退出登录");
+        }}
+        onClose={() => setPeerAccountOpen(false)}
       />
 
       <PeerApprovalModal
@@ -3757,7 +3820,7 @@ export function App() {
           const target = peerPasswordPrompt;
           if (!target) return;
           setPeerPasswordPrompt(null);
-          const est = estimateDesktopSize();
+          const est = estimateDesktopSize(true);
           await executePeerConnect(
             {
               target_device_id: target.deviceId,

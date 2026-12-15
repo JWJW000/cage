@@ -12,7 +12,9 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 pub const RELAY_TOKEN_KEYCHAIN_ACCOUNT: &str = "bastion-relay-token";
+pub const ACCOUNT_SESSION_KEYCHAIN_ACCOUNT: &str = "bastion-account-session";
 const PBKDF2_ITERATIONS: u32 = 100_000;
+const ACCOUNT_PBKDF2_ITERATIONS: u32 = 150_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustedPeer {
@@ -33,8 +35,17 @@ pub struct PeerIdentityFile {
     pub allow_approval: bool,
     /// PBKDF2-HMAC-SHA256 hash ("pbkdf2_sha256$<iters>$<salt_hex>$<dk_hex>") — never plaintext
     pub access_password_hash: Option<String>,
-    /// Optional self-hosted relay endpoint ("host:port", default port 21116)
+    /// Optional self-hosted relay endpoint ("host:port", default port 24433)
     pub relay_addr: Option<String>,
+    /// Logged-in self-hosted relay account username (normalized lowercase)
+    #[serde(default)]
+    pub account_username: Option<String>,
+    /// Public Ed25519 key of the client-derived zero-knowledge account trust key (never private)
+    #[serde(default)]
+    pub account_trust_pub_b64: Option<String>,
+    /// Ed25519 signature by the account trust key certifying this device belongs to `account_username`
+    #[serde(default)]
+    pub account_device_cert_b64: Option<String>,
     pub trusted_peers: Vec<TrustedPeer>,
 }
 
@@ -48,6 +59,9 @@ impl Default for PeerIdentityFile {
             allow_approval: true,
             access_password_hash: None,
             relay_addr: None,
+            account_username: None,
+            account_trust_pub_b64: None,
+            account_device_cert_b64: None,
             trusted_peers: Vec::new(),
         }
     }
@@ -191,6 +205,144 @@ pub fn verify_ed25519_sig(pubkey_b64: &str, message: &[u8], sig_b64: &str) -> Re
         .map_err(|_| BastionError::AuthFailed("设备身份签名校验失败".into()))
 }
 
+#[derive(Debug, Clone)]
+pub struct DerivedAccountCredentials {
+    pub username: String,
+    /// Domain-separated secret sent (encrypted) to the relay for login/register verification.
+    /// Completely independent of `trust_pub_b64`, which the relay never knows the private key for.
+    pub auth_secret_hex: String,
+    pub trust_pub_b64: String,
+    pub device_cert_b64: String,
+}
+
+pub fn normalize_account_username(raw: &str) -> Result<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if !(3..=48).contains(&norm.len()) {
+        return Err(BastionError::InvalidInput(
+            "账号长度需在 3 到 48 个字符之间".into(),
+        ));
+    }
+    if !norm
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    {
+        return Err(BastionError::InvalidInput(
+            "账号仅支持字母、数字及 . _ - @ 符号".into(),
+        ));
+    }
+    Ok(norm)
+}
+
+fn account_device_cert_payload(username: &str, device_id: &str, device_pubkey_b64: &str) -> String {
+    format!(
+        "bastion-account-device-v1|{}|{}|{}",
+        username.trim().to_ascii_lowercase(),
+        normalize_device_id(device_id),
+        device_pubkey_b64.trim()
+    )
+}
+
+/// Derives split client-side credentials from `(username, password)`:
+/// 1. `auth_secret_hex`: used strictly to authenticate against the self-hosted relay.
+/// 2. Zero-knowledge Ed25519 account trust keypair: transiently signs this device's public key
+///    into `device_cert_b64`, exports only the public key `trust_pub_b64`, and discards the seed.
+pub fn derive_account_credentials(
+    username: &str,
+    password: &str,
+    device_id: &str,
+    device_pubkey_b64: &str,
+) -> Result<DerivedAccountCredentials> {
+    let norm_user = normalize_account_username(username)?;
+    if norm_user.starts_with('@') {
+        return Err(BastionError::InvalidInput(
+            "以 @ 开头的账号保留给 GitHub 登录使用".into(),
+        ));
+    }
+    if password.len() < 6 {
+        return Err(BastionError::InvalidInput("账号密码至少 6 位".into()));
+    }
+    let iters = NonZeroU32::new(ACCOUNT_PBKDF2_ITERATIONS).expect("non-zero iterations");
+
+    let auth_salt = format!("bastion-account-auth-v1:{norm_user}");
+    let mut auth_secret = [0u8; 32];
+    pbkdf2::derive(
+        PBKDF2_HMAC_SHA256,
+        iters,
+        auth_salt.as_bytes(),
+        password.as_bytes(),
+        &mut auth_secret,
+    );
+
+    let trust_salt = format!("bastion-account-e2e-trust-v1:{norm_user}");
+    let mut trust_seed = [0u8; 32];
+    pbkdf2::derive(
+        PBKDF2_HMAC_SHA256,
+        iters,
+        trust_salt.as_bytes(),
+        password.as_bytes(),
+        &mut trust_seed,
+    );
+    let trust_kp = Ed25519KeyPair::from_seed_unchecked(&trust_seed)
+        .map_err(|_| BastionError::Desktop("派生账号端到端信任密钥失败".into()))?;
+    let trust_pub_b64 = base64::engine::general_purpose::STANDARD.encode(trust_kp.public_key().as_ref());
+    let cert_msg = account_device_cert_payload(&norm_user, device_id, device_pubkey_b64);
+    let cert_sig = trust_kp.sign(cert_msg.as_bytes());
+    let device_cert_b64 = base64::engine::general_purpose::STANDARD.encode(cert_sig.as_ref());
+
+    Ok(DerivedAccountCredentials {
+        username: norm_user,
+        auth_secret_hex: hex_encode(&auth_secret),
+        trust_pub_b64,
+        device_cert_b64,
+    })
+}
+
+pub fn verify_account_device_cert(
+    trust_pub_b64: &str,
+    username: &str,
+    device_id: &str,
+    device_pubkey_b64: &str,
+    cert_b64: &str,
+) -> bool {
+    let msg = account_device_cert_payload(username, device_id, device_pubkey_b64);
+    verify_ed25519_sig(trust_pub_b64, msg.as_bytes(), cert_b64).is_ok()
+}
+
+pub(crate) fn generate_account_trust_pkcs8_b64() -> Result<String> {
+    let rng = SystemRandom::new();
+    let doc = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| BastionError::Desktop("生成账号信任密钥失败".into()))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(doc.as_ref()))
+}
+
+pub(crate) fn sign_account_device_cert_with_pkcs8(
+    pkcs8_b64: &str,
+    username: &str,
+    device_id: &str,
+    device_pubkey_b64: &str,
+) -> Result<(String, String)> {
+    let pkcs8 = base64::engine::general_purpose::STANDARD
+        .decode(pkcs8_b64.trim())
+        .map_err(|_| BastionError::Desktop("读取账号信任密钥失败".into()))?;
+    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8)
+        .map_err(|_| BastionError::Desktop("解析账号信任密钥失败".into()))?;
+    let trust_pub_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
+    let msg = account_device_cert_payload(username, device_id, device_pubkey_b64);
+    let sig = kp.sign(msg.as_bytes());
+    let device_cert_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+    Ok((trust_pub_b64, device_cert_b64))
+}
+
+/// Computes an opaque 16-hex discovery tag from `account_trust_pub_b64` so devices logged into
+/// the same account recognize each other on LAN/Tailscale without leaking plaintext usernames.
+pub fn compute_account_tag(trust_pub_b64: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"bastion-account-tag-v1|");
+    h.update(trust_pub_b64.trim().as_bytes());
+    let digest = h.finalize();
+    hex_encode(&digest[..8])
+}
+
 impl PeerIdentityFile {
     pub fn keypair(&self) -> Result<Ed25519KeyPair> {
         let pkcs8 = base64::engine::general_purpose::STANDARD
@@ -246,6 +398,40 @@ impl PeerIdentityFile {
         let before = self.trusted_peers.len();
         self.trusted_peers.retain(|p| p.pubkey_b64 != pubkey_b64);
         self.trusted_peers.len() != before
+    }
+
+    pub fn account_tag(&self) -> Option<String> {
+        self.account_trust_pub_b64
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(compute_account_tag)
+    }
+
+    pub fn is_same_account_peer(
+        &self,
+        peer_username: Option<&str>,
+        peer_device_id: &str,
+        peer_pubkey_b64: &str,
+        peer_cert_b64: Option<&str>,
+    ) -> bool {
+        let (Some(my_user), Some(my_trust_pub), Some(p_user), Some(p_cert)) = (
+            self.account_username.as_deref(),
+            self.account_trust_pub_b64.as_deref(),
+            peer_username,
+            peer_cert_b64,
+        ) else {
+            return false;
+        };
+        if !my_user.eq_ignore_ascii_case(p_user.trim()) {
+            return false;
+        }
+        verify_account_device_cert(my_trust_pub, my_user, peer_device_id, peer_pubkey_b64, p_cert)
+    }
+
+    pub fn clear_account(&mut self) {
+        self.account_username = None;
+        self.account_trust_pub_b64 = None;
+        self.account_device_cert_b64 = None;
     }
 }
 
@@ -303,6 +489,9 @@ pub fn load_or_create_identity_at(path: &Path) -> Result<PeerIdentityFile> {
         allow_approval: true,
         access_password_hash: None,
         relay_addr: None,
+        account_username: None,
+        account_trust_pub_b64: None,
+        account_device_cert_b64: None,
         trusted_peers: Vec::new(),
     };
     save_identity_at(path, &id)?;

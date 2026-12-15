@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 pub(crate) const EMBEDDED_MACOS_AGENT_SWIFT: &str =
     include_str!("../../../../agents/bastion-stream-macos/main.swift");
-pub(crate) const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.2.0";
+pub(crate) const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.3.0";
 pub(crate) const REMOTE_APP_REL: &str = ".local/share/bastion/BastionStream.app";
 pub(crate) const REMOTE_BIN_REL: &str =
     ".local/share/bastion/BastionStream.app/Contents/MacOS/bastion-stream";
@@ -56,7 +56,7 @@ pub(crate) const AGENT_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.2.0</string>
+  <string>1.3.0</string>
   <key>LSUIElement</key>
   <true/>
 </dict>
@@ -82,19 +82,20 @@ async fn write_encrypted_frame<W: AsyncWrite + Unpin>(
     seq: &mut u64,
     plaintext: &[u8],
 ) -> Result<()> {
-    let mut in_out = plaintext.to_vec();
+    let mut packet = Vec::with_capacity(4 + plaintext.len() + AES_256_GCM.tag_len());
+    packet.extend_from_slice(&[0u8; 4]);
+    packet.extend_from_slice(plaintext);
     let nonce = make_nonce(DIR_CLIENT_TO_SERVER, *seq);
     *seq = seq.wrapping_add(1);
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+    let tag = key
+        .seal_in_place_separate_tag(nonce, Aad::empty(), &mut packet[4..])
         .map_err(|_| BastionError::Desktop("加密视频流控制帧失败".into()))?;
-    let body_len = u32::try_from(in_out.len())
+    packet.extend_from_slice(tag.as_ref());
+    let body_len = u32::try_from(packet.len() - 4)
         .map_err(|_| BastionError::Desktop("控制帧超出长度限制".into()))?;
+    packet[0..4].copy_from_slice(&body_len.to_be_bytes());
     writer
-        .write_all(&body_len.to_be_bytes())
-        .await
-        .map_err(|e| BastionError::Desktop(format!("写入串流帧头失败: {e}")))?;
-    writer
-        .write_all(&in_out)
+        .write_all(&packet)
         .await
         .map_err(|e| BastionError::Desktop(format!("写入串流帧数据失败: {e}")))?;
     Ok(())
@@ -146,6 +147,7 @@ pub(crate) fn format_stream_session_config(
     max_w: u16,
     max_h: u16,
     codec: Option<&str>,
+    show_cursor: bool,
 ) -> String {
     let fps = fps.clamp(15, 60);
     let bitrate = bitrate.clamp(500_000, 40_000_000);
@@ -155,7 +157,10 @@ pub(crate) fn format_stream_session_config(
         Some("HEVC") | Some("H265") => "HEVC",
         _ => "H264",
     };
-    format!("KEY={key_hex} FPS={fps} BITRATE={bitrate} WIDTH={w} HEIGHT={h} CODEC={codec_token}\n")
+    let cursor_flag = u8::from(show_cursor);
+    format!(
+        "KEY={key_hex} FPS={fps} BITRATE={bitrate} WIDTH={w} HEIGHT={h} CODEC={codec_token} CURSOR={cursor_flag}\n"
+    )
 }
 
 pub(crate) fn find_local_prebuilt_agent() -> Option<std::path::PathBuf> {
@@ -194,6 +199,17 @@ async fn ensure_remote_macos_agent(ssh: &ConnectedSshSession, hooks: &ConnectHoo
             "60fps 硬件视频流模式目前支持 macOS 主机，Windows/Linux 请使用 RDP 或 VNC".into(),
         ));
     }
+
+    let was_upgrade = !ver_out.trim().is_empty();
+    let was_cert_signed = if was_upgrade {
+        let cert_check_cmd = format!(
+            r#"codesign -dv "$HOME/{REMOTE_APP_REL}" 2>&1 | grep -qE '^Authority=(BastionStream Local Signer|Developer ID Application:)' && echo 1 || echo 0"#
+        );
+        let (_, cert_out, _) = ssh.exec_command(&cert_check_cmd, 6).await.unwrap_or_default();
+        cert_out.trim() == "1"
+    } else {
+        false
+    };
 
     let prep_cmd = format!(
         r#"mkdir -p "$HOME/{REMOTE_APP_REL}/Contents/MacOS" "$HOME/.local/share/bastion""#
@@ -265,16 +281,23 @@ async fn ensure_remote_macos_agent(ssh: &ConnectedSshSession, hooks: &ConnectHoo
         }
     }
 
-    let was_upgrade = !ver_out.trim().is_empty();
-    let sign_cmd = if was_upgrade {
-        format!(
-            r#"chmod 755 "{remote_bin_path}" && codesign -s - -f "$HOME/{REMOTE_APP_REL}" >/dev/null 2>&1 || true; tccutil reset ScreenCapture dev.bastionapp.stream >/dev/null 2>&1 || true; tccutil reset Accessibility dev.bastionapp.stream >/dev/null 2>&1 || true"#
-        )
-    } else {
-        format!(
-            r#"chmod 755 "{remote_bin_path}" && codesign -s - -f "$HOME/{REMOTE_APP_REL}" >/dev/null 2>&1 || true"#
-        )
-    };
+    let sign_cmd = format!(
+        r#"chmod 755 "{remote_bin_path}"
+SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Developer ID Application:/ {{print $2; exit}}')
+if [ -z "$SIGN_ID" ]; then SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk '/"BastionStream Local Signer"/ {{print $2; exit}}'); fi
+USED_STABLE=0
+if [ -n "$SIGN_ID" ] && codesign -s "$SIGN_ID" -f "$HOME/{REMOTE_APP_REL}" >/dev/null 2>&1; then
+  USED_STABLE=1
+else
+  codesign -s - -f "$HOME/{REMOTE_APP_REL}" >/dev/null 2>&1 || true
+fi
+if [ "{was_upgrade_flag}" = "1" ] && ( [ "{was_cert_flag}" != "1" ] || [ "$USED_STABLE" != "1" ] ); then
+  tccutil reset ScreenCapture dev.bastionapp.stream >/dev/null 2>&1 || true
+  tccutil reset Accessibility dev.bastionapp.stream >/dev/null 2>&1 || true
+fi"#,
+        was_upgrade_flag = if was_upgrade { "1" } else { "0" },
+        was_cert_flag = if was_cert_signed { "1" } else { "0" },
+    );
     let _ = ssh.exec_command(&sign_cmd, 15).await;
 
     let (_, verify_out, _) = ssh.exec_command(&check_cmd, 6).await?;
@@ -442,6 +465,7 @@ esac
         max_w,
         max_h,
         req.codec.as_deref(),
+        false,
     );
     ctrl_channel
         .data(cfg_line.as_bytes())
@@ -833,11 +857,21 @@ mod tests {
         a.write_all(&tampered).await.unwrap();
         assert!(read_encrypted_frame(&mut b, &rx_key, &mut rx_seq).await.is_err());
 
-        // Client->server write_encrypted_frame produces valid length-prefixed ciphertext+tag
+        // Client->server write_encrypted_frame produces valid single-packet length-prefixed ciphertext+tag
         write_encrypted_frame(&mut a, &tx_key, &mut tx_seq, &[TAG_HELLO])
             .await
             .unwrap();
         assert_eq!(tx_seq, 1);
+        let mut len_buf = [0u8; 4];
+        b.read_exact(&mut len_buf).await.unwrap();
+        let c2s_len = u32::from_be_bytes(len_buf) as usize;
+        assert_eq!(c2s_len, 1 + AES_256_GCM.tag_len());
+        let mut c2s_body = vec![0u8; c2s_len];
+        b.read_exact(&mut c2s_body).await.unwrap();
+        let opened = rx_key
+            .open_in_place(make_nonce(DIR_CLIENT_TO_SERVER, 0), Aad::empty(), &mut c2s_body)
+            .unwrap();
+        assert_eq!(opened, &[TAG_HELLO]);
     }
 
     #[test]
@@ -867,16 +901,16 @@ mod tests {
     #[test]
     fn formats_stream_session_config_with_key_value_tokens() {
         let key_hex = "a".repeat(64);
-        let line = format_stream_session_config(&key_hex, 60, 12_000_000, 1920, 1080, None);
+        let line = format_stream_session_config(&key_hex, 60, 12_000_000, 1920, 1080, None, false);
         assert_eq!(
             line,
-            format!("KEY={key_hex} FPS=60 BITRATE=12000000 WIDTH=1920 HEIGHT=1080 CODEC=H264\n")
+            format!("KEY={key_hex} FPS=60 BITRATE=12000000 WIDTH=1920 HEIGHT=1080 CODEC=H264 CURSOR=0\n")
         );
         let hevc_line =
-            format_stream_session_config(&key_hex, 60, 12_000_000, 1920, 1080, Some("hevc"));
+            format_stream_session_config(&key_hex, 60, 12_000_000, 1920, 1080, Some("hevc"), true);
         assert_eq!(
             hevc_line,
-            format!("KEY={key_hex} FPS=60 BITRATE=12000000 WIDTH=1920 HEIGHT=1080 CODEC=HEVC\n")
+            format!("KEY={key_hex} FPS=60 BITRATE=12000000 WIDTH=1920 HEIGHT=1080 CODEC=HEVC CURSOR=1\n")
         );
     }
 

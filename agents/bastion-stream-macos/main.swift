@@ -10,7 +10,7 @@ import IOKit.pwr_mgt
 import ScreenCaptureKit
 import VideoToolbox
 
-let AGENT_VERSION = "1.2.0"
+let AGENT_VERSION = "1.3.0"
 
 // Wire frame tags (encrypted inside AES-256-GCM envelopes)
 let TAG_HELLO: UInt8 = 0x00
@@ -613,6 +613,10 @@ final class VideoEncoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 30.0))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        if #available(macOS 12.0, *) {
+            // Bound worst-case quantization so fine code/UI text never smears into macroblock blur
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: 36))
+        }
         VideoEncoder.applyBitrate(session: s, bitrate: bitrate, lowLatencyRC: usedLowLatencyRC)
         VTCompressionSessionPrepareToEncodeFrames(s)
         self.session = s
@@ -725,7 +729,9 @@ final class VideoEncoder: @unchecked Sendable {
 
         // Briefly lift the bitrate floor during static post-stop settle frames to sharpen text cleanly
         if isSettle && !appliedSettleBitrate {
-            let settleTarget = min(maxBitrate, max(currentBitrate, 3_500_000))
+            let pixels = Int(width) * Int(height)
+            let floorTarget = pixels > 1920 * 1080 ? 8_000_000 : 6_000_000
+            let settleTarget = min(maxBitrate, max(currentBitrate, floorTarget))
             if settleTarget > currentBitrate {
                 VideoEncoder.applyBitrate(session: s, bitrate: settleTarget, lowLatencyRC: isLowLatencyRateControl)
                 appliedSettleBitrate = true
@@ -835,7 +841,7 @@ final class VideoEncoder: @unchecked Sendable {
 }
 
 final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    private static let settleDelaysMs = [65, 150, 300]
+    private static let settleDelaysMs = [50, 130, 260]
     private let encoder: VideoEncoder
     private let queue: DispatchQueue
     private let onError: (String) -> Void
@@ -934,13 +940,14 @@ final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
 // MARK: - Main Session Orchestrator
 
-func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bitrate: Int, maxW: Int, maxH: Int, codec: StreamVideoCodec)? {
+func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bitrate: Int, maxW: Int, maxH: Int, codec: StreamVideoCodec, showCursor: Bool)? {
     var keyHex = ""
     var fps = 60
     var bitrate = 14_000_000
     var maxW = 1920
     var maxH = 1080
     var codec: StreamVideoCodec = .h264
+    var showCursor = false
     for token in line.split(whereSeparator: { $0.isWhitespace }) {
         let parts = token.split(separator: "=", maxSplits: 1)
         guard parts.count == 2 else { continue }
@@ -959,11 +966,13 @@ func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bit
             } else {
                 codec = .h264
             }
+        case "CURSOR":
+            showCursor = (v == "1" || v.lowercased() == "true")
         default: break
         }
     }
     guard let key = parseHexKey(keyHex) else { return nil }
-    return (key, fps, bitrate, maxW, maxH, codec)
+    return (key, fps, bitrate, maxW, maxH, codec, showCursor)
 }
 
 func emitReady(_ msg: String, readyFilePath: String?) {
@@ -1151,7 +1160,7 @@ struct BastionStreamMain {
         streamCfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         streamCfg.colorSpaceName = CGColorSpace.sRGB
         streamCfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-        streamCfg.showsCursor = true
+        streamCfg.showsCursor = cfg.showCursor
         streamCfg.queueDepth = 3
 
         let captureQueue = DispatchQueue(label: "dev.bastionapp.stream.capture", qos: .userInteractive)

@@ -496,9 +496,35 @@ class TestBastionDesktopUi(unittest.TestCase):
             self.assertEqual(bad_peer_copy, [], f"Found parenthetical UI copy in peer settings: {bad_peer_copy}")
             page.get_by_test_id("peer-relay-addr-input").fill("relay.example.local:24433")
             page.get_by_test_id("peer-relay-token-input").fill("demo-token")
+            page.get_by_test_id("peer-setup-signer-btn").click()
+            self.assertIn("已启用", page.get_by_test_id("peer-setup-signer-btn").inner_text())
             page.get_by_test_id("peer-settings-save-btn").click()
             page.get_by_test_id("peer-settings-modal").wait_for(state="detached", timeout=3000)
+
+            # 5b. GitHub Device Flow Login -> Same-Account badge -> Logout
+            page.get_by_test_id("peer-account-btn").click()
+            page.get_by_test_id("peer-account-modal").wait_for(state="visible", timeout=3000)
+            bad_acct_copy = page.evaluate("""() => {
+                const els = Array.from(document.querySelectorAll('button, label, h1, h2, h3, .ui-dialog-title'));
+                return els
+                  .map(e => (e.textContent || '').trim())
+                  .filter(t => /[（(][^）)]{2,}[）)]/.test(t));
+            }""")
+            self.assertEqual(bad_acct_copy, [], f"Found parenthetical UI copy in account modal: {bad_acct_copy}")
+            page.get_by_test_id("peer-account-submit-btn").click()
+            page.get_by_test_id("peer-github-user-code").wait_for(state="visible", timeout=3000)
+            self.assertEqual(page.get_by_test_id("peer-github-user-code").inner_text().strip(), "BSTN-2026")
+            page.get_by_test_id("peer-account-modal").wait_for(state="detached", timeout=5000)
+            self.assertIn("@jwjw000", page.get_by_test_id("sidebar-account-btn").inner_text())
+            self.assertIn("同账号", page.get_by_test_id("peer-row-739204815").inner_text())
             self._snap(page, "10_peer_devices_dark")
+
+            # Logout flow
+            page.get_by_test_id("sidebar-account-btn").click()
+            page.get_by_test_id("peer-account-modal").wait_for(state="visible", timeout=3000)
+            page.get_by_test_id("peer-account-logout-btn").click()
+            page.get_by_test_id("peer-account-modal").wait_for(state="detached", timeout=3000)
+            self.assertIn("登录账号", page.get_by_test_id("sidebar-account-btn").inner_text())
 
             # Connect to discovered peer Mac mini
             page.get_by_test_id("peer-connect-btn-739204815").click()

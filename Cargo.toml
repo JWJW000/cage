@@ -54,6 +54,7 @@ ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
 vnc-rs = "0.6"
 picky = "=7.0.0-rc.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }
 
 [profile.dev.package."*"]
 opt-level = 3

@@ -149,10 +149,19 @@ enum Commands {
         /// TCP listen address (default 0.0.0.0:24433)
         #[arg(long, default_value = "0.0.0.0:24433")]
         listen: String,
-        /// Shared access token (or set BASTION_RELAY_TOKEN env var)
+        /// Shared access token & account registration invite code (or set BASTION_RELAY_TOKEN env var)
         #[arg(long)]
         token: Option<String>,
-        /// Allow unauthenticated relay access (for isolated local testing only)
+        /// Persistent data directory for self-hosted relay accounts (default ~/.local/share/bastion-relay)
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// GitHub OAuth App Client ID for Device Flow login (or BASTION_GITHUB_CLIENT_ID env var)
+        #[arg(long)]
+        github_client_id: Option<String>,
+        /// Comma-separated GitHub usernames allowed to sign in without an invite code (or BASTION_GITHUB_ALLOW)
+        #[arg(long)]
+        github_allow: Option<String>,
+        /// Allow unauthenticated relay access and open account registration (for isolated local testing only)
         #[arg(long)]
         allow_open: bool,
     },
@@ -282,8 +291,11 @@ async fn run(cli: Cli) -> Result<i32> {
         Commands::Relay {
             listen,
             token,
+            data_dir,
+            github_client_id,
+            github_allow,
             allow_open,
-        } => cmd_relay(&listen, token, allow_open).await,
+        } => cmd_relay(&listen, token, data_dir, github_client_id, github_allow, allow_open).await,
     }
 }
 
@@ -958,7 +970,14 @@ fn parse_dynamic_spec(raw: &str) -> Result<TunnelSpec> {
     })
 }
 
-async fn cmd_relay(listen: &str, token: Option<String>, allow_open: bool) -> Result<i32> {
+async fn cmd_relay(
+    listen: &str,
+    token: Option<String>,
+    data_dir: Option<PathBuf>,
+    github_client_id: Option<String>,
+    github_allow: Option<String>,
+    allow_open: bool,
+) -> Result<i32> {
     let resolved_token = token
         .or_else(|| std::env::var("BASTION_RELAY_TOKEN").ok())
         .map(|s| s.trim().to_string())
@@ -970,18 +989,63 @@ async fn cmd_relay(listen: &str, token: Option<String>, allow_open: bool) -> Res
         ));
     }
 
+    let resolved_data_dir = data_dir
+        .or_else(|| {
+            std::env::var("BASTION_RELAY_DATA_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local/share/bastion-relay")));
+
+    let resolved_gh_id = github_client_id
+        .or_else(|| std::env::var("BASTION_GITHUB_CLIENT_ID").ok())
+        .unwrap_or_else(|| bastion_core::peer::DEFAULT_GITHUB_CLIENT_ID.to_string());
+    let resolved_gh_id = resolved_gh_id.trim().to_string();
+
+    let resolved_gh_allow: Vec<String> = github_allow
+        .or_else(|| std::env::var("BASTION_GITHUB_ALLOW").ok())
+        .unwrap_or_default()
+        .split([',', ' ', '\n'])
+        .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let cfg = bastion_core::peer::RelayServerConfig {
+        relay_token: resolved_token,
+        data_dir: resolved_data_dir.clone(),
+        github_client_id: if resolved_gh_id.is_empty() {
+            None
+        } else {
+            Some(resolved_gh_id)
+        },
+        github_allowlist: resolved_gh_allow.clone(),
+        ..Default::default()
+    };
+
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let listen_owned = listen.to_string();
     let server = tokio::spawn(async move {
-        bastion_core::peer::run_relay_server(&listen_owned, resolved_token, Some(ready_tx)).await
+        bastion_core::peer::run_relay_server_with_config(&listen_owned, cfg, Some(ready_tx)).await
     });
 
     match ready_rx.await {
         Ok(addr) => {
+            let allow_note = if resolved_gh_allow.is_empty() {
+                "invite-gated".to_string()
+            } else {
+                format!("allow={}", resolved_gh_allow.join(","))
+            };
             println!(
-                "{} Bastion Relay listening on {} (zero-trust E2E bridge)",
+                "{} Bastion Relay listening on {} (E2E bridge + accounts + GitHub OAuth {}, data={})",
                 "ready:".green().bold(),
-                addr
+                addr,
+                allow_note,
+                resolved_data_dir
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "memory".into())
             );
         }
         Err(_) => {

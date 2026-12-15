@@ -131,8 +131,6 @@ export function RemoteDesktopPane({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
-  const pendingVideoFrameRef = useRef<VideoFrame | null>(null);
-  const paintRafRef = useRef<number | null>(null);
   const lastKeyframeReqAtRef = useRef<number>(0);
   const hasFrameRef = useRef<boolean>(false);
   const needsKeyFrameRef = useRef<boolean>(true);
@@ -146,7 +144,8 @@ export function RemoteDesktopPane({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
-  const moveRafRef = useRef<number | null>(null);
+  const moveTimerRef = useRef<number | null>(null);
+  const lastMoveSentAtRef = useRef<number>(0);
   const resizeTimerRef = useRef<number | null>(null);
   const lastRequestedResizeRef = useRef<{ width: number; height: number } | null>(null);
 
@@ -178,30 +177,29 @@ export function RemoteDesktopPane({
     void desktopSendInput(sessionId, { type: "refresh" }).catch(() => {});
   }, [sessionId]);
 
-  const flushPendingVideoFrame = useCallback(() => {
-    paintRafRef.current = null;
-    const frame = pendingVideoFrameRef.current;
-    pendingVideoFrameRef.current = null;
-    if (!frame) return;
-    try {
-      const targetCanvas = canvasRef.current;
-      const targetCtx = ensureContext();
-      if (targetCanvas && targetCtx) {
-        const fw = frame.displayWidth || frame.codedWidth || targetCanvas.width;
-        const fh = frame.displayHeight || frame.codedHeight || targetCanvas.height;
-        if (fw > 0 && fh > 0 && (targetCanvas.width !== fw || targetCanvas.height !== fh)) {
-          targetCanvas.width = fw;
-          targetCanvas.height = fh;
-          sizeRef.current = { width: fw, height: fh };
-          onResolutionChangeRef.current?.(fw, fh);
+  const drawVideoFrameNow = useCallback(
+    (frame: VideoFrame) => {
+      try {
+        const targetCanvas = canvasRef.current;
+        const targetCtx = ensureContext();
+        if (targetCanvas && targetCtx) {
+          const fw = frame.displayWidth || frame.codedWidth || targetCanvas.width;
+          const fh = frame.displayHeight || frame.codedHeight || targetCanvas.height;
+          if (fw > 0 && fh > 0 && (targetCanvas.width !== fw || targetCanvas.height !== fh)) {
+            targetCanvas.width = fw;
+            targetCanvas.height = fh;
+            sizeRef.current = { width: fw, height: fh };
+            onResolutionChangeRef.current?.(fw, fh);
+          }
+          targetCtx.drawImage(frame, 0, 0, targetCanvas.width, targetCanvas.height);
+          markHasFrame();
         }
-        targetCtx.drawImage(frame, 0, 0, targetCanvas.width, targetCanvas.height);
-        markHasFrame();
+      } finally {
+        frame.close();
       }
-    } finally {
-      frame.close();
-    }
-  }, [ensureContext, markHasFrame]);
+    },
+    [ensureContext, markHasFrame],
+  );
 
   const pushFrame = useCallback(
     (bytes: Uint8Array) => {
@@ -330,13 +328,7 @@ export function RemoteDesktopPane({
         }
         const decoder = new VideoDecoder({
           output: (frame) => {
-            if (pendingVideoFrameRef.current) {
-              pendingVideoFrameRef.current.close();
-            }
-            pendingVideoFrameRef.current = frame;
-            if (paintRafRef.current === null) {
-              paintRafRef.current = requestAnimationFrame(flushPendingVideoFrame);
-            }
+            drawVideoFrameNow(frame);
           },
           error: () => {
             decoderRef.current = null;
@@ -406,7 +398,7 @@ export function RemoteDesktopPane({
         setStatusNotice(text || null);
       }
     },
-    [ensureContext, flushPendingVideoFrame, requestKeyframeDebounced],
+    [drawVideoFrameNow, ensureContext, requestKeyframeDebounced],
   );
 
   const pasteClipboardText = useCallback(async () => {
@@ -463,8 +455,11 @@ export function RemoteDesktopPane({
     const scheduleResize = () => {
       const rect = viewport.getBoundingClientRect();
       if (rect.width < 320 || rect.height < 240) return;
-      const targetW = Math.max(640, Math.min(3840, Math.floor(rect.width) & ~1));
-      const targetH = Math.max(480, Math.min(2160, Math.floor(rect.height) & ~1));
+      const scale = isStream ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+      const maxW = isStream ? 2560 : 3840;
+      const maxH = isStream ? 1600 : 2160;
+      const targetW = Math.max(640, Math.min(maxW, Math.round(rect.width * scale) & ~1));
+      const targetH = Math.max(480, Math.min(maxH, Math.round(rect.height * scale) & ~1));
       const cur = sizeRef.current;
       const last = lastRequestedResizeRef.current ?? cur;
       if (Math.abs(targetW - last.width) < 24 && Math.abs(targetH - last.height) < 24) return;
@@ -488,15 +483,13 @@ export function RemoteDesktopPane({
         resizeTimerRef.current = null;
       }
     };
-  }, [exited, scaleMode, sessionId, visible]);
+  }, [exited, isStream, scaleMode, sessionId, visible]);
 
   useEffect(() => {
     return () => {
-      if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
-      if (paintRafRef.current !== null) cancelAnimationFrame(paintRafRef.current);
-      if (pendingVideoFrameRef.current) {
-        pendingVideoFrameRef.current.close();
-        pendingVideoFrameRef.current = null;
+      if (moveTimerRef.current !== null) {
+        window.clearTimeout(moveTimerRef.current);
+        moveTimerRef.current = null;
       }
       if (decoderRef.current && decoderRef.current.state !== "closed") {
         try {
@@ -522,19 +515,44 @@ export function RemoteDesktopPane({
     };
   }, []);
 
-  const flushPointerMove = useCallback(() => {
-    moveRafRef.current = null;
+  const cancelPendingPointerMove = useCallback(() => {
+    pendingMoveRef.current = null;
+    if (moveTimerRef.current !== null) {
+      window.clearTimeout(moveTimerRef.current);
+      moveTimerRef.current = null;
+    }
+  }, []);
+
+  const sendPointerMoveNow = useCallback(
+    (pt: { x: number; y: number }) => {
+      lastMoveSentAtRef.current = performance.now();
+      void desktopSendInput(sessionId, { type: "mouse_move", x: pt.x, y: pt.y }).catch(() => {});
+    },
+    [sessionId],
+  );
+
+  const flushPendingPointerMove = useCallback(() => {
+    moveTimerRef.current = null;
     const pt = pendingMoveRef.current;
     pendingMoveRef.current = null;
     if (!pt || viewOnly || exited) return;
-    void desktopSendInput(sessionId, { type: "mouse_move", x: pt.x, y: pt.y }).catch(() => {});
-  }, [exited, sessionId, viewOnly]);
+    sendPointerMoveNow(pt);
+  }, [exited, sendPointerMoveNow, viewOnly]);
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (viewOnly || exited) return;
-    pendingMoveRef.current = toRemoteCoords(e.clientX, e.clientY);
-    if (moveRafRef.current === null) {
-      moveRafRef.current = requestAnimationFrame(flushPointerMove);
+    const pt = toRemoteCoords(e.clientX, e.clientY);
+    const now = performance.now();
+    const elapsed = now - lastMoveSentAtRef.current;
+    if (elapsed >= 8 && moveTimerRef.current === null) {
+      pendingMoveRef.current = null;
+      sendPointerMoveNow(pt);
+      return;
+    }
+    pendingMoveRef.current = pt;
+    if (moveTimerRef.current === null) {
+      const delay = Math.max(1, Math.ceil(8 - elapsed));
+      moveTimerRef.current = window.setTimeout(flushPendingPointerMove, delay);
     }
   };
 
@@ -543,6 +561,7 @@ export function RemoteDesktopPane({
     onFocus?.();
     if (viewOnly || exited) return;
     e.preventDefault();
+    cancelPendingPointerMove();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -561,6 +580,7 @@ export function RemoteDesktopPane({
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (viewOnly || exited) return;
     e.preventDefault();
+    cancelPendingPointerMove();
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);

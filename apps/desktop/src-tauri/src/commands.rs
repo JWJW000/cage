@@ -3,8 +3,8 @@ use base64::Engine as _;
 use bastion_core::desktop::{DesktopConnectRequest, DesktopFrameSender, DesktopInputEvent};
 use bastion_core::keychain;
 use bastion_core::peer::{
-    DiscoveredPeer, LocalStreamPermissions, PeerConnectRequest, PeerHostConfigUpdate,
-    PeerRuntimeStatus,
+    DiscoveredPeer, GithubDeviceStartResult, LocalStreamPermissions, PeerConnectRequest,
+    PeerGithubPollResponse, PeerHostConfigUpdate, PeerRuntimeStatus,
 };
 use bastion_core::ssh::sftp::{self, SftpDirListing, SftpEntry};
 use bastion_core::ssh::telemetry::{self, ServerTelemetry};
@@ -621,6 +621,74 @@ pub async fn request_local_stream_permissions() -> Result<LocalStreamPermissions
     tokio::task::spawn_blocking(bastion_core::peer::request_local_stream_permissions)
         .await
         .map_err(|e| err_to_ipc(BastionError::Desktop(e.to_string())))
+}
+
+#[tauri::command]
+pub async fn setup_local_stream_signer() -> Result<LocalStreamPermissions, String> {
+    tokio::task::spawn_blocking(bastion_core::peer::setup_local_macos_signer)
+        .await
+        .map_err(|e| err_to_ipc(BastionError::Desktop(e.to_string())))?
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn peer_account_register(
+    relay_addr: String,
+    username: String,
+    password: String,
+    invite_code: String,
+    state: State<'_, AppState>,
+) -> Result<PeerRuntimeStatus, String> {
+    state
+        .peer
+        .register_account(relay_addr, username, password, invite_code)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn peer_account_login(
+    relay_addr: String,
+    username: String,
+    password: String,
+    state: State<'_, AppState>,
+) -> Result<PeerRuntimeStatus, String> {
+    state
+        .peer
+        .login_account(relay_addr, username, password)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn peer_account_logout(state: State<'_, AppState>) -> Result<PeerRuntimeStatus, String> {
+    state.peer.logout_account().await.map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn peer_github_device_start(
+    relay_addr: String,
+    invite_code: String,
+    state: State<'_, AppState>,
+) -> Result<GithubDeviceStartResult, String> {
+    state
+        .peer
+        .github_device_start(relay_addr, invite_code)
+        .await
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
+pub async fn peer_github_device_poll(
+    relay_addr: String,
+    flow_id: String,
+    state: State<'_, AppState>,
+) -> Result<PeerGithubPollResponse, String> {
+    state
+        .peer
+        .github_device_poll(relay_addr, flow_id)
+        .await
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]

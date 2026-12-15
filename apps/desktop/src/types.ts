@@ -306,6 +306,8 @@ export interface LocalStreamPermissions {
   accessibility: boolean;
   agent_ready: boolean;
   supported: boolean;
+  stable_signer?: boolean;
+  signer_name?: string | null;
 }
 
 export interface TrustedPeer {
@@ -333,6 +335,7 @@ export interface PeerRuntimeStatus {
   allow_approval: boolean;
   has_access_password: boolean;
   relay_addr?: string | null;
+  account_username?: string | null;
   has_relay_token: boolean;
   relay_connected: boolean;
   relay_error?: string | null;
@@ -366,6 +369,8 @@ export interface DiscoveredPeer {
   has_password: boolean;
   allow_approval: boolean;
   is_trusted: boolean;
+  same_account?: boolean;
+  account_tag?: string | null;
   last_seen_ms: number;
 }
 
@@ -390,3 +395,15 @@ export interface IncomingApprovalEvent {
   verification_code: string;
   transport: string;
 }
+
+export interface GithubDeviceStartResult {
+  flow_id: string;
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+}
+
+export type PeerGithubPollResponse =
+  | { state: "pending"; interval: number }
+  | { state: "completed"; status: PeerRuntimeStatus };

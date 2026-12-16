@@ -45,6 +45,61 @@ const MAX_DIRTY_RECTS: usize = 16;
 const DIRTY_MERGE_PAD: u16 = 8;
 const DIRTY_MAX_WASTE_PIXELS: u64 = 4096;
 const DEACTIVATE_ALL_TIMEOUT: Duration = Duration::from_secs(15);
+const CLIPBOARD_PASTE_WAIT_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Computes a DPR-aware MS-RDPBCGR `desktopScaleFactor` (100/125/150/200) from requested
+/// desktop dimensions so HiDPI/Retina monitors render crisp Windows UI instead of tiny 100%.
+pub(crate) fn compute_rdp_desktop_scale_factor(width: u16, height: u16) -> u32 {
+    if width >= 3200 || height >= 1800 {
+        200
+    } else if width >= 2560 || height >= 1440 {
+        150
+    } else if width >= 2048 || height >= 1280 {
+        125
+    } else {
+        100
+    }
+}
+
+/// Tracks a pending WAN clipboard paste (`Ctrl+V`) waiting for remote `RequestFormatData`
+/// completion so paste does not fire prematurely before `FormatList` + `FormatDataResponse`
+/// settle over high-RTT WAN links (with a bounded 600ms fallback for delayed-rendering hosts).
+#[derive(Debug, Default)]
+struct PendingClipboardPaste {
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl PendingClipboardPaste {
+    fn arm(&mut self, now: tokio::time::Instant) {
+        self.deadline = Some(now + CLIPBOARD_PASTE_WAIT_TIMEOUT);
+    }
+
+    fn is_armed(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline
+    }
+
+    fn on_format_data_served(&mut self) -> bool {
+        self.deadline.take().is_some()
+    }
+
+    fn on_timeout(&mut self, now: tokio::time::Instant) -> bool {
+        if let Some(dl) = self.deadline {
+            if now >= dl {
+                self.deadline = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+    }
+}
 
 #[derive(Debug)]
 enum CliprdrEvent {
@@ -375,7 +430,7 @@ fn build_rdp_config(req: &DesktopConnectRequest) -> connector::Config {
             width: req.width,
             height: req.height,
         },
-        desktop_scale_factor: 100,
+        desktop_scale_factor: compute_rdp_desktop_scale_factor(req.width, req.height),
         bitmap: Some(BitmapConfig {
             lossy_compression: true,
             color_depth: 32,
@@ -647,6 +702,7 @@ pub async fn connect_and_spawn(
         let mut reason = "远程桌面连接已关闭".to_string();
         let mut cliprdr_ready = false;
         let mut local_clipboard = String::new();
+        let mut pending_paste = PendingClipboardPaste::default();
         let mut pending_dirty = DirtyRectTracker::default();
         let mut last_frame_flush = Instant::now() - RDP_FRAME_PACING;
         let mut frame_ticker = tokio::time::interval(RDP_FRAME_PACING);
@@ -706,14 +762,17 @@ pub async fn connect_and_spawn(
                                 }
                             }
                             CliprdrEvent::RequestFormatData(fmt) => {
-                                let resp = if fmt == ClipboardFormatId::CF_UNICODETEXT && !local_clipboard.is_empty() {
-                                    OwnedFormatDataResponse::new_data(encode_utf16le_clipboard(&local_clipboard))
+                                let (resp, served_text) = if fmt == ClipboardFormatId::CF_UNICODETEXT && !local_clipboard.is_empty() {
+                                    (
+                                        OwnedFormatDataResponse::new_data(encode_utf16le_clipboard(&local_clipboard)),
+                                        true,
+                                    )
                                 } else if fmt == ClipboardFormatId::CF_TEXT && !local_clipboard.is_empty() {
                                     let mut bytes = local_clipboard.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
                                     bytes.push(0);
-                                    OwnedFormatDataResponse::new_data(bytes)
+                                    (OwnedFormatDataResponse::new_data(bytes), true)
                                 } else {
-                                    OwnedFormatDataResponse::new_error()
+                                    (OwnedFormatDataResponse::new_error(), false)
                                 };
                                 if let Some(msgs) = active_stage
                                     .get_svc_processor::<CliprdrClient>()
@@ -725,6 +784,19 @@ pub async fn connect_and_spawn(
                                             break 'session;
                                         }
                                     }
+                                }
+                                if served_text && pending_paste.on_format_data_served()
+                                    && !send_rdp_ctrl_v(
+                                        &mut input_db,
+                                        &mut active_stage,
+                                        &mut image,
+                                        &mut tls_framed,
+                                        &mut pending_dirty,
+                                    )
+                                    .await
+                                {
+                                    reason = "发送 RDP 粘贴快捷键失败".into();
+                                    break 'session;
                                 }
                             }
                             CliprdrEvent::RemoteText(text) => {
@@ -786,9 +858,15 @@ pub async fn connect_and_spawn(
                                 break 'session;
                             }
                             DesktopInputEvent::Resize { width, height } => {
-                                let w = u32::from((width.clamp(640, 3840) / 2) * 2);
-                                let h = u32::from((height.clamp(480, 2160) / 2) * 2);
-                                if let Some(Ok(frame)) = active_stage.encode_resize(w, h, None, None) {
+                                let clamped_w = (width.clamp(640, 3840) / 2) * 2;
+                                let clamped_h = (height.clamp(480, 2160) / 2) * 2;
+                                let scale = compute_rdp_desktop_scale_factor(clamped_w, clamped_h);
+                                if let Some(Ok(frame)) = active_stage.encode_resize(
+                                    u32::from(clamped_w),
+                                    u32::from(clamped_h),
+                                    Some(scale),
+                                    None,
+                                ) {
                                     if tls_framed.write_all(&frame).await.is_err() {
                                         reason = "写入 RDP 调整尺寸请求失败".into();
                                         break 'session;
@@ -827,29 +905,9 @@ pub async fn connect_and_spawn(
                                             }
                                         }
                                     }
-                                    // Trigger native Ctrl+V immediately after advertising clipboard format
-                                    if let (Some(ctrl), Some(v)) = (
-                                        dom_code_to_scancode("ControlLeft"),
-                                        dom_code_to_scancode("KeyV"),
-                                    ) {
-                                        let fastpath = input_db.apply(vec![
-                                            Operation::KeyPressed(ctrl),
-                                            Operation::KeyPressed(v),
-                                            Operation::KeyReleased(v),
-                                            Operation::KeyReleased(ctrl),
-                                        ]);
-                                        if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &fastpath) {
-                                            if !handle_active_outputs(
-                                                outputs,
-                                                &mut tls_framed,
-                                                &mut pending_dirty,
-                                            )
-                                            .await
-                                            {
-                                                break 'session;
-                                            }
-                                        }
-                                    }
+                                    // Wait for remote RequestFormatData completion (bounded ~600ms)
+                                    // before firing Ctrl+V so WAN RTT > 10ms never pastes stale data.
+                                    pending_paste.arm(tokio::time::Instant::now());
                                 } else {
                                     // Fallback: type clipboard text as RDP Unicode events when CLIPRDR is inactive
                                     let mut ops = Vec::with_capacity(capped.chars().count().min(2048) * 2);
@@ -889,6 +947,25 @@ pub async fn connect_and_spawn(
                                 }
                             }
                         }
+                    }
+                }
+                _ = async {
+                    if let Some(dl) = pending_paste.deadline() {
+                        tokio::time::sleep_until(dl).await;
+                    }
+                }, if pending_paste.is_armed() => {
+                    if pending_paste.on_timeout(tokio::time::Instant::now())
+                        && !send_rdp_ctrl_v(
+                            &mut input_db,
+                            &mut active_stage,
+                            &mut image,
+                            &mut tls_framed,
+                            &mut pending_dirty,
+                        )
+                        .await
+                    {
+                        reason = "发送 RDP 粘贴快捷键失败".into();
+                        break 'session;
                     }
                 }
                 _ = frame_ticker.tick(), if !pending_dirty.is_empty() => {
@@ -934,6 +1011,7 @@ pub async fn connect_and_spawn(
                             }
                             ActiveStageOutput::DeactivateAll(mut cas) => {
                                 pending_dirty.clear();
+                                pending_paste.clear();
                                 // Handle Windows / xrdp resolution change & reactivation sequence
                                 // with a 15s hard deadline and cancellation support on `input_rx`.
                                 let mut buf = WriteBuf::new();
@@ -1030,6 +1108,33 @@ pub async fn connect_and_spawn(
     });
 
     Ok((desktop_w, desktop_h, task.abort_handle()))
+}
+
+async fn send_rdp_ctrl_v<S>(
+    input_db: &mut InputDatabase,
+    active_stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    framed: &mut TokioFramed<S>,
+    pending_dirty: &mut DirtyRectTracker,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync,
+{
+    if let (Some(ctrl), Some(v)) = (
+        dom_code_to_scancode("ControlLeft"),
+        dom_code_to_scancode("KeyV"),
+    ) {
+        let fastpath = input_db.apply(vec![
+            Operation::KeyPressed(ctrl),
+            Operation::KeyPressed(v),
+            Operation::KeyReleased(v),
+            Operation::KeyReleased(ctrl),
+        ]);
+        if let Ok(outputs) = active_stage.process_fastpath_input(image, &fastpath) {
+            return handle_active_outputs(outputs, framed, pending_dirty).await;
+        }
+    }
+    true
 }
 
 async fn handle_active_outputs<S>(
@@ -1218,5 +1323,63 @@ mod tests {
         }
         assert!(tracker.rects.len() <= MAX_DIRTY_RECTS);
         assert!(!tracker.is_empty());
+    }
+
+    #[test]
+    fn computes_dpr_aware_rdp_desktop_scale_factor() {
+        assert_eq!(compute_rdp_desktop_scale_factor(1280, 720), 100);
+        assert_eq!(compute_rdp_desktop_scale_factor(1440, 900), 100);
+        assert_eq!(compute_rdp_desktop_scale_factor(1920, 1080), 100);
+        assert_eq!(compute_rdp_desktop_scale_factor(1920, 1200), 100);
+        assert_eq!(compute_rdp_desktop_scale_factor(2048, 1280), 125);
+        assert_eq!(compute_rdp_desktop_scale_factor(2560, 1440), 150);
+        assert_eq!(compute_rdp_desktop_scale_factor(2560, 1600), 150);
+        assert_eq!(compute_rdp_desktop_scale_factor(2880, 1800), 200);
+        assert_eq!(compute_rdp_desktop_scale_factor(3840, 2160), 200);
+
+        let req = DesktopConnectRequest {
+            width: 2560,
+            height: 1440,
+            ..Default::default()
+        };
+        let cfg = build_rdp_config(&req);
+        assert_eq!(cfg.desktop_scale_factor, 150);
+        assert!((100..=500).contains(&cfg.desktop_scale_factor));
+    }
+
+    #[test]
+    fn pending_clipboard_paste_waits_for_format_data_or_bounded_timeout() {
+        let mut paste = PendingClipboardPaste::default();
+        let t0 = tokio::time::Instant::now();
+
+        assert!(!paste.is_armed());
+        assert!(!paste.on_format_data_served());
+        assert!(!paste.on_timeout(t0));
+
+        // Arming sets a bounded 600ms wait window
+        paste.arm(t0);
+        assert!(paste.is_armed());
+        assert_eq!(paste.deadline(), Some(t0 + CLIPBOARD_PASTE_WAIT_TIMEOUT));
+        assert!(!paste.on_timeout(t0 + Duration::from_millis(100)));
+        assert!(paste.is_armed());
+
+        // Remote RequestFormatData completes before timeout -> fires Ctrl+V once and disarms
+        assert!(paste.on_format_data_served());
+        assert!(!paste.is_armed());
+        assert!(!paste.on_format_data_served());
+        assert!(!paste.on_timeout(t0 + Duration::from_secs(2)));
+
+        // Delayed-rendering remote host never requests before timeout -> bounded fallback fires once
+        let t1 = t0 + Duration::from_secs(5);
+        paste.arm(t1);
+        assert!(paste.on_timeout(t1 + CLIPBOARD_PASTE_WAIT_TIMEOUT));
+        assert!(!paste.is_armed());
+        assert!(!paste.on_format_data_served());
+
+        // Clear cancels pending paste cleanly (e.g. on DeactivateAll reactivation)
+        paste.arm(t1);
+        paste.clear();
+        assert!(!paste.is_armed());
+        assert!(!paste.on_timeout(t1 + Duration::from_secs(5)));
     }
 }

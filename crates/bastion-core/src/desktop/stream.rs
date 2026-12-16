@@ -12,6 +12,7 @@ use crate::{BastionError, Result};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use russh::ChannelMsg;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +21,7 @@ use tokio::sync::mpsc;
 
 pub(crate) const EMBEDDED_MACOS_AGENT_SWIFT: &str =
     include_str!("../../../../agents/bastion-stream-macos/main.swift");
-pub(crate) const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.3.0";
+pub(crate) const EXPECTED_AGENT_VERSION: &str = "bastion-stream 1.4.0";
 pub(crate) const REMOTE_APP_REL: &str = ".local/share/bastion/BastionStream.app";
 pub(crate) const REMOTE_BIN_REL: &str =
     ".local/share/bastion/BastionStream.app/Contents/MacOS/bastion-stream";
@@ -40,6 +41,10 @@ const TAG_UNICODE_TEXT: u8 = 0x14;
 const TAG_CLIPBOARD_SET: u8 = 0x15;
 const TAG_REQUEST_KEYFRAME: u8 = 0x16;
 const TAG_FRAME_ACK: u8 = 0x17;
+const TAG_RESIZE: u8 = 0x18;
+
+const STREAM_DIRECT_HEAD_START: Duration = Duration::from_millis(150);
+const STREAM_DIRECT_DIAL_TIMEOUT: Duration = Duration::from_millis(1800);
 
 const DIR_CLIENT_TO_SERVER: u8 = 0x01;
 const DIR_SERVER_TO_CLIENT: u8 = 0x02;
@@ -70,7 +75,7 @@ pub(crate) const AGENT_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.3.0</string>
+  <string>1.4.0</string>
   <key>LSUIElement</key>
   <true/>
 </dict>
@@ -326,6 +331,114 @@ fi"#,
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamDialStrategy {
+    TunnelOnly,
+    RaceDirectWithHeadStart { head_start: Duration },
+}
+
+fn is_tailscale_cgnat_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0b1100_0000) == 64
+}
+
+fn is_lan_or_tailscale_v4(ip: Ipv4Addr) -> bool {
+    ip.is_private() || is_tailscale_cgnat_v4(ip) || ip.is_link_local()
+}
+
+fn is_lan_v6(ip: Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    // Unique local (fc00::/7) or link-local (fe80::/10)
+    (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+}
+
+pub(crate) fn classify_stream_dial_strategy(host: Option<&str>) -> StreamDialStrategy {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return StreamDialStrategy::TunnelOnly;
+    };
+    let clean = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    if clean.eq_ignore_ascii_case("localhost") {
+        return StreamDialStrategy::TunnelOnly;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        let direct_ok = match ip {
+            IpAddr::V4(v4) => is_lan_or_tailscale_v4(v4),
+            IpAddr::V6(v6) => is_lan_v6(v6),
+        };
+        return if direct_ok {
+            StreamDialStrategy::RaceDirectWithHeadStart {
+                head_start: STREAM_DIRECT_HEAD_START,
+            }
+        } else {
+            StreamDialStrategy::TunnelOnly
+        };
+    }
+
+    let trimmed_dot = clean.trim_end_matches('.');
+    let lower = trimmed_dot.to_ascii_lowercase();
+    let is_local_lan_name = [".local", ".lan", ".home.arpa"]
+        .iter()
+        .any(|suffix| lower.len() > suffix.len() && lower.ends_with(suffix));
+    if is_local_lan_name {
+        StreamDialStrategy::RaceDirectWithHeadStart {
+            head_start: STREAM_DIRECT_HEAD_START,
+        }
+    } else {
+        // Bare SSH aliases (e.g. "yan-mac") or public FQDNs go straight over SSH direct-tcpip
+        // without stalling 1,800ms on DNS or firewalled ephemeral ports.
+        StreamDialStrategy::TunnelOnly
+    }
+}
+
+async fn race_direct_and_tunnel<FD, FT, FutT>(
+    direct_fut: FD,
+    start_tunnel: FT,
+    head_start: Duration,
+) -> Result<DesktopStream>
+where
+    FD: std::future::Future<Output = Result<DesktopStream>>,
+    FT: FnOnce() -> FutT,
+    FutT: std::future::Future<Output = Result<DesktopStream>>,
+{
+    tokio::pin!(direct_fut);
+    let head_sleep = tokio::time::sleep(head_start);
+    tokio::pin!(head_sleep);
+
+    let direct_failed = tokio::select! {
+        biased;
+        res = &mut direct_fut => match res {
+            Ok(stream) => return Ok(stream),
+            Err(_) => true,
+        },
+        _ = &mut head_sleep => false,
+    };
+
+    if direct_failed {
+        return start_tunnel().await;
+    }
+
+    let tunnel_fut = start_tunnel();
+    tokio::pin!(tunnel_fut);
+
+    tokio::select! {
+        biased;
+        res = &mut tunnel_fut => match res {
+            Ok(stream) => Ok(stream),
+            Err(tunnel_err) => match direct_fut.await {
+                Ok(stream) => Ok(stream),
+                Err(_) => Err(tunnel_err),
+            },
+        },
+        res = &mut direct_fut => match res {
+            Ok(stream) => Ok(stream),
+            Err(_) => tunnel_fut.await,
+        },
+    }
+}
+
 async fn resolve_ssh_control_session(
     req: &DesktopConnectRequest,
     existing_tunnel: Option<Arc<ConnectedSshSession>>,
@@ -334,20 +447,51 @@ async fn resolve_ssh_control_session(
     let default_user = std::env::var("USER").unwrap_or_else(|_| "root".into());
 
     if let Some(ssh) = existing_tunnel {
-        let direct_host = if !req.hostname.trim().is_empty()
-            && req.hostname.trim() != "127.0.0.1"
-            && !req.hostname.trim().eq_ignore_ascii_case("localhost")
+        let host_trim = req.hostname.trim();
+        let direct_host = if !host_trim.is_empty()
+            && host_trim != "127.0.0.1"
+            && !host_trim.eq_ignore_ascii_case("localhost")
         {
-            Some(req.hostname.trim().to_string())
+            if matches!(
+                classify_stream_dial_strategy(Some(host_trim)),
+                StreamDialStrategy::RaceDirectWithHeadStart { .. }
+            ) {
+                Some(host_trim.to_string())
+            } else if !host_trim.contains('.') && !host_trim.contains(':') {
+                // Attempt to resolve bare ~/.ssh/config alias (e.g. "yan-mac" -> "192.168.31.42")
+                let resolved = resolve_desktop_jump_spec(
+                    host_trim,
+                    &default_user,
+                    req.ssh_config_path.as_deref(),
+                )
+                .await;
+                if resolved.nested_proxy_jump.is_none()
+                    && matches!(
+                        classify_stream_dial_strategy(Some(&resolved.hostname)),
+                        StreamDialStrategy::RaceDirectWithHeadStart { .. }
+                    )
+                {
+                    Some(resolved.hostname)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else if let Some(jump) = req.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
             let resolved =
                 resolve_desktop_jump_spec(jump, &default_user, req.ssh_config_path.as_deref())
                     .await;
-            if resolved.hostname.is_empty() || resolved.hostname == "127.0.0.1" {
-                None
-            } else {
+            if resolved.nested_proxy_jump.is_none()
+                && matches!(
+                    classify_stream_dial_strategy(Some(&resolved.hostname)),
+                    StreamDialStrategy::RaceDirectWithHeadStart { .. }
+                )
+            {
                 Some(resolved.hostname)
+            } else {
+                None
             }
         } else {
             None
@@ -379,8 +523,10 @@ async fn resolve_ssh_control_session(
         resolved.port
     };
     let direct_host = if resolved.nested_proxy_jump.is_none()
-        && !resolved.hostname.is_empty()
-        && resolved.hostname != "127.0.0.1"
+        && matches!(
+            classify_stream_dial_strategy(Some(&resolved.hostname)),
+            StreamDialStrategy::RaceDirectWithHeadStart { .. }
+        )
     {
         Some(resolved.hostname.clone())
     } else {
@@ -439,11 +585,11 @@ pub async fn connect_and_spawn(
     .map_err(|_| BastionError::Desktop("打开 SSH 控制通道超时".into()))?
     .map_err(|e| BastionError::Desktop(format!("打开 SSH 控制通道失败: {e}")))?;
 
-    // Bind loopback only when SSH-tunneled; allow 0.0.0.0 only when direct LAN TCP is requested.
-    let bind_addr = if direct_host.is_some() {
-        "0.0.0.0"
-    } else {
-        "127.0.0.1"
+    let dial_strategy = classify_stream_dial_strategy(direct_host.as_deref());
+    // Bind loopback only when SSH-tunneled; allow 0.0.0.0 only when racing direct LAN/Tailscale TCP.
+    let bind_addr = match dial_strategy {
+        StreamDialStrategy::RaceDirectWithHeadStart { .. } => "0.0.0.0",
+        StreamDialStrategy::TunnelOnly => "127.0.0.1",
     };
 
     // Launch BastionStream.app via LaunchServices (`open -n -g`) so macOS runs it inside the
@@ -552,21 +698,40 @@ esac
 
     let (stream_port, enc_w, enc_h) = ready_info;
 
-    // Direct-first LAN TCP (zero SSH double-encryption, raw LAN RTT); automatic SSH tunnel fallback
+    // Race LAN/Tailscale direct TCP (150ms head-start, zero SSH double-encryption) against SSH
+    // direct-tcpip; skip direct dial entirely for unresolved SSH aliases or non-LAN/WAN targets.
     hooks.emit("tcp_connecting", Some(format!("视频流 :{stream_port}")));
-    let stream = if let Some(ref host) = direct_host {
-        match connect_tcp_fast(host, stream_port, Duration::from_millis(1800), hooks).await {
-            Ok(tcp) => DesktopStream::Tcp(tcp),
-            Err(_) => {
-                open_tunneled_stream(Arc::clone(&ssh_session), "127.0.0.1", stream_port, hooks)
-                    .await?
-                    .0
-            }
-        }
-    } else {
-        open_tunneled_stream(Arc::clone(&ssh_session), "127.0.0.1", stream_port, hooks)
+    let stream = match (dial_strategy, direct_host.as_deref()) {
+        (StreamDialStrategy::RaceDirectWithHeadStart { head_start }, Some(host)) => {
+            let direct_host_owned = host.to_string();
+            let ssh_for_tunnel = Arc::clone(&ssh_session);
+            race_direct_and_tunnel(
+                async move {
+                    let silent = ConnectHooks::default();
+                    let tcp = connect_tcp_fast(
+                        &direct_host_owned,
+                        stream_port,
+                        STREAM_DIRECT_DIAL_TIMEOUT,
+                        &silent,
+                    )
+                    .await?;
+                    Ok(DesktopStream::Tcp(tcp))
+                },
+                move || async move {
+                    let silent = ConnectHooks::default();
+                    open_tunneled_stream(ssh_for_tunnel, "127.0.0.1", stream_port, &silent)
+                        .await
+                        .map(|(s, _)| s)
+                },
+                head_start,
+            )
             .await?
-            .0
+        }
+        _ => {
+            open_tunneled_stream(Arc::clone(&ssh_session), "127.0.0.1", stream_port, hooks)
+                .await?
+                .0
+        }
     };
 
     hooks.emit("authenticating", None);
@@ -779,6 +944,7 @@ where
         // Dedicated encrypted reader task: runs `read_encrypted_frame` uninterrupted end-to-end
         // and mutates decrypted frame headers in place for zero-copy video forwarding.
         let mut reader_task = tokio::spawn(async move {
+            let mut current_dims = (enc_w, enc_h);
             loop {
                 let mut payload = match read_encrypted_frame(&mut reader, &rx_key, &mut rx_seq).await
                 {
@@ -788,10 +954,26 @@ where
                 let Some(&tag) = payload.first() else { continue };
                 let keep_going = match tag {
                     TAG_VIDEO_CONFIG if payload.len() > 5 => {
+                        let new_w = u16::from_le_bytes([payload[1], payload[2]]);
+                        let new_h = u16::from_le_bytes([payload[3], payload[4]]);
+                        if new_w > 0 && new_h > 0 && (new_w, new_h) != current_dims {
+                            current_dims = (new_w, new_h);
+                            if !(frame_tx)(encode_resize_frame(new_w, new_h)) {
+                                return "用户主动断开".to_string();
+                            }
+                        }
                         payload[0] = FRAME_TYPE_H264_CONFIG;
                         (frame_tx)(payload)
                     }
                     TAG_VIDEO_CONFIG_HEVC if payload.len() > 5 => {
+                        let new_w = u16::from_le_bytes([payload[1], payload[2]]);
+                        let new_h = u16::from_le_bytes([payload[3], payload[4]]);
+                        if new_w > 0 && new_h > 0 && (new_w, new_h) != current_dims {
+                            current_dims = (new_w, new_h);
+                            if !(frame_tx)(encode_resize_frame(new_w, new_h)) {
+                                return "用户主动断开".to_string();
+                            }
+                        }
                         payload[0] = FRAME_TYPE_HEVC_CONFIG;
                         (frame_tx)(payload)
                     }
@@ -912,6 +1094,15 @@ fn encode_stream_input(ev: DesktopInputEvent) -> Option<Vec<u8>> {
             let mut out = Vec::with_capacity(1 + capped.len());
             out.push(TAG_CLIPBOARD_SET);
             out.extend_from_slice(capped.as_bytes());
+            Some(out)
+        }
+        DesktopInputEvent::Resize { width, height } => {
+            let w = (width.clamp(640, 3840) / 2) * 2;
+            let h = (height.clamp(480, 2160) / 2) * 2;
+            let mut out = Vec::with_capacity(5);
+            out.push(TAG_RESIZE);
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
             Some(out)
         }
         DesktopInputEvent::Refresh => Some(vec![TAG_REQUEST_KEYFRAME]),
@@ -1159,5 +1350,281 @@ mod tests {
         assert_eq!(pkt[0], TAG_CLIPBOARD_SET);
         assert!(pkt.len() - 1 <= MAX_OUTBOUND_CLIPBOARD_BYTES);
         assert!(std::str::from_utf8(&pkt[1..]).is_ok());
+    }
+
+    #[test]
+    fn encodes_tag_resize_wire_frame_with_even_bounds_and_no_tag_collision() {
+        let all_c2s_tags = [
+            TAG_MOUSE_MOVE,
+            TAG_MOUSE_BUTTON,
+            TAG_MOUSE_WHEEL,
+            TAG_KEY,
+            TAG_UNICODE_TEXT,
+            TAG_CLIPBOARD_SET,
+            TAG_REQUEST_KEYFRAME,
+            TAG_FRAME_ACK,
+            TAG_RESIZE,
+        ];
+        let unique: std::collections::HashSet<u8> = all_c2s_tags.into_iter().collect();
+        assert_eq!(unique.len(), all_c2s_tags.len(), "wire tags must not collide");
+        assert_eq!(TAG_RESIZE, 0x18);
+
+        let pkt = encode_stream_input(DesktopInputEvent::Resize {
+            width: 2560,
+            height: 1440,
+        })
+        .unwrap();
+        assert_eq!(pkt, vec![TAG_RESIZE, 0x00, 0x0A, 0xA0, 0x05]);
+
+        // Odd & out-of-range dimensions clamp to safe even bounds
+        let small = encode_stream_input(DesktopInputEvent::Resize {
+            width: 100,
+            height: 100,
+        })
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([small[1], small[2]]), 640);
+        assert_eq!(u16::from_le_bytes([small[3], small[4]]), 480);
+
+        let huge_odd = encode_stream_input(DesktopInputEvent::Resize {
+            width: 4001,
+            height: 2999,
+        })
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([huge_odd[1], huge_odd[2]]), 3840);
+        assert_eq!(u16::from_le_bytes([huge_odd[3], huge_odd[4]]), 2160);
+
+        let odd = encode_stream_input(DesktopInputEvent::Resize {
+            width: 1921,
+            height: 1081,
+        })
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([odd[1], odd[2]]), 1920);
+        assert_eq!(u16::from_le_bytes([odd[3], odd[4]]), 1080);
+    }
+
+    #[test]
+    fn classifies_lan_tailscale_vs_wan_and_ssh_alias_dial_strategies() {
+        let lan = StreamDialStrategy::RaceDirectWithHeadStart {
+            head_start: STREAM_DIRECT_HEAD_START,
+        };
+        for host in [
+            "192.168.31.42",
+            "10.0.0.5",
+            "172.16.10.2",
+            "100.90.247.34",
+            "100.127.0.1",
+            "169.254.10.5",
+            "fd12::1",
+            "[fe80::1]",
+            "mac-mini.local",
+            "studio.lan.",
+        ] {
+            assert_eq!(
+                classify_stream_dial_strategy(Some(host)),
+                lan,
+                "expected LAN/Tailscale race strategy for {host}"
+            );
+        }
+
+        for host in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("localhost"),
+            Some("127.0.0.1"),
+            Some("::1"),
+            Some("0.0.0.0"),
+            Some("43.165.64.253"),
+            Some("117.161.16.45"),
+            Some("8.8.8.8"),
+            Some("2606:4700::1"),
+            Some("yan-mac"),
+            Some("prod-mac.example.com"),
+        ] {
+            assert_eq!(
+                classify_stream_dial_strategy(host),
+                StreamDialStrategy::TunnelOnly,
+                "expected TunnelOnly strategy for {host:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_vs_tunnel_race_prefers_fast_direct_and_recovers_fast_on_stall_or_error() {
+        use std::sync::atomic::AtomicBool;
+
+        // Bind a tiny loopback listener so we can construct real TcpStream winners
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {}
+        });
+
+        let make_mock_tunnel = || async {
+            let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            Ok(DesktopStream::Tcp(s))
+        };
+
+        // 1. Fast direct TCP wins before head-start expires -> tunnel must never start
+        let tunnel_started = Arc::new(AtomicBool::new(false));
+        let ts_clone = Arc::clone(&tunnel_started);
+        let winner = race_direct_and_tunnel(
+            async {
+                let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                Ok(DesktopStream::Tcp(s))
+            },
+            move || {
+                ts_clone.store(true, Ordering::SeqCst);
+                make_mock_tunnel()
+            },
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(winner, DesktopStream::Tcp(_)));
+        assert!(
+            !tunnel_started.load(Ordering::SeqCst),
+            "fast direct LAN TCP must not start SSH tunnel"
+        );
+
+        // 2. Direct fails immediately -> tunnel launches immediately without sleeping full 150ms
+        let tunnel_started_err = Arc::new(AtomicBool::new(false));
+        let tse_clone = Arc::clone(&tunnel_started_err);
+        let t0 = std::time::Instant::now();
+        let _winner2 = race_direct_and_tunnel(
+            async { Err(BastionError::Desktop("connection refused".into())) },
+            move || {
+                tse_clone.store(true, Ordering::SeqCst);
+                make_mock_tunnel()
+            },
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert!(tunnel_started_err.load(Ordering::SeqCst));
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "fast direct failure must not stall for the head-start duration: {:?}",
+            t0.elapsed()
+        );
+
+        // 3. Direct stalls indefinitely (firewalled) -> tunnel starts at ~150ms head-start and wins
+        let tunnel_started_stall = Arc::new(AtomicBool::new(false));
+        let tss_clone = Arc::clone(&tunnel_started_stall);
+        let t1 = std::time::Instant::now();
+        let _winner3 = race_direct_and_tunnel(
+            std::future::pending::<Result<DesktopStream>>(),
+            move || {
+                tss_clone.store(true, Ordering::SeqCst);
+                make_mock_tunnel()
+            },
+            Duration::from_millis(60),
+        )
+        .await
+        .unwrap();
+        assert!(tunnel_started_stall.load(Ordering::SeqCst));
+        assert!(
+            t1.elapsed() >= Duration::from_millis(50) && t1.elapsed() < Duration::from_millis(400),
+            "stalled direct must fail over to tunnel right after head-start: {:?}",
+            t1.elapsed()
+        );
+
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_dynamic_resize_sends_tag_resize_and_forwards_updated_config_resolution() {
+        let raw_key = [0x55u8; 32];
+        let srv_tx_key = build_aead_key(&raw_key).unwrap();
+        let srv_rx_key = build_aead_key(&raw_key).unwrap();
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<DesktopInputEvent>();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel::<TerminalExitEvent>();
+        let (frames_tx, mut frames_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let frame_tx: DesktopFrameSender = Arc::new(move |b| frames_tx.send(b).is_ok());
+
+        let hooks = ConnectHooks::default();
+        let abort = run_authenticated_h264_stream(
+            "stream-dynamic-resize".into(),
+            client_stream,
+            raw_key,
+            1280,
+            720,
+            frame_tx,
+            input_rx,
+            exit_tx,
+            &hooks,
+            None::<()>,
+        )
+        .await
+        .unwrap();
+
+        let (mut srv_read, mut srv_write) = tokio::io::split(server_stream);
+
+        // Client triggers dynamic resize to 2560x1440
+        input_tx
+            .send(DesktopInputEvent::Resize {
+                width: 2560,
+                height: 1440,
+            })
+            .unwrap();
+
+        // Server reads TAG_HELLO (seq 0) and TAG_RESIZE (seq 1)
+        let mut got_resize = None;
+        for srv_rx_seq in 0..2u64 {
+            let mut len_buf = [0u8; 4];
+            srv_read.read_exact(&mut len_buf).await.unwrap();
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut buf = vec![0u8; len];
+            srv_read.read_exact(&mut buf).await.unwrap();
+            let plain = srv_rx_key
+                .open_in_place(make_nonce(DIR_CLIENT_TO_SERVER, srv_rx_seq), Aad::empty(), &mut buf)
+                .unwrap()
+                .to_vec();
+            if plain[0] == TAG_RESIZE {
+                got_resize = Some((
+                    u16::from_le_bytes([plain[1], plain[2]]),
+                    u16::from_le_bytes([plain[3], plain[4]]),
+                ));
+            }
+        }
+        assert_eq!(got_resize, Some((2560, 1440)));
+
+        // Server responds with new TAG_VIDEO_CONFIG at 2560x1440
+        let mut cfg = vec![TAG_VIDEO_CONFIG, 0x00, 0x0A, 0xA0, 0x05, 1, 0x64, 0, 0x33];
+        srv_tx_key
+            .seal_in_place_append_tag(make_nonce(DIR_SERVER_TO_CLIENT, 0), Aad::empty(), &mut cfg)
+            .unwrap();
+        srv_write.write_all(&(cfg.len() as u32).to_be_bytes()).await.unwrap();
+        srv_write.write_all(&cfg).await.unwrap();
+
+        // Client receives initial 1280x720 resize, then dynamic 2560x1440 resize, then H264_CONFIG
+        let f0 = tokio::time::timeout(Duration::from_secs(2), frames_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f0[0], super::super::FRAME_TYPE_RESIZE);
+        assert_eq!(u16::from_le_bytes([f0[1], f0[2]]), 1280);
+        assert_eq!(u16::from_le_bytes([f0[3], f0[4]]), 720);
+
+        let f1 = tokio::time::timeout(Duration::from_secs(2), frames_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f1[0], super::super::FRAME_TYPE_RESIZE);
+        assert_eq!(u16::from_le_bytes([f1[1], f1[2]]), 2560);
+        assert_eq!(u16::from_le_bytes([f1[3], f1[4]]), 1440);
+
+        let f2 = tokio::time::timeout(Duration::from_secs(2), frames_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f2[0], FRAME_TYPE_H264_CONFIG);
+        assert_eq!(u16::from_le_bytes([f2[1], f2[2]]), 2560);
+        assert_eq!(u16::from_le_bytes([f2[3], f2[4]]), 1440);
+
+        let _ = input_tx.send(DesktopInputEvent::Close);
+        abort.abort();
     }
 }

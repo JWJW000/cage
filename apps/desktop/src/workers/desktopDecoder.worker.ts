@@ -8,6 +8,16 @@ const DESKTOP_FRAME_H264_CONFIG = 0x07;
 const DESKTOP_FRAME_H264_CHUNK = 0x08;
 const DESKTOP_FRAME_HEVC_CONFIG = 0x09;
 const WS_CLIENT_ACK_TAG = 0xac;
+const WS_CLIENT_PAUSE_TAG = 0xad;
+
+interface CachedVideoConfig {
+  isHevc: boolean;
+  width: number;
+  height: number;
+  desc: Uint8Array;
+  codec: string;
+  avccKey: string;
+}
 
 type WorkerInboundMessage =
   | {
@@ -109,8 +119,10 @@ let ctx: OffscreenCanvasRenderingContext2D | null = null;
 let ws: WebSocket | null = null;
 let decoder: VideoDecoder | null = null;
 let lastAvccKey = "";
+let latestVideoConfig: CachedVideoConfig | null = null;
 let needsKeyFrame = true;
 let isVisible = true;
+let droppedWhileHidden = false;
 let hasNotifiedFrame = false;
 let closed = false;
 let wsOpenedOnce = false;
@@ -184,6 +196,70 @@ function sendFrameAck(tsUs: number): void {
     ws.send(buf);
   } catch {
     // Ignore close races
+  }
+}
+
+function sendPauseState(paused: boolean): void {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(new Uint8Array([WS_CLIENT_PAUSE_TAG, paused ? 1 : 0]));
+  } catch {
+    // Ignore close races
+  }
+}
+
+function configureVideoDecoder(cfg: CachedVideoConfig): void {
+  if (typeof VideoDecoder === "undefined") {
+    workerScope.postMessage({ type: "fallback_main_ws", reason: "worker_no_webcodecs" });
+    return;
+  }
+  if (decoder && decoder.state === "configured" && lastAvccKey === cfg.avccKey) {
+    return;
+  }
+  try {
+    if (decoder && decoder.state !== "closed") {
+      decoder.close();
+    }
+  } catch {
+    // Ignore close errors
+  }
+  const nextDecoder = new VideoDecoder({
+    output: (frame) => {
+      scheduleVideoFramePaint(frame);
+    },
+    error: () => {
+      decoder = null;
+      lastAvccKey = "";
+      needsKeyFrame = true;
+      if (isVisible) {
+        requestKeyframe(true);
+      }
+    },
+  });
+  try {
+    nextDecoder.configure({
+      codec: cfg.codec,
+      description: cfg.desc,
+      codedWidth: cfg.width || undefined,
+      codedHeight: cfg.height || undefined,
+      optimizeForLatency: true,
+      hardwareAcceleration: "prefer-hardware",
+    });
+    decoder = nextDecoder;
+    lastAvccKey = cfg.avccKey;
+    needsKeyFrame = true;
+  } catch {
+    try {
+      if (nextDecoder.state !== "closed") nextDecoder.close();
+    } catch {
+      // Ignore
+    }
+    decoder = null;
+    lastAvccKey = "";
+    workerScope.postMessage({
+      type: "status",
+      text: `初始化 ${cfg.isHevc ? "HEVC" : "H.264"} 硬件解码器失败`,
+    });
   }
 }
 
@@ -343,6 +419,10 @@ function handleBinaryFrame(bytes: Uint8Array): void {
   }
 
   if (tag === DESKTOP_FRAME_RGBA_RECT) {
+    if (!isVisible) {
+      droppedWhileHidden = true;
+      return;
+    }
     if (bytes.byteLength < 9) return;
     const x = dv.getUint16(1, true);
     const y = dv.getUint16(3, true);
@@ -363,6 +443,10 @@ function handleBinaryFrame(bytes: Uint8Array): void {
   }
 
   if (tag === DESKTOP_FRAME_COPY_RECT) {
+    if (!isVisible) {
+      droppedWhileHidden = true;
+      return;
+    }
     if (bytes.byteLength < 13) return;
     const srcX = dv.getUint16(1, true);
     const srcY = dv.getUint16(3, true);
@@ -375,6 +459,10 @@ function handleBinaryFrame(bytes: Uint8Array): void {
   }
 
   if (tag === DESKTOP_FRAME_JPEG_RECT) {
+    if (!isVisible) {
+      droppedWhileHidden = true;
+      return;
+    }
     if (bytes.byteLength < 10 || typeof createImageBitmap !== "function") return;
     const x = dv.getUint16(1, true);
     const y = dv.getUint16(3, true);
@@ -386,7 +474,7 @@ function handleBinaryFrame(bytes: Uint8Array): void {
     drawQueue.push(async () => {
       const bmp = await bmpPromise;
       try {
-        if (closed || !ctx) return;
+        if (closed || !ctx || !isVisible) return;
         ctx.drawImage(bmp, x, y, w || bmp.width, h || bmp.height);
         notifyHasFrame();
       } finally {
@@ -408,66 +496,45 @@ function handleBinaryFrame(bytes: Uint8Array): void {
       canvas.height = h;
       notifyResolution(w, h);
     }
-    if (typeof VideoDecoder === "undefined") {
-      workerScope.postMessage({ type: "fallback_main_ws", reason: "worker_no_webcodecs" });
-      return;
-    }
     const codec = isHevc ? buildHevcCodecString(desc) : buildAvcCodecString(desc);
     const avccKey = `${isHevc ? "hevc" : "h264"}:${w}x${h}:${codec}:${bytesToHex(desc)}`;
-    if (decoder && decoder.state === "configured" && lastAvccKey === avccKey) {
-      return;
-    }
-    try {
-      if (decoder && decoder.state !== "closed") {
-        decoder.close();
-      }
-    } catch {
-      // Ignore close errors
-    }
-    const nextDecoder = new VideoDecoder({
-      output: (frame) => {
-        scheduleVideoFramePaint(frame);
-      },
-      error: () => {
+    const cfg: CachedVideoConfig = { isHevc, width: w, height: h, desc, codec, avccKey };
+    latestVideoConfig = cfg;
+    if (!isVisible) {
+      // Keep latest config cached for resume without waking the hardware decoder while hidden
+      if (decoder && lastAvccKey !== avccKey) {
+        try {
+          if (decoder.state !== "closed") decoder.close();
+        } catch {
+          // Ignore
+        }
         decoder = null;
         lastAvccKey = "";
-        needsKeyFrame = true;
-        requestKeyframe(true);
-      },
-    });
-    try {
-      nextDecoder.configure({
-        codec,
-        description: desc,
-        codedWidth: w || undefined,
-        codedHeight: h || undefined,
-        optimizeForLatency: true,
-        hardwareAcceleration: "prefer-hardware",
-      });
-      decoder = nextDecoder;
-      lastAvccKey = avccKey;
-      needsKeyFrame = true;
-    } catch {
-      try {
-        if (nextDecoder.state !== "closed") nextDecoder.close();
-      } catch {
-        // Ignore
       }
-      decoder = null;
-      lastAvccKey = "";
-      workerScope.postMessage({
-        type: "status",
-        text: `初始化 ${isHevc ? "HEVC" : "H.264"} 硬件解码器失败`,
-      });
+      needsKeyFrame = true;
+      droppedWhileHidden = true;
+      return;
     }
+    configureVideoDecoder(cfg);
     return;
   }
 
   if (tag === DESKTOP_FRAME_H264_CHUNK) {
     if (bytes.byteLength <= 10 || typeof EncodedVideoChunk === "undefined") return;
-    if (!decoder || decoder.state !== "configured") {
-      requestKeyframe(false);
+    if (!isVisible) {
+      // Drop chunks cleanly while tab is hidden so VideoDecoder burns ~0% GPU/CPU
+      needsKeyFrame = true;
+      droppedWhileHidden = true;
       return;
+    }
+    if (!decoder || decoder.state !== "configured") {
+      if (latestVideoConfig) {
+        configureVideoDecoder(latestVideoConfig);
+      }
+      if (!decoder || decoder.state !== "configured") {
+        requestKeyframe(false);
+        return;
+      }
     }
     const isKey = (bytes[1] & 1) !== 0;
     if (needsKeyFrame && !isKey) return;
@@ -537,6 +604,8 @@ function cleanup(): void {
   }
   decoder = null;
   lastAvccKey = "";
+  latestVideoConfig = null;
+  droppedWhileHidden = false;
 }
 
 workerScope.onmessage = (ev: MessageEvent<WorkerInboundMessage>) => {
@@ -549,7 +618,26 @@ workerScope.onmessage = (ev: MessageEvent<WorkerInboundMessage>) => {
   }
 
   if (msg.type === "visibility") {
+    const wasVisible = isVisible;
     isVisible = msg.visible;
+    if (!isVisible) {
+      cancelScheduledPaint();
+      drawQueue.length = 0;
+      needsKeyFrame = true;
+      if (wasVisible) {
+        sendPauseState(true);
+      }
+    } else if (!wasVisible) {
+      if (latestVideoConfig) {
+        configureVideoDecoder(latestVideoConfig);
+      }
+      sendPauseState(false);
+      if (droppedWhileHidden || latestVideoConfig !== null || hasNotifiedFrame) {
+        droppedWhileHidden = false;
+        needsKeyFrame = true;
+        requestKeyframe(true);
+      }
+    }
     return;
   }
 
@@ -583,6 +671,9 @@ workerScope.onmessage = (ev: MessageEvent<WorkerInboundMessage>) => {
         }
         wsOpenedOnce = true;
         workerScope.postMessage({ type: "ws_connected" });
+        if (!isVisible) {
+          sendPauseState(true);
+        }
       };
 
       sock.onmessage = (wsEv: MessageEvent) => {

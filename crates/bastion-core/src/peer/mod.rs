@@ -18,7 +18,7 @@ pub use identity::{
     RELAY_TOKEN_KEYCHAIN_ACCOUNT,
 };
 pub use relay::{
-    run_relay_server, run_relay_server_with_config, run_relay_server_with_store, DiscoveredPeer,
-    GithubDevicePollResult, GithubDeviceStartResult, RelayAuth, RelayServerConfig,
-    DEFAULT_GITHUB_CLIENT_ID, DEFAULT_RELAY_PORT,
+    run_relay_server, run_relay_server_with_config, run_relay_server_with_shutdown,
+    run_relay_server_with_store, DiscoveredPeer, GithubDevicePollResult, GithubDeviceStartResult,
+    RelayAuth, RelayServer, RelayServerConfig, DEFAULT_GITHUB_CLIENT_ID, DEFAULT_RELAY_PORT,
 };

@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 pub const PEER_PROTOCOL_VERSION: u16 = 2;
 const MIN_SUPPORTED_PEER_PROTOCOL_VERSION: u16 = 1;
+const DEFAULT_PEER_CAPABILITIES: &[&str] = &["e2e_v2", "h264", "hevc", "account_cert"];
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 64 * 1024;
 const HANDSHAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CTRL_DIR_CLIENT_TO_HOST: u8 = 0xA1;
@@ -32,6 +33,12 @@ impl KeyType for FixedKeyLen {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClientHello {
     version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    capabilities: Vec<String>,
     device_id: String,
     device_name: String,
     ed25519_pub_b64: String,
@@ -42,6 +49,12 @@ struct ClientHello {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ServerHello {
     version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    capabilities: Vec<String>,
     device_id: String,
     device_name: String,
     ed25519_pub_b64: String,
@@ -154,6 +167,29 @@ pub struct PeerServerApprovedSession {
     pub requested_codec: Option<String>,
 }
 
+fn default_peer_capabilities() -> Vec<String> {
+    DEFAULT_PEER_CAPABILITIES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn negotiate_peer_version(
+    version: u16,
+    min_version: Option<u16>,
+    max_version: Option<u16>,
+) -> Option<u16> {
+    let peer_min = min_version.unwrap_or(version).min(version);
+    let peer_max = max_version.unwrap_or(version).max(version);
+    let lo = peer_min.max(MIN_SUPPORTED_PEER_PROTOCOL_VERSION);
+    let hi = peer_max.min(PEER_PROTOCOL_VERSION);
+    if lo <= hi {
+        Some(hi)
+    } else {
+        None
+    }
+}
+
 fn make_ctrl_nonce(dir: u8, seq: u64) -> Nonce {
     let mut bytes = [0u8; 12];
     bytes[0] = dir;
@@ -165,6 +201,73 @@ fn build_ctrl_aead(raw: &[u8; 32]) -> Result<LessSafeKey> {
     let unbound = UnboundKey::new(&AES_256_GCM, raw)
         .map_err(|_| BastionError::Desktop("初始化控制信道加密失败".into()))?;
     Ok(LessSafeKey::new(unbound))
+}
+
+/// Authenticated AES-256-GCM length-prefixed JSON control channel with monotonic per-direction nonces.
+struct FramedCtrlChannel {
+    aead: LessSafeKey,
+    tx_dir: u8,
+    rx_dir: u8,
+    tx_seq: u64,
+    rx_seq: u64,
+}
+
+impl FramedCtrlChannel {
+    fn client(ctrl_key: &[u8; 32]) -> Result<Self> {
+        Ok(Self {
+            aead: build_ctrl_aead(ctrl_key)?,
+            tx_dir: CTRL_DIR_CLIENT_TO_HOST,
+            rx_dir: CTRL_DIR_HOST_TO_CLIENT,
+            tx_seq: 0,
+            rx_seq: 0,
+        })
+    }
+
+    fn host(ctrl_key: &[u8; 32]) -> Result<Self> {
+        Ok(Self {
+            aead: build_ctrl_aead(ctrl_key)?,
+            tx_dir: CTRL_DIR_HOST_TO_CLIENT,
+            rx_dir: CTRL_DIR_CLIENT_TO_HOST,
+            tx_seq: 0,
+            rx_seq: 0,
+        })
+    }
+
+    async fn send_json<W: AsyncWrite + Unpin, T: Serialize>(
+        &mut self,
+        writer: &mut W,
+        value: &T,
+    ) -> Result<()> {
+        let mut buf = serde_json::to_vec(value)?;
+        let next_seq = self
+            .tx_seq
+            .checked_add(1)
+            .ok_or_else(|| BastionError::AuthFailed("控制信道加密序号溢出".into()))?;
+        let nonce = make_ctrl_nonce(self.tx_dir, self.tx_seq);
+        self.tx_seq = next_seq;
+        self.aead
+            .seal_in_place_append_tag(nonce, Aad::empty(), &mut buf)
+            .map_err(|_| BastionError::Desktop("加密认证消息失败".into()))?;
+        write_framed(writer, &buf).await
+    }
+
+    async fn recv_json<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<T> {
+        let mut buf = read_framed(reader).await?;
+        let next_seq = self
+            .rx_seq
+            .checked_add(1)
+            .ok_or_else(|| BastionError::AuthFailed("控制信道解密序号溢出".into()))?;
+        let nonce = make_ctrl_nonce(self.rx_dir, self.rx_seq);
+        self.rx_seq = next_seq;
+        let plain = self
+            .aead
+            .open_in_place(nonce, Aad::empty(), &mut buf)
+            .map_err(|_| BastionError::AuthFailed("加密认证帧校验失败".into()))?;
+        serde_json::from_slice(plain).map_err(BastionError::from)
+    }
 }
 
 async fn write_framed<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> Result<()> {
@@ -202,42 +305,6 @@ async fn read_framed<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
         .await
         .map_err(|e| BastionError::Desktop(format!("读取握手负载失败: {e}")))?;
     Ok(buf)
-}
-
-async fn write_ctrl_json<W: AsyncWrite + Unpin, T: Serialize>(
-    writer: &mut W,
-    key: &LessSafeKey,
-    dir: u8,
-    seq: &mut u64,
-    value: &T,
-) -> Result<()> {
-    let mut buf = serde_json::to_vec(value)?;
-    let next_seq = seq
-        .checked_add(1)
-        .ok_or_else(|| BastionError::AuthFailed("控制信道加密序号溢出".into()))?;
-    let nonce = make_ctrl_nonce(dir, *seq);
-    *seq = next_seq;
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut buf)
-        .map_err(|_| BastionError::Desktop("加密认证消息失败".into()))?;
-    write_framed(writer, &buf).await
-}
-
-async fn read_ctrl_json<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
-    reader: &mut R,
-    key: &LessSafeKey,
-    dir: u8,
-    seq: &mut u64,
-) -> Result<T> {
-    let mut buf = read_framed(reader).await?;
-    let next_seq = seq
-        .checked_add(1)
-        .ok_or_else(|| BastionError::AuthFailed("控制信道解密序号溢出".into()))?;
-    let nonce = make_ctrl_nonce(dir, *seq);
-    *seq = next_seq;
-    let plain = key
-        .open_in_place(nonce, Aad::empty(), &mut buf)
-        .map_err(|_| BastionError::AuthFailed("加密认证帧校验失败".into()))?;
-    serde_json::from_slice(plain).map_err(BastionError::from)
 }
 
 fn server_hello_sig_input_v1(
@@ -344,6 +411,66 @@ fn derive_keys(
     })
 }
 
+struct ExchangedClientHello {
+    eph_priv: EphemeralPrivateKey,
+    client_hello_raw: Vec<u8>,
+    server_hello_raw: Vec<u8>,
+    server_hello: ServerHello,
+}
+
+async fn exchange_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    my_identity: &PeerIdentityFile,
+    io_timeout: Duration,
+) -> Result<ExchangedClientHello> {
+    let rng = SystemRandom::new();
+    let eph_priv = EphemeralPrivateKey::generate(&X25519, &rng)
+        .map_err(|_| BastionError::Desktop("生成临时协商密钥失败".into()))?;
+    let eph_pub = eph_priv
+        .compute_public_key()
+        .map_err(|_| BastionError::Desktop("计算临时公钥失败".into()))?;
+    let mut nonce_c = [0u8; 32];
+    rng.fill(&mut nonce_c)
+        .map_err(|_| BastionError::Desktop("生成握手随机数失败".into()))?;
+
+    let client_hello = ClientHello {
+        version: PEER_PROTOCOL_VERSION,
+        min_version: Some(MIN_SUPPORTED_PEER_PROTOCOL_VERSION),
+        max_version: Some(PEER_PROTOCOL_VERSION),
+        capabilities: default_peer_capabilities(),
+        device_id: my_identity.device_id.clone(),
+        device_name: my_identity.device_name.clone(),
+        ed25519_pub_b64: my_identity.pubkey_b64()?,
+        x25519_pub_b64: base64::engine::general_purpose::STANDARD.encode(eph_pub.as_ref()),
+        nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_c),
+    };
+    let client_hello_raw = serde_json::to_vec(&client_hello)?;
+    tokio::time::timeout(io_timeout, write_framed(stream, &client_hello_raw))
+        .await
+        .map_err(|_| BastionError::Desktop("发送握手数据超时".into()))??;
+
+    let server_hello_raw = tokio::time::timeout(io_timeout, read_framed(stream))
+        .await
+        .map_err(|_| BastionError::Desktop("等待远端设备响应超时".into()))??;
+    let server_hello: ServerHello = serde_json::from_slice(&server_hello_raw)?;
+    if !(MIN_SUPPORTED_PEER_PROTOCOL_VERSION..=PEER_PROTOCOL_VERSION)
+        .contains(&server_hello.version)
+    {
+        return Err(BastionError::Desktop(format!(
+            "远端 Bastion 协议版本不兼容 (v{})",
+            server_hello.version
+        )));
+    }
+    verify_server_hello_signature(&client_hello_raw, &server_hello)?;
+
+    Ok(ExchangedClientHello {
+        eph_priv,
+        client_hello_raw,
+        server_hello_raw,
+        server_hello,
+    })
+}
+
 /// Read-only, zero-popup peer discovery probe over TCP (e.g. Tailscale `100.x.y.z:21118`).
 /// Exchanges only ClientHello -> ServerHello and verifies the host's Ed25519 signature,
 /// closing immediately before ClientAuth so no approval prompt is ever triggered on the host.
@@ -358,37 +485,13 @@ pub async fn probe_peer_hello(
         .ok()?;
     let _ = stream.set_nodelay(true);
 
-    let rng = SystemRandom::new();
-    let eph_priv = EphemeralPrivateKey::generate(&X25519, &rng).ok()?;
-    let eph_pub = eph_priv.compute_public_key().ok()?;
-    let mut nonce_c = [0u8; 32];
-    rng.fill(&mut nonce_c).ok()?;
-
-    let client_hello = ClientHello {
-        version: PEER_PROTOCOL_VERSION,
-        device_id: my_identity.device_id.clone(),
-        device_name: my_identity.device_name.clone(),
-        ed25519_pub_b64: my_identity.pubkey_b64().ok()?,
-        x25519_pub_b64: base64::engine::general_purpose::STANDARD.encode(eph_pub.as_ref()),
-        nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_c),
-    };
-    let client_hello_raw = serde_json::to_vec(&client_hello).ok()?;
-    tokio::time::timeout(timeout, write_framed(&mut stream, &client_hello_raw))
+    let exchanged = exchange_hello(&mut stream, my_identity, timeout)
         .await
-        .ok()?
         .ok()?;
-    let server_hello_raw = tokio::time::timeout(timeout, read_framed(&mut stream))
-        .await
-        .ok()?
-        .ok()?;
-    let server_hello: ServerHello = serde_json::from_slice(&server_hello_raw).ok()?;
-    if !(MIN_SUPPORTED_PEER_PROTOCOL_VERSION..=PEER_PROTOCOL_VERSION)
-        .contains(&server_hello.version)
-        || server_hello.device_id == my_identity.device_id
-    {
+    let server_hello = exchanged.server_hello;
+    if server_hello.device_id == my_identity.device_id {
         return None;
     }
-    verify_server_hello_signature(&client_hello_raw, &server_hello).ok()?;
 
     let has_password = server_hello.has_password.unwrap_or(matches!(
         server_hello.auth_hint.as_str(),
@@ -464,39 +567,13 @@ pub async fn client_handshake_for_target<S: AsyncRead + AsyncWrite + Unpin>(
     preferred_codec: Option<&str>,
     hooks: &ConnectHooks,
 ) -> Result<PeerClientHandshakeOutcome> {
-    let rng = SystemRandom::new();
-    let eph_priv = EphemeralPrivateKey::generate(&X25519, &rng)
-        .map_err(|_| BastionError::Desktop("生成临时协商密钥失败".into()))?;
-    let eph_pub = eph_priv
-        .compute_public_key()
-        .map_err(|_| BastionError::Desktop("计算临时公钥失败".into()))?;
-    let mut nonce_c = [0u8; 32];
-    rng.fill(&mut nonce_c)
-        .map_err(|_| BastionError::Desktop("生成握手随机数失败".into()))?;
+    let ExchangedClientHello {
+        eph_priv,
+        client_hello_raw,
+        server_hello_raw,
+        server_hello,
+    } = exchange_hello(stream, my_identity, Duration::from_secs(12)).await?;
 
-    let client_hello = ClientHello {
-        version: PEER_PROTOCOL_VERSION,
-        device_id: my_identity.device_id.clone(),
-        device_name: my_identity.device_name.clone(),
-        ed25519_pub_b64: my_identity.pubkey_b64()?,
-        x25519_pub_b64: base64::engine::general_purpose::STANDARD.encode(eph_pub.as_ref()),
-        nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_c),
-    };
-    let client_hello_raw = serde_json::to_vec(&client_hello)?;
-    write_framed(stream, &client_hello_raw).await?;
-
-    let server_hello_raw = tokio::time::timeout(Duration::from_secs(12), read_framed(stream))
-        .await
-        .map_err(|_| BastionError::Desktop("等待远端设备响应超时".into()))??;
-    let server_hello: ServerHello = serde_json::from_slice(&server_hello_raw)?;
-    if !(MIN_SUPPORTED_PEER_PROTOCOL_VERSION..=PEER_PROTOCOL_VERSION)
-        .contains(&server_hello.version)
-    {
-        return Err(BastionError::Desktop(format!(
-            "远端 Bastion 协议版本不兼容 (v{})",
-            server_hello.version
-        )));
-    }
     if let Some(expected_dev) = expected_host_device_id {
         let norm_expected = normalize_device_id(expected_dev);
         if !norm_expected.is_empty()
@@ -515,8 +592,6 @@ pub async fn client_handshake_for_target<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    verify_server_hello_signature(&client_hello_raw, &server_hello)?;
-
     let derived = derive_keys(
         eph_priv,
         &server_hello.x25519_pub_b64,
@@ -524,9 +599,7 @@ pub async fn client_handshake_for_target<S: AsyncRead + AsyncWrite + Unpin>(
         &server_hello_raw,
     )?;
 
-    let ctrl_aead = build_ctrl_aead(&derived.ctrl_key)?;
-    let mut tx_seq = 0u64;
-    let mut rx_seq = 0u64;
+    let mut ctrl = FramedCtrlChannel::client(&derived.ctrl_key)?;
 
     let transcript_sig_b64 = my_identity.sign_b64(&derived.transcript)?;
     let auth_msg = ClientAuth {
@@ -545,24 +618,15 @@ pub async fn client_handshake_for_target<S: AsyncRead + AsyncWrite + Unpin>(
         account_device_cert_b64: my_identity.account_device_cert_b64.clone(),
     };
     hooks.emit("authenticating", None);
-    write_ctrl_json(
-        stream,
-        &ctrl_aead,
-        CTRL_DIR_CLIENT_TO_HOST,
-        &mut tx_seq,
-        &auth_msg,
-    )
-    .await?;
+    ctrl.send_json(stream, &auth_msg).await?;
 
     let approval_deadline = tokio::time::Instant::now() + Duration::from_secs(70);
     let mut pending_seen = false;
     loop {
-        let reply: ServerAuthReply = tokio::time::timeout_at(
-            approval_deadline,
-            read_ctrl_json(stream, &ctrl_aead, CTRL_DIR_HOST_TO_CLIENT, &mut rx_seq),
-        )
-        .await
-        .map_err(|_| BastionError::AuthFailed("等待远端设备确认超时".into()))??;
+        let reply: ServerAuthReply =
+            tokio::time::timeout_at(approval_deadline, ctrl.recv_json(stream))
+                .await
+                .map_err(|_| BastionError::AuthFailed("等待远端设备确认超时".into()))??;
 
         match reply {
             ServerAuthReply::PendingApproval {
@@ -601,11 +665,10 @@ pub async fn client_handshake_for_target<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Host side of the E2E encrypted peer handshake.
-/// Returns `Ok(Some((approved_session, ctrl_key, tx_seq)))` when authorized,
+/// Returns `Ok(Some((approved_session, responder)))` when authorized,
 /// or `Ok(None)` if cleanly rejected/failed auth (reply already sent to peer).
 pub struct ServerHandshakeResponder {
-    ctrl_aead: LessSafeKey,
-    tx_seq: u64,
+    ctrl: FramedCtrlChannel,
 }
 
 impl ServerHandshakeResponder {
@@ -615,14 +678,9 @@ impl ServerHandshakeResponder {
         width: u16,
         height: u16,
     ) -> Result<()> {
-        write_ctrl_json(
-            writer,
-            &self.ctrl_aead,
-            CTRL_DIR_HOST_TO_CLIENT,
-            &mut self.tx_seq,
-            &ServerAuthReply::Approved { width, height },
-        )
-        .await
+        self.ctrl
+            .send_json(writer, &ServerAuthReply::Approved { width, height })
+            .await
     }
 
     pub async fn send_rejected<W: AsyncWrite + Unpin>(
@@ -630,14 +688,9 @@ impl ServerHandshakeResponder {
         writer: &mut W,
         reason: String,
     ) -> Result<()> {
-        write_ctrl_json(
-            writer,
-            &self.ctrl_aead,
-            CTRL_DIR_HOST_TO_CLIENT,
-            &mut self.tx_seq,
-            &ServerAuthReply::Rejected { reason },
-        )
-        .await
+        self.ctrl
+            .send_json(writer, &ServerAuthReply::Rejected { reason })
+            .await
     }
 }
 
@@ -655,15 +708,16 @@ where
         .await
         .map_err(|_| BastionError::Desktop("读取控制端握手超时".into()))??;
     let client_hello: ClientHello = serde_json::from_slice(&client_hello_raw)?;
-    if !(MIN_SUPPORTED_PEER_PROTOCOL_VERSION..=PEER_PROTOCOL_VERSION)
-        .contains(&client_hello.version)
-    {
+    let Some(negotiated_version) = negotiate_peer_version(
+        client_hello.version,
+        client_hello.min_version,
+        client_hello.max_version,
+    ) else {
         return Err(BastionError::Desktop(format!(
             "不支持的客户端协议版本 v{}",
             client_hello.version
         )));
-    }
-    let negotiated_version = client_hello.version.min(PEER_PROTOCOL_VERSION);
+    };
 
     let rng = SystemRandom::new();
     let eph_priv = EphemeralPrivateKey::generate(&X25519, &rng)
@@ -692,6 +746,9 @@ where
 
     let mut server_hello = ServerHello {
         version: negotiated_version,
+        min_version: Some(MIN_SUPPORTED_PEER_PROTOCOL_VERSION),
+        max_version: Some(PEER_PROTOCOL_VERSION),
+        capabilities: default_peer_capabilities(),
         device_id: host_identity.device_id.clone(),
         device_name: host_identity.device_name.clone(),
         ed25519_pub_b64: host_identity.pubkey_b64()?,
@@ -722,16 +779,11 @@ where
         &client_hello_raw,
         &server_hello_raw,
     )?;
-    let ctrl_aead = build_ctrl_aead(&derived.ctrl_key)?;
-    let mut tx_seq = 0u64;
-    let mut rx_seq = 0u64;
+    let mut ctrl = FramedCtrlChannel::host(&derived.ctrl_key)?;
 
-    let client_auth: ClientAuth = tokio::time::timeout(
-        Duration::from_secs(12),
-        read_ctrl_json(stream, &ctrl_aead, CTRL_DIR_CLIENT_TO_HOST, &mut rx_seq),
-    )
-    .await
-    .map_err(|_| BastionError::AuthFailed("等待控制端认证消息超时".into()))??;
+    let client_auth: ClientAuth = tokio::time::timeout(Duration::from_secs(12), ctrl.recv_json(stream))
+        .await
+        .map_err(|_| BastionError::AuthFailed("等待控制端认证消息超时".into()))??;
 
     // Verify controller genuinely holds its Ed25519 private key
     verify_ed25519_sig(
@@ -769,38 +821,31 @@ where
             } else {
                 // Brief constant-time backoff against password brute force
                 tokio::time::sleep(Duration::from_millis(800)).await;
-                let _ = write_ctrl_json(
-                    stream,
-                    &ctrl_aead,
-                    CTRL_DIR_HOST_TO_CLIENT,
-                    &mut tx_seq,
-                    &ServerAuthReply::NeedPassword {
-                        verification_code: derived.verification_code.clone(),
-                        message: "访问密码错误，请重试".into(),
-                    },
-                )
-                .await;
+                let _ = ctrl
+                    .send_json(
+                        stream,
+                        &ServerAuthReply::NeedPassword {
+                            verification_code: derived.verification_code.clone(),
+                            message: "访问密码错误，请重试".into(),
+                        },
+                    )
+                    .await;
                 return Ok(None);
             }
         } else {
-            let _ = write_ctrl_json(
-                stream,
-                &ctrl_aead,
-                CTRL_DIR_HOST_TO_CLIENT,
-                &mut tx_seq,
-                &ServerAuthReply::Rejected {
-                    reason: "被控设备未设置访问密码，请在对方设备上同意连接请求".into(),
-                },
-            )
-            .await;
+            let _ = ctrl
+                .send_json(
+                    stream,
+                    &ServerAuthReply::Rejected {
+                        reason: "被控设备未设置访问密码，请在对方设备上同意连接请求".into(),
+                    },
+                )
+                .await;
             return Ok(None);
         }
     } else if host_identity.allow_approval {
-        write_ctrl_json(
+        ctrl.send_json(
             stream,
-            &ctrl_aead,
-            CTRL_DIR_HOST_TO_CLIENT,
-            &mut tx_seq,
             &ServerAuthReply::PendingApproval {
                 verification_code: derived.verification_code.clone(),
                 allow_password: has_password,
@@ -828,31 +873,27 @@ where
                 true
             }
             ApprovalDecision::Reject => {
-                let _ = write_ctrl_json(
-                    stream,
-                    &ctrl_aead,
-                    CTRL_DIR_HOST_TO_CLIENT,
-                    &mut tx_seq,
-                    &ServerAuthReply::Rejected {
-                        reason: "对方拒绝了远程控制请求".into(),
-                    },
-                )
-                .await;
+                let _ = ctrl
+                    .send_json(
+                        stream,
+                        &ServerAuthReply::Rejected {
+                            reason: "对方拒绝了远程控制请求".into(),
+                        },
+                    )
+                    .await;
                 return Ok(None);
             }
         }
     } else {
-        let _ = write_ctrl_json(
-            stream,
-            &ctrl_aead,
-            CTRL_DIR_HOST_TO_CLIENT,
-            &mut tx_seq,
-            &ServerAuthReply::NeedPassword {
-                verification_code: derived.verification_code.clone(),
-                message: "请输入被控设备的访问密码".into(),
-            },
-        )
-        .await;
+        let _ = ctrl
+            .send_json(
+                stream,
+                &ServerAuthReply::NeedPassword {
+                    verification_code: derived.verification_code.clone(),
+                    message: "请输入被控设备的访问密码".into(),
+                },
+            )
+            .await;
         return Ok(None);
     };
 
@@ -873,7 +914,7 @@ where
         requested_codec: client_auth.codec,
     };
 
-    Ok(Some((approved, ServerHandshakeResponder { ctrl_aead, tx_seq })))
+    Ok(Some((approved, ServerHandshakeResponder { ctrl })))
 }
 
 #[cfg(test)]
@@ -1187,7 +1228,6 @@ mod tests {
         let s_task2 = tokio::spawn(async move {
             server_handshake(&mut s2, &host_clone2, |_req| async move {
                 let _ = started_tx.send(());
-                // Simulate a user who never clicks Approve/Reject
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 ApprovalDecision::Reject
             })
@@ -1211,7 +1251,6 @@ mod tests {
             .await;
         });
         started_rx.await.unwrap();
-        // Controller cancels/closes socket
         c_task2.abort();
         let srv_res = tokio::time::timeout(Duration::from_secs(2), s_task2)
             .await
@@ -1230,6 +1269,9 @@ mod tests {
         let client_raw = br#"{"version":2}"#;
         let mut hello = ServerHello {
             version: PEER_PROTOCOL_VERSION,
+            min_version: Some(MIN_SUPPORTED_PEER_PROTOCOL_VERSION),
+            max_version: Some(PEER_PROTOCOL_VERSION),
+            capabilities: default_peer_capabilities(),
             device_id: host.device_id.clone(),
             device_name: host.device_name.clone(),
             ed25519_pub_b64: host.pubkey_b64().unwrap(),
@@ -1245,7 +1287,6 @@ mod tests {
         hello.sig_b64 = host.sign_b64(&sig_in).unwrap();
         verify_server_hello_signature(client_raw, &hello).unwrap();
 
-        // Tampering with device_id, device_name, auth_hint, allow_approval, or account_tag fails!
         for mut tampered in [
             {
                 let mut h = hello.clone();
@@ -1273,5 +1314,64 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn negotiates_version_ranges_and_deserializes_legacy_hellos_without_capabilities() {
+        assert_eq!(negotiate_peer_version(1, None, None), Some(1));
+        assert_eq!(negotiate_peer_version(2, None, None), Some(2));
+        assert_eq!(negotiate_peer_version(2, Some(1), Some(2)), Some(2));
+        // Future v3 client supporting v2..=v3 negotiates down to v2 cleanly
+        assert_eq!(negotiate_peer_version(3, Some(2), Some(3)), Some(2));
+        // Future v3-only client is rejected cleanly
+        assert_eq!(negotiate_peer_version(3, Some(3), Some(3)), None);
+        assert_eq!(negotiate_peer_version(0, None, None), None);
+
+        // Legacy JSON missing min_version/max_version/capabilities deserializes with defaults
+        let legacy_client: ClientHello = serde_json::from_str(
+            r#"{
+                "version": 2,
+                "device_id": "111222333",
+                "device_name": "Legacy",
+                "ed25519_pub_b64": "pub",
+                "x25519_pub_b64": "xpub",
+                "nonce_b64": "nonce"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_client.min_version, None);
+        assert_eq!(legacy_client.max_version, None);
+        assert!(legacy_client.capabilities.is_empty());
+    }
+
+    #[tokio::test]
+    async fn framed_ctrl_channel_round_trips_and_enforces_direction_and_sequence() {
+        let key = [0x42u8; 32];
+        let mut client_ch = FramedCtrlChannel::client(&key).unwrap();
+        let mut host_ch = FramedCtrlChannel::host(&key).unwrap();
+        let (mut c_stream, mut h_stream) = tokio::io::duplex(4096);
+
+        let reply = ServerAuthReply::Approved {
+            width: 1920,
+            height: 1080,
+        };
+        host_ch.send_json(&mut h_stream, &reply).await.unwrap();
+        let got: ServerAuthReply = client_ch.recv_json(&mut c_stream).await.unwrap();
+        assert!(matches!(
+            got,
+            ServerAuthReply::Approved {
+                width: 1920,
+                height: 1080
+            }
+        ));
+
+        // Same-direction misrouting must fail AEAD verification
+        let mut wrong_dir_rx = FramedCtrlChannel::host(&key).unwrap();
+        host_ch.send_json(&mut h_stream, &reply).await.unwrap();
+        let err = wrong_dir_rx
+            .recv_json::<_, ServerAuthReply>(&mut c_stream)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BastionError::AuthFailed(_)));
     }
 }

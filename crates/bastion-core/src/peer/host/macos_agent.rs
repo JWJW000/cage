@@ -20,6 +20,7 @@ pub(super) const MACOS_O_NONBLOCK: i32 = 0x0004;
 
 /// Parses `security find-identity -v -p codesigning` stdout and selects the best stable
 /// signing identity (preferring Apple Developer ID Application, then our persistent local signer).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_codesign_identities(stdout: &str) -> Option<(String, String)> {
     let mut local_match: Option<(String, String)> = None;
     for line in stdout.lines() {
@@ -587,10 +588,10 @@ impl Drop for AgentPidGuard {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 struct FileUnlinkGuard(PathBuf);
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 impl Drop for FileUnlinkGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);

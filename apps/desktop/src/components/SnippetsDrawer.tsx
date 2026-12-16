@@ -1,7 +1,7 @@
 import { CornerDownLeft, Play, Plus, Search, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { deleteSnippet, upsertSnippet } from "../api";
-import type { CommandSnippet } from "../types";
+import { parseIpcError, type CommandSnippet } from "../types";
 import { Button, DrawerShell, Field, TextInput } from "./ui";
 
 interface SnippetsDrawerProps {
@@ -60,7 +60,7 @@ export function SnippetsDrawer({
       setCommand("");
       await onRefresh();
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     }
   };
 
@@ -139,7 +139,11 @@ export function SnippetsDrawer({
                   size="icon"
                   className="snippet-delete-btn"
                   title="删除"
-                  onClick={() => void deleteSnippet(snip.id).then(onRefresh)}
+                  onClick={() =>
+                    void deleteSnippet(snip.id)
+                      .then(onRefresh)
+                      .catch((err) => onNotify(parseIpcError(err).message, true))
+                  }
                 >
                   <Trash2 size={12} />
                 </Button>

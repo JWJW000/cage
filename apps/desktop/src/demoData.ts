@@ -8,8 +8,14 @@ import {
   type ConnectRequest,
   type DesktopConnectRequest,
   type DesktopInputEvent,
+  type DiscoveredPeer,
+  type GithubDeviceStartResult,
   type HostProfile,
   type LocalSshKeyInfo,
+  type LocalStreamPermissions,
+  type PeerGithubPollResponse,
+  type PeerHostConfigUpdate,
+  type PeerRuntimeStatus,
   type ServerTelemetry,
   type SessionSummary,
   type SftpDirListing,
@@ -71,7 +77,7 @@ const DEMO_HOSTS: HostProfile[] = [
     id: "demo-gpu",
     name: "gpu-train-a100",
     protocol: "ssh",
-    hostname: "192.168.50.12",
+    hostname: "198.51.100.12",
     port: 22,
     username: "mlops",
     auth_kind: "agent",
@@ -112,9 +118,9 @@ const DEMO_HOSTS: HostProfile[] = [
     id: "demo-linux-vnc",
     name: "lab-ubuntu-gui",
     protocol: "vnc",
-    hostname: "117.161.16.45",
+    hostname: "198.51.100.45",
     port: 5900,
-    username: "ubuntu22",
+    username: "demo",
     auth_kind: "password",
     identity_file: null,
     proxy_jump: "bastion-edge",
@@ -363,7 +369,7 @@ export class DemoBackend {
       local_keys: structuredClone(this.localKeys),
       settings: structuredClone(this.settings),
       ssh_agent_available: true,
-      default_user: "jw000",
+      default_user: "demo",
     };
   }
 
@@ -403,7 +409,7 @@ export class DemoBackend {
 
   checkForUpdates(): UpdateCheckResult {
     return {
-      current_version: "0.1.0",
+      current_version: "0.15.0",
       available: true,
       version: "0.2.0",
       date: new Date().toISOString(),
@@ -466,14 +472,14 @@ export class DemoBackend {
       label: "本地 · zsh",
       hostname: "localhost",
       port: 0,
-      username: "jw000",
+      username: "demo",
       connected_at: new Date().toISOString(),
       kind: "local",
     };
     this.sessions.set(sid, summary);
     this.lineBuffers.set(sid, "");
     setTimeout(() => {
-      this.emitText(sid, `\x1b[32mjw000@macbook\x1b[0m:\x1b[34m~\x1b[0m % `);
+      this.emitText(sid, `\x1b[32mdemo@macbook\x1b[0m:\x1b[34m~\x1b[0m % `);
     }, 40);
     return summary;
   }
@@ -1117,6 +1123,192 @@ export class DemoBackend {
     }
     if (cur) parsed.push(cur);
     this.sshConfigHosts = parsed;
+  }
+
+  peerStatus: PeerRuntimeStatus = {
+    device_id: "482910374",
+    formatted_device_id: "482 910 374",
+    device_name: "MacBook Pro",
+    pubkey_b64: "demo-self-pubkey",
+    fingerprint: "a1b2c3d4e5f60718",
+    host_enabled: false,
+    allow_approval: true,
+    has_access_password: false,
+    relay_addr: null,
+    account_username: null,
+    has_relay_token: false,
+    relay_connected: false,
+    relay_error: null,
+    lan_listen_port: null,
+    lan_addrs: ["198.51.100.48"],
+    active_incoming: [],
+    trusted_peers: [],
+    permissions: {
+      screen_recording: true,
+      accessibility: true,
+      agent_ready: true,
+      supported: true,
+      stable_signer: false,
+      signer_name: null,
+    },
+  };
+
+  discoveredPeers: DiscoveredPeer[] = [
+    {
+      device_id: "739204815",
+      device_name: "Mac mini",
+      pubkey_b64: "demo-macmini-pubkey",
+      fingerprint: "98f7e6d5c4b3a210",
+      os: "macOS",
+      arch: "aarch64",
+      lan_addrs: ["198.51.100.117:21118"],
+      via_lan: true,
+      via_relay: true,
+      has_password: true,
+      allow_approval: true,
+      is_trusted: false,
+      last_seen_ms: Date.now(),
+    },
+  ];
+
+  githubPollCount = 0;
+
+  getPeerStatus(): PeerRuntimeStatus {
+    return structuredClone(this.peerStatus);
+  }
+
+  updatePeerConfig(patch: PeerHostConfigUpdate): PeerRuntimeStatus {
+    if (patch.device_name != null && patch.device_name.trim()) {
+      this.peerStatus.device_name = patch.device_name.trim();
+    }
+    if (patch.host_enabled != null) {
+      this.peerStatus.host_enabled = patch.host_enabled;
+      this.peerStatus.lan_listen_port = patch.host_enabled ? 21118 : null;
+    }
+    if (patch.allow_approval != null) {
+      this.peerStatus.allow_approval = patch.allow_approval;
+    }
+    if (patch.access_password != null) {
+      this.peerStatus.has_access_password = patch.access_password.trim().length > 0;
+    }
+    if (patch.relay_addr != null) {
+      const cleaned = patch.relay_addr.trim();
+      this.peerStatus.relay_addr = cleaned
+        ? cleaned.includes(":")
+          ? cleaned
+          : `${cleaned}:24433`
+        : null;
+      this.peerStatus.relay_connected = Boolean(
+        this.peerStatus.host_enabled && this.peerStatus.relay_addr,
+      );
+    }
+    if (patch.relay_token != null) {
+      this.peerStatus.has_relay_token = patch.relay_token.trim().length > 0;
+    }
+    return structuredClone(this.peerStatus);
+  }
+
+  discoverPeers(): DiscoveredPeer[] {
+    return structuredClone(this.discoveredPeers);
+  }
+
+  revokeTrustedPeer(pubkeyB64: string): PeerRuntimeStatus {
+    this.peerStatus.trusted_peers = this.peerStatus.trusted_peers.filter(
+      (p) => p.pubkey_b64 !== pubkeyB64,
+    );
+    return structuredClone(this.peerStatus);
+  }
+
+  disconnectIncomingPeers(): number {
+    const n = this.peerStatus.active_incoming.length;
+    this.peerStatus.active_incoming = [];
+    return n;
+  }
+
+  requestLocalStreamPermissions(): LocalStreamPermissions {
+    return {
+      screen_recording: true,
+      accessibility: true,
+      agent_ready: true,
+      supported: true,
+      stable_signer: this.peerStatus.permissions.stable_signer ?? false,
+      signer_name: this.peerStatus.permissions.signer_name ?? null,
+    };
+  }
+
+  setupLocalStreamSigner(): LocalStreamPermissions {
+    this.peerStatus.permissions = {
+      ...this.peerStatus.permissions,
+      stable_signer: true,
+      signer_name: "BastionStream Local Signer",
+    };
+    return structuredClone(this.peerStatus.permissions);
+  }
+
+  peerAccountRegister(
+    relayAddr: string,
+    username: string,
+    password: string,
+  ): PeerRuntimeStatus {
+    const cleanedAddr = relayAddr.trim();
+    const normUser = username.trim().toLowerCase();
+    if (!cleanedAddr) throw new Error("请输入有效的中继服务器地址");
+    if (normUser.length < 3) throw new Error("账号长度需在 3 到 48 个字符之间");
+    if (password.length < 6) throw new Error("账号密码至少 6 位");
+    this.peerStatus.relay_addr = cleanedAddr.includes(":")
+      ? cleanedAddr
+      : `${cleanedAddr}:24433`;
+    this.peerStatus.account_username = normUser;
+    this.peerStatus.host_enabled = true;
+    this.peerStatus.relay_connected = true;
+    this.peerStatus.lan_listen_port = 21118;
+    for (const p of this.discoveredPeers) {
+      p.same_account = true;
+      p.is_trusted = true;
+    }
+    return structuredClone(this.peerStatus);
+  }
+
+  peerAccountLogout(): PeerRuntimeStatus {
+    this.peerStatus.account_username = null;
+    for (const p of this.discoveredPeers) {
+      p.same_account = false;
+      p.is_trusted = false;
+    }
+    return structuredClone(this.peerStatus);
+  }
+
+  peerGithubDeviceStart(relayAddr: string): GithubDeviceStartResult {
+    const cleanedAddr = relayAddr.trim();
+    if (!cleanedAddr) throw new Error("请输入有效的中继服务器地址");
+    this.githubPollCount = 0;
+    return {
+      flow_id: `demo-gh-${Date.now()}`,
+      user_code: "BSTN-2026",
+      verification_uri: "https://github.com/login/device",
+      expires_in: 900,
+      interval: 1,
+    };
+  }
+
+  peerGithubDevicePoll(relayAddr: string): PeerGithubPollResponse {
+    this.githubPollCount += 1;
+    if (this.githubPollCount < 2) {
+      return { state: "pending", interval: 1 };
+    }
+    const cleanedAddr = relayAddr.trim();
+    this.peerStatus.relay_addr = cleanedAddr.includes(":")
+      ? cleanedAddr
+      : `${cleanedAddr}:24433`;
+    this.peerStatus.account_username = "@octocat";
+    this.peerStatus.host_enabled = true;
+    this.peerStatus.relay_connected = true;
+    this.peerStatus.lan_listen_port = 21118;
+    for (const p of this.discoveredPeers) {
+      p.same_account = true;
+      p.is_trusted = true;
+    }
+    return { state: "completed", status: structuredClone(this.peerStatus) };
   }
 }
 

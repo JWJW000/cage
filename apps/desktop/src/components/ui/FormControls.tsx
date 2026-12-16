@@ -1,18 +1,22 @@
 import { Eye, EyeOff } from "lucide-react";
-import { useState, type InputHTMLAttributes, type ReactNode } from "react";
+import { useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
 
 export function Field({
   label,
+  htmlFor,
   full = false,
   children,
 }: {
   label: string;
+  htmlFor?: string;
   full?: boolean;
   children: ReactNode;
 }) {
   return (
     <div className={`ui-field${full ? " is-full" : ""}`}>
-      <label className="ui-field-label">{label}</label>
+      <label className="ui-field-label" htmlFor={htmlFor}>
+        {label}
+      </label>
       {children}
     </div>
   );
@@ -89,20 +93,37 @@ export function SegmentedControl<T extends string>({
   fullWidth?: boolean;
   testId?: string;
 }) {
+  const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
   return (
     <div
       role="tablist"
       data-testid={testId}
       className={`ui-segmented${fullWidth ? " is-full" : ""}`}
     >
-      {options.map((opt) => (
+      {options.map((opt, idx) => (
         <button
           key={opt.value}
+          ref={(el) => {
+            btnRefs.current[idx] = el;
+          }}
           type="button"
           role="tab"
           aria-selected={value === opt.value}
           className={`ui-segment-item${value === opt.value ? " is-active" : ""}`}
           onClick={() => onChange(opt.value)}
+          onKeyDown={(e) => {
+            if (options.length <= 1) return;
+            let nextIdx = -1;
+            if (e.key === "ArrowRight") nextIdx = (idx + 1) % options.length;
+            else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + options.length) % options.length;
+            else if (e.key === "Home") nextIdx = 0;
+            else if (e.key === "End") nextIdx = options.length - 1;
+            if (nextIdx >= 0) {
+              e.preventDefault();
+              onChange(options[nextIdx].value);
+              btnRefs.current[nextIdx]?.focus();
+            }
+          }}
         >
           {opt.label}
         </button>

@@ -16,8 +16,81 @@ use bastion_core::vault::{self, BastionSettings, CommandSnippet, HostProfile, Tu
 use bastion_core::{load_workspace_bootstrap, BastionError, WorkspaceBootstrap};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tauri::{AppHandle, Emitter, State};
+
+pub(crate) const MAX_SFTP_DIR_LIMIT: usize = 20_000;
+pub(crate) const MAX_SFTP_WRITE_BYTES: usize = 4 * 1024 * 1024;
+static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+static MONO_FONTS_CACHE: OnceLock<Vec<MonoFontOption>> = OnceLock::new();
+
+fn clamp_sftp_limit(limit: Option<usize>, default_limit: usize) -> usize {
+    limit.unwrap_or(default_limit).clamp(1, MAX_SFTP_DIR_LIMIT)
+}
+
+fn validate_sftp_write_size(byte_len: usize) -> Result<(), BastionError> {
+    if byte_len > MAX_SFTP_WRITE_BYTES {
+        return Err(BastionError::InvalidInput(
+            "文件体积超过 4 MiB 在线编辑上限".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn next_transfer_id(prefix: &str) -> String {
+    let seq = NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{seq}")
+}
+
+fn resolve_macos_privacy_url(pane: &str) -> Result<&'static str, BastionError> {
+    match pane.trim() {
+        "screen_recording" => {
+            Ok("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        }
+        "accessibility" => {
+            Ok("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        }
+        _ => Err(BastionError::SafetyBlocked(
+            "仅支持打开系统屏幕录制或辅助功能设置".into(),
+        )),
+    }
+}
+
+fn validate_external_url(url: &str) -> Result<&str, BastionError> {
+    let clean = url.trim();
+    if clean.len() > 2048
+        || clean.chars().any(char::is_control)
+        || !(clean.starts_with("https://") || clean.starts_with("http://"))
+    {
+        return Err(BastionError::SafetyBlocked(
+            "仅允许打开 http:// 或 https:// 链接".into(),
+        ));
+    }
+    Ok(clean)
+}
+
+fn validate_local_port(port: u16) -> Result<String, BastionError> {
+    if port == 0 {
+        return Err(BastionError::InvalidInput("无效端口号".into()));
+    }
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+#[cfg(target_os = "macos")]
+async fn spawn_and_reap_open(args: Vec<String>) -> Result<(), String> {
+    let mut child = tokio::process::Command::new("/usr/bin/open")
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| err_to_ipc(BastionError::Io(e)))?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
+}
 
 fn err_to_ipc(err: BastionError) -> String {
     err.to_structured_json().to_string()
@@ -100,7 +173,7 @@ pub async fn upsert_ssh_config_host(
         } else if let Some(ref ok) = old_key {
             if ok != &new_key {
                 if let Some(existing_pw) = keychain::get_host_password(ok) {
-                    let _ = keychain::save_host_password(&new_key, &existing_pw);
+                    keychain::save_host_password(&new_key, &existing_pw).map_err(err_to_ipc)?;
                     let _ = keychain::delete_host_password(ok);
                 }
             }
@@ -158,22 +231,6 @@ pub async fn write_ssh_config_raw(
 }
 
 #[tauri::command]
-pub async fn save_host_password(host_id: String, password: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        keychain::save_host_password(&host_id, &password).map_err(err_to_ipc)
-    })
-    .await
-    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
-}
-
-#[tauri::command]
-pub async fn delete_host_password(host_id: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || keychain::delete_host_password(&host_id).map_err(err_to_ipc))
-        .await
-        .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))?
-}
-
-#[tauri::command]
 pub async fn upsert_tunnel(spec: TunnelSpec) -> Result<TunnelSpec, String> {
     tokio::task::spawn_blocking(move || vault::upsert_tunnel(spec).map_err(err_to_ipc))
         .await
@@ -228,13 +285,7 @@ pub async fn cancel_connect(
     connect_id: String,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
-    let mut map = state.active_connects.lock().await;
-    if let Some(abort_handle) = map.remove(&connect_id) {
-        abort_handle.abort();
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    Ok(state.active_connects.cancel(&connect_id).await)
 }
 
 #[tauri::command]
@@ -245,26 +296,26 @@ pub async fn connect_ssh(
     connect_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SessionSummary, String> {
-    let keychain_key = req
-        .host_id
-        .clone()
-        .or_else(|| {
-            req.name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|n| format!("ssh-config::{n}"))
-        });
+    let keychain_key = req.host_id.clone().or_else(|| {
+        req.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("ssh-config::{n}"))
+    });
     let auth_lower = req.auth_kind.trim().to_ascii_lowercase();
     let has_inline_password = !req.password.as_deref().unwrap_or("").is_empty();
 
-    if has_inline_password && save_password_to_keychain.unwrap_or(false) {
-        if let (Some(kid), Some(pw)) = (keychain_key.clone(), req.password.clone()) {
-            tokio::task::spawn_blocking(move || {
-                let _ = keychain::save_host_password(&kid, &pw);
-            });
+    // Defer persisting the password to macOS Keychain until SSH auth actually succeeds.
+    let pending_keychain_save = if has_inline_password && save_password_to_keychain.unwrap_or(false)
+    {
+        match (keychain_key.clone(), req.password.clone()) {
+            (Some(kid), Some(pw)) => Some((kid, pw)),
+            _ => None,
         }
-    }
+    } else {
+        None
+    };
 
     // Never block TCP dial / SSH handshake on macOS Keychain subprocesses:
     // - "password" mode: prefetch Keychain concurrently with DNS + TCP + KEX (0ms critical path).
@@ -333,17 +384,21 @@ pub async fn connect_ssh(
             .await
     });
 
-    if let Some(ref cid) = connect_id {
-        let mut map = state.active_connects.lock().await;
-        if let Some(prev) = map.insert(cid.clone(), task.abort_handle()) {
-            prev.abort();
-        }
-    }
+    let connect_token = if let Some(ref cid) = connect_id {
+        Some(
+            state
+                .active_connects
+                .register(cid, task.abort_handle())
+                .await,
+        )
+    } else {
+        None
+    };
 
     let join_res = task.await;
 
-    if let Some(ref cid) = connect_id {
-        state.active_connects.lock().await.remove(cid);
+    if let (Some(ref cid), Some(tok)) = (&connect_id, connect_token) {
+        state.active_connects.finish(cid, tok).await;
     }
 
     let summary = match join_res {
@@ -360,6 +415,10 @@ pub async fn connect_ssh(
         }
         Err(e) => return Err(err_to_ipc(BastionError::Ssh(format!("连接任务异常: {e}")))),
     };
+
+    if let Some((kid, pw)) = pending_keychain_save {
+        let _ = tokio::task::spawn_blocking(move || keychain::save_host_password(&kid, &pw)).await;
+    }
 
     // Auto-start any saved tunnels bound to this host_id in the background so terminal opens immediately
     if let Some(hid) = summary.host_id.clone() {
@@ -404,13 +463,16 @@ pub async fn connect_desktop(
     let keychain_key = req.host_id.clone();
     let has_inline_password = !req.password.as_deref().unwrap_or("").is_empty();
 
-    if has_inline_password && save_password_to_keychain.unwrap_or(false) {
-        if let (Some(kid), Some(pw)) = (keychain_key.clone(), req.password.clone()) {
-            tokio::task::spawn_blocking(move || {
-                let _ = keychain::save_host_password(&kid, &pw);
-            });
+    // Defer persisting the password to macOS Keychain until RDP/VNC auth succeeds.
+    let pending_keychain_save = if has_inline_password && save_password_to_keychain.unwrap_or(false)
+    {
+        match (keychain_key.clone(), req.password.clone()) {
+            (Some(kid), Some(pw)) => Some((kid, pw)),
+            _ => None,
         }
-    }
+    } else {
+        None
+    };
 
     let resolve_password: Option<LazyPasswordResolver> = if !has_inline_password {
         keychain_key.map(|kid| {
@@ -476,29 +538,41 @@ pub async fn connect_desktop(
             .await
     });
 
-    if let Some(ref cid) = connect_id {
-        let mut map = state.active_connects.lock().await;
-        if let Some(prev) = map.insert(cid.clone(), task.abort_handle()) {
-            prev.abort();
-        }
-    }
+    let connect_token = if let Some(ref cid) = connect_id {
+        Some(
+            state
+                .active_connects
+                .register(cid, task.abort_handle())
+                .await,
+        )
+    } else {
+        None
+    };
 
     let join_res = task.await;
 
-    if let Some(ref cid) = connect_id {
-        state.active_connects.lock().await.remove(cid);
+    if let (Some(ref cid), Some(tok)) = (&connect_id, connect_token) {
+        state.active_connects.finish(cid, tok).await;
     }
 
-    match join_res {
-        Ok(Ok(summary)) => Ok(summary),
-        Ok(Err(e)) => Err(err_to_ipc(e)),
-        Err(e) if e.is_cancelled() => Err(serde_json::json!({
-            "code": "CANCELLED",
-            "message": "已取消连接",
-        })
-        .to_string()),
-        Err(e) => Err(err_to_ipc(BastionError::Desktop(format!("连接任务异常: {e}")))),
+    let summary = match join_res {
+        Ok(Ok(summary)) => summary,
+        Ok(Err(e)) => return Err(err_to_ipc(e)),
+        Err(e) if e.is_cancelled() => {
+            return Err(serde_json::json!({
+                "code": "CANCELLED",
+                "message": "已取消连接",
+            })
+            .to_string())
+        }
+        Err(e) => return Err(err_to_ipc(BastionError::Desktop(format!("连接任务异常: {e}")))),
+    };
+
+    if let Some((kid, pw)) = pending_keychain_save {
+        let _ = tokio::task::spawn_blocking(move || keychain::save_host_password(&kid, &pw)).await;
     }
+
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -543,17 +617,21 @@ pub async fn connect_peer_desktop(
             .await
     });
 
-    if let Some(ref cid) = connect_id {
-        let mut map = state.active_connects.lock().await;
-        if let Some(prev) = map.insert(cid.clone(), task.abort_handle()) {
-            prev.abort();
-        }
-    }
+    let connect_token = if let Some(ref cid) = connect_id {
+        Some(
+            state
+                .active_connects
+                .register(cid, task.abort_handle())
+                .await,
+        )
+    } else {
+        None
+    };
 
     let join_res = task.await;
 
-    if let Some(ref cid) = connect_id {
-        state.active_connects.lock().await.remove(cid);
+    if let (Some(ref cid), Some(tok)) = (&connect_id, connect_token) {
+        state.active_connects.finish(cid, tok).await;
     }
 
     match join_res {
@@ -692,26 +770,11 @@ pub async fn peer_github_device_poll(
 }
 
 #[tauri::command]
-pub fn open_macos_privacy_pane(pane: String) -> Result<(), String> {
-    let url = match pane.trim() {
-        "screen_recording" => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-        }
-        "accessibility" => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-        }
-        _ => {
-            return Err(err_to_ipc(BastionError::SafetyBlocked(
-                "仅支持打开系统屏幕录制或辅助功能设置".into(),
-            )));
-        }
-    };
+pub async fn open_macos_privacy_pane(pane: String) -> Result<(), String> {
+    let url = resolve_macos_privacy_url(&pane).map_err(err_to_ipc)?;
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/open")
-            .arg(url)
-            .spawn()
-            .map_err(|e| err_to_ipc(BastionError::Io(e)))?;
+        spawn_and_reap_open(vec![url.to_string()]).await?;
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -832,15 +895,6 @@ pub async fn terminal_resize(
 }
 
 #[tauri::command]
-pub async fn list_active_sessions(state: State<'_, AppState>) -> Result<Vec<SessionSummary>, String> {
-    let mut list = state.ssh.list().await;
-    list.extend(state.local_pty.list().await);
-    list.extend(state.desktop.list().await);
-    list.sort_by_key(|s| s.connected_at);
-    Ok(list)
-}
-
-#[tauri::command]
 pub async fn poll_server_telemetry(
     session_id: String,
     state: State<'_, AppState>,
@@ -859,7 +913,7 @@ pub async fn sftp_list_dir(
     state: State<'_, AppState>,
 ) -> Result<SftpDirListing, String> {
     let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
-    let lim = limit.unwrap_or(sftp::DEFAULT_DIR_LIMIT);
+    let lim = clamp_sftp_limit(limit, sftp::DEFAULT_DIR_LIMIT);
     sftp::list_dir_limited(&entry.session, &path, lim)
         .await
         .map_err(err_to_ipc)
@@ -874,7 +928,7 @@ pub async fn sftp_search_dir(
     state: State<'_, AppState>,
 ) -> Result<SftpDirListing, String> {
     let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
-    let lim = limit.unwrap_or(sftp::DEFAULT_SEARCH_LIMIT);
+    let lim = clamp_sftp_limit(limit, sftp::DEFAULT_SEARCH_LIMIT);
     sftp::search_dir(&entry.session, &path, &query, lim)
         .await
         .map_err(err_to_ipc)
@@ -911,6 +965,7 @@ pub async fn sftp_write_text(
     content: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    validate_sftp_write_size(content.len()).map_err(err_to_ipc)?;
     let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
     sftp::write_text_file(&entry.session, &remote_path, &content)
         .await
@@ -926,7 +981,7 @@ pub async fn sftp_upload(
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
     let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
-    let transfer_id = format!("up-{}", chrono::Utc::now().timestamp_millis());
+    let transfer_id = next_transfer_id("up");
     sftp::upload_file(
         &entry.session,
         &PathBuf::from(local_path),
@@ -949,7 +1004,7 @@ pub async fn sftp_download(
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
     let entry = state.ssh.get(&session_id).await.map_err(err_to_ipc)?;
-    let transfer_id = format!("down-{}", chrono::Utc::now().timestamp_millis());
+    let transfer_id = next_transfer_id("down");
     sftp::download_file(
         &entry.session,
         &remote_path,
@@ -1111,115 +1166,129 @@ pub struct MonoFontOption {
     pub value: String,
 }
 
-#[tauri::command]
-pub async fn list_mono_fonts() -> Result<Vec<MonoFontOption>, String> {
-    tokio::task::spawn_blocking(|| {
-        let mut dirs_to_scan: Vec<PathBuf> = vec![
-            PathBuf::from("/System/Library/Fonts"),
-            PathBuf::from("/Library/Fonts"),
-        ];
-        if let Some(home) = dirs::home_dir() {
-            dirs_to_scan.push(home.join("Library/Fonts"));
-        }
+fn scan_mono_fonts() -> Vec<MonoFontOption> {
+    let mut dirs_to_scan: Vec<PathBuf> = vec![
+        PathBuf::from("/System/Library/Fonts"),
+        PathBuf::from("/Library/Fonts"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        dirs_to_scan.push(home.join("Library/Fonts"));
+    }
 
-        let mut filenames = Vec::new();
-        for dir in dirs_to_scan {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        filenames.push(name.to_ascii_lowercase());
+    let mut filenames = Vec::new();
+    for dir in dirs_to_scan {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    filenames.push(name.to_ascii_lowercase());
+                }
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    if let Ok(sub_entries) = std::fs::read_dir(entry.path()) {
+                        for sub in sub_entries.flatten() {
+                            if let Some(sub_name) = sub.file_name().to_str() {
+                                filenames.push(sub_name.to_ascii_lowercase());
+                            }
+                        }
                     }
                 }
             }
         }
+    }
 
-        let has_font = |needle: &str| filenames.iter().any(|f| f.contains(needle));
+    let has_font = |needle: &str| filenames.iter().any(|f| f.contains(needle));
 
-        let mut out = vec![MonoFontOption {
-            label: "SF Mono".into(),
-            value: "ui-monospace, \"SF Mono\", Menlo, monospace".into(),
-        }];
+    let mut out = vec![MonoFontOption {
+        label: "SF Mono".into(),
+        value: "ui-monospace, \"SF Mono\", Menlo, monospace".into(),
+    }];
 
-        let candidates: &[(&str, &str, &str)] = &[
-            (
-                "jetbrainsmononerdfontmono",
-                "JetBrainsMono Nerd Font Mono",
-                "\"JetBrainsMono Nerd Font Mono\", \"JetBrainsMono Nerd Font\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "jetbrainsmononerdfont",
-                "JetBrainsMono Nerd Font",
-                "\"JetBrainsMono Nerd Font\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "jetbrainsmono",
-                "JetBrains Mono",
-                "\"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "firacodenerdfont",
-                "FiraCode Nerd Font",
-                "\"FiraCode Nerd Font\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "firacode",
-                "Fira Code",
-                "\"Fira Code\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "meslolgs",
-                "MesloLGS NF",
-                "\"MesloLGS NF\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "maplemono",
-                "Maple Mono",
-                "\"Maple Mono\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "cascadia",
-                "Cascadia Code",
-                "\"Cascadia Code\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "hack",
-                "Hack",
-                "\"Hack\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "iosevka",
-                "Iosevka",
-                "\"Iosevka\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "sourcecodepro",
-                "Source Code Pro",
-                "\"Source Code Pro\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-            (
-                "ibmplexmono",
-                "IBM Plex Mono",
-                "\"IBM Plex Mono\", ui-monospace, \"SF Mono\", Menlo, monospace",
-            ),
-        ];
+    let candidates: &[(&str, &str, &str)] = &[
+        (
+            "jetbrainsmononerdfontmono",
+            "JetBrainsMono Nerd Font Mono",
+            "\"JetBrainsMono Nerd Font Mono\", \"JetBrainsMono Nerd Font\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "jetbrainsmononerdfont",
+            "JetBrainsMono Nerd Font",
+            "\"JetBrainsMono Nerd Font\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "jetbrainsmono",
+            "JetBrains Mono",
+            "\"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "firacodenerdfont",
+            "FiraCode Nerd Font",
+            "\"FiraCode Nerd Font\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "firacode",
+            "Fira Code",
+            "\"Fira Code\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "meslolgs",
+            "MesloLGS NF",
+            "\"MesloLGS NF\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "maplemono",
+            "Maple Mono",
+            "\"Maple Mono\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "cascadia",
+            "Cascadia Code",
+            "\"Cascadia Code\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "hack",
+            "Hack",
+            "\"Hack\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "iosevka",
+            "Iosevka",
+            "\"Iosevka\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "sourcecodepro",
+            "Source Code Pro",
+            "\"Source Code Pro\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+        (
+            "ibmplexmono",
+            "IBM Plex Mono",
+            "\"IBM Plex Mono\", ui-monospace, \"SF Mono\", Menlo, monospace",
+        ),
+    ];
 
-        for (needle, label, value) in candidates {
-            if has_font(needle) {
-                out.push(MonoFontOption {
-                    label: (*label).into(),
-                    value: (*value).into(),
-                });
-            }
+    for (needle, label, value) in candidates {
+        if has_font(needle) {
+            out.push(MonoFontOption {
+                label: (*label).into(),
+                value: (*value).into(),
+            });
         }
+    }
 
-        out.push(MonoFontOption {
-            label: "Menlo".into(),
-            value: "Menlo, Monaco, monospace".into(),
-        });
-        out
-    })
-    .await
-    .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))
+    out.push(MonoFontOption {
+        label: "Menlo".into(),
+        value: "Menlo, Monaco, monospace".into(),
+    });
+    out
+}
+
+#[tauri::command]
+pub async fn list_mono_fonts() -> Result<Vec<MonoFontOption>, String> {
+    if let Some(cached) = MONO_FONTS_CACHE.get() {
+        return Ok(cached.clone());
+    }
+    tokio::task::spawn_blocking(|| MONO_FONTS_CACHE.get_or_init(scan_mono_fonts).clone())
+        .await
+        .map_err(|e| err_to_ipc(BastionError::Ssh(e.to_string())))
 }
 
 #[tauri::command]
@@ -1265,23 +1334,15 @@ pub async fn pick_local_files() -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
-    let clean = url.trim();
-    if clean.len() > 2048
-        || clean.chars().any(char::is_control)
-        || !(clean.starts_with("https://") || clean.starts_with("http://"))
-    {
-        return Err(err_to_ipc(BastionError::SafetyBlocked(
-            "仅允许打开 http:// 或 https:// 链接".into(),
-        )));
-    }
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let clean = validate_external_url(&url).map_err(err_to_ipc)?;
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/open")
-            .arg("--")
-            .arg(clean)
-            .spawn()
-            .map_err(|e| err_to_ipc(BastionError::Io(e)))?;
+        spawn_and_reap_open(vec!["--".into(), clean.to_string()]).await?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = clean;
     }
     Ok(())
 }
@@ -1363,17 +1424,11 @@ pub async fn pick_local_save_path(default_name: String) -> Result<Option<String>
 }
 
 #[tauri::command]
-pub fn open_local_url(port: u16) -> Result<(), String> {
-    if port == 0 {
-        return Err(err_to_ipc(BastionError::InvalidInput("无效端口号".into())));
-    }
-    let url = format!("http://127.0.0.1:{port}");
+pub async fn open_local_url(port: u16) -> Result<(), String> {
+    let url = validate_local_port(port).map_err(err_to_ipc)?;
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/open")
-            .arg(&url)
-            .spawn()
-            .map_err(|e| err_to_ipc(BastionError::Io(e)))?;
+        spawn_and_reap_open(vec![url]).await?;
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1382,45 +1437,87 @@ pub fn open_local_url(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-pub fn reveal_in_finder(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() {
-        return Err(err_to_ipc(BastionError::NotFound(format!(
-            "路径不存在: {path}"
-        ))));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("/usr/bin/open")
-            .arg("-R")
-            .arg("--")
-            .arg(&p)
-            .spawn()
-            .map_err(|e| err_to_ipc(BastionError::Io(e)))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ActiveConnectRegistry;
 
     #[test]
     fn open_local_url_rejects_zero_port() {
-        assert!(open_local_url(0).is_err());
-    }
-
-    #[test]
-    fn reveal_in_finder_rejects_missing_path() {
-        assert!(reveal_in_finder("/nonexistent/bastion-test-path-xyz".into()).is_err());
+        assert!(validate_local_port(0).is_err());
+        assert_eq!(
+            validate_local_port(8080).unwrap(),
+            "http://127.0.0.1:8080"
+        );
     }
 
     #[test]
     fn open_external_url_blocks_non_http_schemes() {
-        assert!(open_external_url("file:///etc/passwd".into()).is_err());
-        assert!(open_external_url("javascript:alert(1)".into()).is_err());
-        assert!(open_external_url("ssh://root@1.2.3.4".into()).is_err());
-        assert!(open_external_url("https://example.com\nfoo".into()).is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("ssh://root@1.2.3.4").is_err());
+        assert!(validate_external_url("https://example.com\nfoo").is_err());
+        assert_eq!(
+            validate_external_url("  https://example.com/a  ").unwrap(),
+            "https://example.com/a"
+        );
+    }
+
+    #[test]
+    fn privacy_pane_whitelist_rejects_arbitrary_values() {
+        assert!(resolve_macos_privacy_url("screen_recording").is_ok());
+        assert!(resolve_macos_privacy_url("accessibility").is_ok());
+        assert!(resolve_macos_privacy_url("full_disk").is_err());
+    }
+
+    #[test]
+    fn sftp_limit_and_write_size_are_clamped() {
+        assert_eq!(clamp_sftp_limit(None, 2_000), 2_000);
+        assert_eq!(clamp_sftp_limit(Some(0), 2_000), 1);
+        assert_eq!(clamp_sftp_limit(Some(500), 2_000), 500);
+        assert_eq!(clamp_sftp_limit(Some(999_999), 2_000), MAX_SFTP_DIR_LIMIT);
+
+        assert!(validate_sftp_write_size(0).is_ok());
+        assert!(validate_sftp_write_size(MAX_SFTP_WRITE_BYTES).is_ok());
+        assert!(validate_sftp_write_size(MAX_SFTP_WRITE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn transfer_ids_are_strictly_unique() {
+        let a = next_transfer_id("up");
+        let b = next_transfer_id("up");
+        let c = next_transfer_id("down");
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert!(a.starts_with("up-"));
+        assert!(c.starts_with("down-"));
+    }
+
+    #[tokio::test]
+    async fn active_connects_stale_finish_does_not_remove_newer_handle() {
+        let reg = ActiveConnectRegistry::default();
+        let t1 =
+            tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_secs(60)).await });
+        let tok1 = reg.register("cid-1", t1.abort_handle()).await;
+
+        let t2 =
+            tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_secs(60)).await });
+        let tok2 = reg.register("cid-1", t2.abort_handle()).await;
+        assert_ne!(tok1, tok2);
+
+        // Previous task must be aborted when replaced
+        let t1_res = t1.await;
+        assert!(t1_res.is_err() && t1_res.unwrap_err().is_cancelled());
+
+        // Stale task calling finish(tok1) must NOT remove newer task (tok2)
+        assert!(!reg.finish("cid-1", tok1).await);
+
+        // Cancelling cid-1 must still abort newer task t2
+        assert!(reg.cancel("cid-1").await);
+        let t2_res = t2.await;
+        assert!(t2_res.is_err() && t2_res.unwrap_err().is_cancelled());
+
+        // Subsequent finish(tok2) returns false cleanly
+        assert!(!reg.finish("cid-1", tok2).await);
     }
 }

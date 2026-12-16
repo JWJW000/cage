@@ -127,6 +127,18 @@ fn stage_bastion_stream_sidecar() {
     let raw_root = manifest_dir.join("../../..");
     let repo_root = raw_root.canonicalize().unwrap_or(raw_root);
     let swift_src = repo_root.join("agents/bastion-stream-macos/main.swift");
+
+    // Short-circuit swiftc when an up-to-date sidecar binary already exists.
+    if let (Ok(dest_meta), Ok(src_meta)) = (fs::metadata(&dest), fs::metadata(&swift_src)) {
+        if dest_meta.is_file() && dest_meta.len() > 0 {
+            if let (Ok(dest_mtime), Ok(src_mtime)) = (dest_meta.modified(), src_meta.modified()) {
+                if dest_mtime >= src_mtime {
+                    return;
+                }
+            }
+        }
+    }
+
     let swift_target = if target.starts_with("x86_64") {
         "x86_64-apple-macosx13.0"
     } else {

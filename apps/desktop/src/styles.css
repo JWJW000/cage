@@ -259,8 +259,7 @@ svg.lucide {
 }
 
 .ui-input,
-.ui-select,
-.ui-textarea {
+.ui-select {
   width: 100%;
   height: 34px;
   padding: 0 10px;
@@ -275,8 +274,17 @@ svg.lucide {
 }
 
 .ui-textarea {
+  width: 100%;
   height: auto;
   padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  outline: none;
+  font-size: 13.5px;
+  box-shadow: var(--inset-well);
+  transition: border-color 110ms ease, box-shadow 110ms ease;
   resize: vertical;
 }
 
@@ -791,7 +799,7 @@ svg.lucide {
 }
 
 .ui-drawer {
-  width: 364px;
+  width: var(--drawer-width, 364px);
   min-width: 280px;
   max-width: 52%;
   flex-shrink: 0;
@@ -1438,8 +1446,7 @@ svg.lucide {
 }
 
 .host-row:hover .host-connect-btn,
-.host-connect-btn:focus-visible,
-.host-connect-btn.is-connecting {
+.host-connect-btn:focus-visible {
   background: var(--bg-elevated);
   border-color: var(--border-strong);
   color: var(--text-primary);
@@ -1457,6 +1464,7 @@ svg.lucide {
   background: var(--accent-soft);
   color: var(--accent);
   border-color: rgba(122, 162, 247, 0.36);
+  box-shadow: var(--specular), var(--shadow-sm);
 }
 
 /* Instant 0ms Connecting Stage */
@@ -1883,8 +1891,7 @@ svg.lucide {
   box-shadow: inset 0 0 0 1px rgba(255, 159, 10, 0.55);
 }
 
-.reconnect-strip,
-.broadcast-strip {
+.reconnect-strip {
   height: 34px;
   flex-shrink: 0;
   display: flex;
@@ -1894,16 +1901,21 @@ svg.lucide {
   padding: 0 10px 0 14px;
   border-bottom: 1px solid var(--border);
   font-size: 13px;
-}
-
-.reconnect-strip {
   background: var(--bg-surface);
   color: var(--text-secondary);
 }
 
 .broadcast-strip {
+  height: 34px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid rgba(224, 175, 104, 0.28);
+  font-size: 13px;
   background: rgba(224, 175, 104, 0.12);
-  border-bottom-color: rgba(224, 175, 104, 0.28);
   color: var(--amber);
 }
 
@@ -2201,14 +2213,16 @@ svg.lucide {
   overflow: hidden;
 }
 
-.telemetry-left,
-.telemetry-right {
+.telemetry-left {
   display: inline-flex;
   align-items: center;
   min-width: 0;
 }
 
 .telemetry-right {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
   gap: 6px;
   flex-shrink: 0;
 }
@@ -2797,7 +2811,7 @@ svg.lucide {
   color: var(--text-muted);
 }
 
-/* Error Toast */
+/* Toast */
 .toast {
   position: fixed;
   right: 16px;
@@ -2811,6 +2825,11 @@ svg.lucide {
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
   font-size: 13px;
   max-width: 420px;
+}
+
+.toast.is-info {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
 }
 
 /* Remote Desktop (Stream / RDP / VNC) */
@@ -3260,7 +3279,7 @@ svg.lucide {
 
 .peer-account-error {
   font-size: 12px;
-  color: var(--danger);
+  color: var(--red);
 }
 
 .peer-github-box {
@@ -3361,4 +3380,21 @@ svg.lucide {
   background: var(--red-soft);
   color: var(--red);
   font-size: 12.5px;
+}
+
+/* Keyboard focus-visible rings for interactive controls */
+.ui-switch:focus-visible,
+.ui-segment-item:focus-visible,
+.nav-item:focus-visible,
+.props-nav-item:focus-visible,
+.tab-btn:focus-visible,
+.theme-swatch-card:focus-visible,
+.peer-id-chip:focus-visible,
+.peer-perm-pill:focus-visible,
+.crumb-btn:focus-visible,
+.pill:focus-visible,
+.ui-color-swatch:focus-visible,
+.palette-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }

@@ -8,6 +8,7 @@ use bastion_core::local_pty::LocalPtyRegistry;
 use bastion_core::peer::{PeerHostEvent, PeerHostManager};
 use bastion_core::ssh::{SshSessionRegistry, TerminalExitEvent, TerminalOutputChunk};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, RunEvent};
@@ -18,6 +19,50 @@ const COALESCE_MAX_BYTES: usize = 64 * 1024;
 const FLOOD_WINDOW: Duration = Duration::from_millis(24);
 const FLOOD_BYTE_THRESHOLD: usize = 4 * 1024;
 
+#[derive(Default)]
+pub struct ActiveConnectRegistry {
+    next_token: AtomicU64,
+    map: tokio::sync::Mutex<HashMap<String, (u64, tokio::task::AbortHandle)>>,
+}
+
+impl ActiveConnectRegistry {
+    pub async fn register(&self, connect_id: &str, abort: tokio::task::AbortHandle) -> u64 {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut map = self.map.lock().await;
+        if let Some((_, prev)) = map.insert(connect_id.to_string(), (token, abort)) {
+            prev.abort();
+        }
+        token
+    }
+
+    pub async fn finish(&self, connect_id: &str, token: u64) -> bool {
+        let mut map = self.map.lock().await;
+        if map.get(connect_id).is_some_and(|(t, _)| *t == token) {
+            map.remove(connect_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn cancel(&self, connect_id: &str) -> bool {
+        let mut map = self.map.lock().await;
+        if let Some((_, abort)) = map.remove(connect_id) {
+            abort.abort();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn abort_all(&self) {
+        let mut map = self.map.lock().await;
+        for (_, (_, abort)) in map.drain() {
+            abort.abort();
+        }
+    }
+}
+
 pub struct AppState {
     pub ssh: Arc<SshSessionRegistry>,
     pub local_pty: Arc<LocalPtyRegistry>,
@@ -25,7 +70,18 @@ pub struct AppState {
     pub peer: Arc<PeerHostManager>,
     pub output_tx: mpsc::UnboundedSender<TerminalOutputChunk>,
     pub exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
-    pub active_connects: Arc<tokio::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    pub active_connects: Arc<ActiveConnectRegistry>,
+}
+
+pub(crate) async fn shutdown_all_services(state: &AppState) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        state.active_connects.abort_all().await;
+        state.peer.disconnect_all_incoming().await;
+        state.desktop.disconnect_all().await;
+        state.local_pty.close_all().await;
+        state.ssh.disconnect_all().await;
+    })
+    .await;
 }
 
 struct PendingSessionBuf {
@@ -87,6 +143,7 @@ async fn run_coalesced_output_forwarder(
                 }
 
                 let now = Instant::now();
+                let mut accounted_single = false;
                 if raw_chunks.len() == 1 {
                     let chunk = raw_chunks.pop().unwrap();
                     let approx_bytes = (chunk.data_b64.len() * 3) / 4;
@@ -105,6 +162,7 @@ async fn run_coalesced_output_forwarder(
                         let _ = handle.emit("bastion://term-data", &chunk);
                         continue;
                     }
+                    accounted_single = true;
                     raw_chunks.push(chunk);
                 }
 
@@ -128,11 +186,13 @@ async fn run_coalesced_output_forwarder(
                         window_start: now,
                         bytes_in_window: 0,
                     });
-                    if now.duration_since(stat.window_start) >= FLOOD_WINDOW {
-                        stat.window_start = now;
-                        stat.bytes_in_window = 0;
+                    if !accounted_single {
+                        if now.duration_since(stat.window_start) >= FLOOD_WINDOW {
+                            stat.window_start = now;
+                            stat.bytes_in_window = 0;
+                        }
+                        stat.bytes_in_window = stat.bytes_in_window.saturating_add(decoded.len());
                     }
-                    stat.bytes_in_window = stat.bytes_in_window.saturating_add(decoded.len());
 
                     let is_flood = pending.contains_key(&sid)
                         || stat.bytes_in_window >= FLOOD_BYTE_THRESHOLD;
@@ -179,7 +239,7 @@ pub fn run() {
     let local_pty_reg = Arc::new(LocalPtyRegistry::new());
     let desktop_reg = Arc::new(DesktopSessionRegistry::new());
     let peer_mgr = Arc::new(PeerHostManager::new());
-    let active_connects = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let active_connects = Arc::new(ActiveConnectRegistry::default());
 
     let state = AppState {
         ssh: Arc::clone(&ssh_reg),
@@ -193,10 +253,22 @@ pub fn run() {
 
     let setup_peer = Arc::clone(&peer_mgr);
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .manage(updater::PendingUpdateState::default())
+        .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (window, event);
+            }
+        })
         .setup(move |app| {
             let handle = app.handle().clone();
             let _ = tray::setup_app_menu(&handle);
@@ -242,8 +314,6 @@ pub fn run() {
             commands::delete_ssh_config_host,
             commands::read_ssh_config_raw,
             commands::write_ssh_config_raw,
-            commands::save_host_password,
-            commands::delete_host_password,
             commands::upsert_tunnel,
             commands::delete_tunnel,
             commands::upsert_snippet,
@@ -272,7 +342,6 @@ pub fn run() {
             commands::disconnect_session,
             commands::terminal_write,
             commands::terminal_resize,
-            commands::list_active_sessions,
             commands::poll_server_telemetry,
             commands::sftp_list_dir,
             commands::sftp_search_dir,
@@ -298,7 +367,6 @@ pub fn run() {
             commands::list_mono_fonts,
             commands::open_local_url,
             commands::open_external_url,
-            commands::reveal_in_finder,
             updater::get_app_version,
             updater::check_for_updates,
             updater::install_pending_update,
@@ -306,25 +374,16 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Bastion desktop");
 
-    app.run(move |_app_handle, event| {
-        if matches!(event, RunEvent::Exit) {
-            let ssh = Arc::clone(&ssh_reg);
-            let pty = Arc::clone(&local_pty_reg);
-            let desktop = Arc::clone(&desktop_reg);
-            let peer = Arc::clone(&peer_mgr);
-            let connects = Arc::clone(&active_connects);
-            tauri::async_runtime::block_on(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    for (_, abort_handle) in connects.lock().await.drain() {
-                        abort_handle.abort();
-                    }
-                    peer.disconnect_all_incoming().await;
-                    desktop.disconnect_all().await;
-                    pty.close_all().await;
-                    ssh.disconnect_all().await;
-                })
-                .await;
-            });
+    app.run(move |app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {
+            tray::reveal_main_window(app_handle);
         }
+        RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                tauri::async_runtime::block_on(shutdown_all_services(&state));
+            }
+        }
+        _ => {}
     });
 }

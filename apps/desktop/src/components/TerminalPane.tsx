@@ -137,6 +137,7 @@ interface TerminalPaneProps {
   sessionId: string;
   settings: BastionSettings;
   visible: boolean;
+  autoFocusOnVisible?: boolean;
   focusedSplit?: boolean;
   broadcastActive?: boolean;
   onFocus?: () => void;
@@ -144,16 +145,13 @@ interface TerminalPaneProps {
   onBroadcastInput?: (data: string) => void;
   onOpenSftp?: () => void;
   registerController: (sessionId: string, ctrl: TerminalController | null) => void;
-  pendingChunks?: string[];
-  onFlushedPending: (sessionId: string) => void;
 }
-
-const EMPTY_CHUNKS: string[] = [];
 
 export const TerminalPane = memo(function TerminalPane({
   sessionId,
   settings,
   visible,
+  autoFocusOnVisible = true,
   focusedSplit,
   broadcastActive,
   onFocus,
@@ -161,8 +159,6 @@ export const TerminalPane = memo(function TerminalPane({
   onBroadcastInput,
   onOpenSftp,
   registerController,
-  pendingChunks = EMPTY_CHUNKS,
-  onFlushedPending,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -180,6 +176,8 @@ export const TerminalPane = memo(function TerminalPane({
   onUserInputRef.current = onUserInput;
   const onBroadcastInputRef = useRef(onBroadcastInput);
   onBroadcastInputRef.current = onBroadcastInput;
+  const autoFocusOnVisibleRef = useRef(autoFocusOnVisible);
+  autoFocusOnVisibleRef.current = autoFocusOnVisible;
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -278,12 +276,14 @@ export const TerminalPane = memo(function TerminalPane({
       const batch = writeQueueRef.current;
       writeQueueRef.current = "";
       writeInFlightRef.current = true;
-      void terminalWrite(sessionId, batch).finally(() => {
-        writeInFlightRef.current = false;
-        if (!disposed && writeQueueRef.current) {
-          flushWriteQueue();
-        }
-      });
+      void terminalWrite(sessionId, batch)
+        .catch(() => {})
+        .finally(() => {
+          writeInFlightRef.current = false;
+          if (!disposed && writeQueueRef.current) {
+            flushWriteQueue();
+          }
+        });
     };
 
     const enqueueWrite = (data: string, mirror = true) => {
@@ -303,7 +303,7 @@ export const TerminalPane = memo(function TerminalPane({
       if (ev.type !== "keydown") return true;
       if (ev.isComposing) return true;
 
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "f") {
+      if (ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.key.toLowerCase() === "f") {
         ev.preventDefault();
         setSearchOpen(true);
         setTimeout(() => searchInputRef.current?.focus(), 20);
@@ -441,7 +441,9 @@ export const TerminalPane = memo(function TerminalPane({
         }
       }
       scheduleFit.current(true);
-      requestAnimationFrame(() => termRef.current?.focus());
+      if (autoFocusOnVisibleRef.current) {
+        requestAnimationFrame(() => termRef.current?.focus());
+      }
     } else if (webglRef.current) {
       try {
         webglRef.current.dispose();
@@ -451,19 +453,6 @@ export const TerminalPane = memo(function TerminalPane({
       webglRef.current = null;
     }
   }, [visible, sessionId]);
-
-  useEffect(() => {
-    const term = termRef.current;
-    if (!term || pendingChunks.length === 0) return;
-    for (const chunk of pendingChunks) {
-      try {
-        term.write(decodeBase64Bytes(chunk));
-      } catch {
-        // Ignore
-      }
-    }
-    onFlushedPending(sessionId);
-  }, [pendingChunks, sessionId, onFlushedPending]);
 
   useEffect(() => {
     const term = termRef.current;
@@ -529,6 +518,12 @@ export const TerminalPane = memo(function TerminalPane({
     termRef.current?.focus();
   };
 
+  const closeSearch = () => {
+    setSearchOpen(false);
+    searchRef.current?.clearDecorations();
+    termRef.current?.focus();
+  };
+
   const runSearch = (dir: "next" | "prev") => {
     if (!searchQuery.trim()) return;
     if (dir === "next") searchRef.current?.findNext(searchQuery);
@@ -572,13 +567,13 @@ export const TerminalPane = memo(function TerminalPane({
             onChange={(e) => {
               setSearchQuery(e.target.value);
               if (e.target.value) searchRef.current?.findNext(e.target.value);
+              else searchRef.current?.clearDecorations();
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 runSearch(e.shiftKey ? "prev" : "next");
               } else if (e.key === "Escape") {
-                setSearchOpen(false);
-                termRef.current?.focus();
+                closeSearch();
               }
             }}
           />
@@ -588,15 +583,7 @@ export const TerminalPane = memo(function TerminalPane({
           <Button variant="ghost" size="icon" title="下一项" onClick={() => runSearch("next")}>
             <ChevronDown size={14} />
           </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            title="关闭"
-            onClick={() => {
-              setSearchOpen(false);
-              termRef.current?.focus();
-            }}
-          >
+          <Button variant="ghost" size="icon" title="关闭" onClick={closeSearch}>
             <X size={14} />
           </Button>
         </div>

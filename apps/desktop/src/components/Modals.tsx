@@ -49,6 +49,7 @@ import {
   Badge,
   Button,
   ColorPicker,
+  ConfirmDialog,
   Dialog,
   Field,
   PasswordInput,
@@ -708,7 +709,7 @@ export function HostModal({
                     value={target}
                     onChange={setTarget}
                     options={[
-                      { value: "vault", label: "本地主机" },
+                      { value: "vault", label: "已保存" },
                       { value: "ssh_config", label: "SSH Config" },
                     ]}
                   />
@@ -1056,7 +1057,7 @@ export function DesktopLaunchModal({
         </div>
       ) : desktopEnvAvailable ? (
         <div className="desktop-launch-status mono" data-testid="desktop-launch-status">
-          <span>未检测到 3389 / 5900 桌面监听</span>
+          <span>未检测到远程桌面服务</span>
         </div>
       ) : null}
 
@@ -1147,6 +1148,8 @@ export function SshConfigEditorModal({
 }) {
   const [path, setPath] = useState("~/.ssh/config");
   const [content, setContent] = useState("");
+  const [savedContent, setSavedContent] = useState("");
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
@@ -1158,8 +1161,9 @@ export function SshConfigEditorModal({
         if (!active) return;
         setPath(doc.path);
         setContent(doc.content);
+        setSavedContent(doc.content);
       })
-      .catch((err) => onNotify(String(err), true))
+      .catch((err) => onNotify(parseIpcError(err).message, true))
       .finally(() => {
         if (active) setLoading(false);
       });
@@ -1172,48 +1176,72 @@ export function SshConfigEditorModal({
     setSaving(true);
     try {
       await writeSshConfigRaw(content);
+      setSavedContent(content);
       await onSaved();
       setSavedFlag(true);
       window.setTimeout(() => setSavedFlag(false), 1200);
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     } finally {
       setSaving(false);
     }
   };
 
+  const requestClose = () => {
+    if (!loading && content !== savedContent) {
+      setConfirmDiscard(true);
+      return;
+    }
+    onClose();
+  };
+
   return (
-    <Dialog
-      size="lg"
-      onClose={onClose}
-      icon={<FileCode2 size={15} style={{ color: "var(--accent)" }} />}
-      title={<span className="mono">{path}</span>}
-      testId="ssh-config-editor-modal"
-      headerRight={
-        <Button
-          variant="primary"
-          size="sm"
-          disabled={loading || saving}
-          onClick={() => void handleSave()}
-        >
-          <Save size={13} />
-          {saving ? "保存中" : savedFlag ? "已保存" : "保存"}
-        </Button>
-      }
-    >
-      <textarea
-        className="editor-textarea mono"
-        value={content}
-        disabled={loading}
-        onChange={(e) => setContent(e.target.value)}
-        onKeyDown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-            e.preventDefault();
-            void handleSave();
-          }
+    <>
+      <Dialog
+        size="lg"
+        onClose={requestClose}
+        icon={<FileCode2 size={15} style={{ color: "var(--accent)" }} />}
+        title={<span className="mono">{path}</span>}
+        testId="ssh-config-editor-modal"
+        headerRight={
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={loading || saving}
+            onClick={() => void handleSave()}
+          >
+            <Save size={13} />
+            {saving ? "保存中" : savedFlag ? "已保存" : "保存"}
+          </Button>
+        }
+      >
+        <textarea
+          className="editor-textarea mono"
+          value={content}
+          disabled={loading}
+          onChange={(e) => setContent(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+              e.preventDefault();
+              void handleSave();
+            }
+          }}
+        />
+      </Dialog>
+
+      <ConfirmDialog
+        open={confirmDiscard}
+        title="放弃未保存的更改"
+        detail={path}
+        confirmLabel="放弃"
+        danger
+        onConfirm={() => {
+          setConfirmDiscard(false);
+          onClose();
         }}
+        onClose={() => setConfirmDiscard(false)}
       />
-    </Dialog>
+    </>
   );
 }
 
@@ -1587,13 +1615,38 @@ export function QuickConnectModal({
     onRunSnippet,
   ]);
 
+  const backdropPressedRef = useRef(false);
+
   useEffect(() => {
     setIdx(0);
   }, [query]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   return (
-    <div className="ui-backdrop" onClick={onClose}>
+    <div
+      className="ui-backdrop"
+      onMouseDown={(e) => {
+        backdropPressedRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropPressedRef.current && e.target === e.currentTarget) onClose();
+        backdropPressedRef.current = false;
+      }}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="快速连接"
         className="palette-card"
         data-testid="quick-connect-palette"
         onClick={(e) => e.stopPropagation()}
@@ -1621,7 +1674,7 @@ export function QuickConnectModal({
             }}
           />
         </div>
-        <div className="palette-list">
+        <div className="palette-list" role="listbox" aria-label="匹配结果">
           {items.length === 0 ? (
             <div style={{ padding: 20, textAlign: "center", color: "var(--text-muted)" }}>
               无匹配项
@@ -1631,6 +1684,8 @@ export function QuickConnectModal({
               <button
                 key={item.id}
                 type="button"
+                role="option"
+                aria-selected={i === idx}
                 className={`palette-item${i === idx ? " selected" : ""}`}
                 onMouseEnter={() => setIdx(i)}
                 onClick={() => {
@@ -1738,10 +1793,42 @@ export function SettingsModal({
         )
       : null;
 
-  const apply = (patch: Partial<BastionSettings>) => {
+  const saveTimerRef = useRef<number | null>(null);
+  const pendingSaveRef = useRef<BastionSettings | null>(null);
+  const onSaveRef = useRef(onSave);
+  onSaveRef.current = onSave;
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        if (pendingSaveRef.current) {
+          void onSaveRef.current(pendingSaveRef.current);
+          pendingSaveRef.current = null;
+        }
+      }
+    };
+  }, []);
+
+  const apply = (patch: Partial<BastionSettings>, debounceMs = 0) => {
     const next = { ...draft, ...patch };
     setDraft(next);
-    void onSave(next);
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (debounceMs > 0) {
+      pendingSaveRef.current = next;
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        pendingSaveRef.current = null;
+        void onSaveRef.current(next);
+      }, debounceMs);
+    } else {
+      pendingSaveRef.current = null;
+      void onSaveRef.current(next);
+    }
   };
 
   const handleImportKey = async () => {
@@ -2003,7 +2090,7 @@ export function SettingsModal({
                       <TextInput
                         mono
                         value={draft.terminal_font_family}
-                        onChange={(e) => apply({ terminal_font_family: e.target.value })}
+                        onChange={(e) => apply({ terminal_font_family: e.target.value }, 300)}
                         placeholder="JetBrainsMono Nerd Font, ui-monospace"
                       />
                     )}

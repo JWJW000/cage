@@ -17,10 +17,9 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   isTauriRuntime,
-  pickLocalFile,
   pickLocalFiles,
   pickLocalSavePath,
   sftpChmod,
@@ -130,6 +129,7 @@ export function SftpBrowser({
   const [focusedFilePath, setFocusedFilePath] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [filter, setFilter] = useState("");
+  const deferredFilter = useDeferredValue(filter);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [renaming, setRenaming] = useState<SftpEntry | null>(null);
@@ -138,9 +138,13 @@ export function SftpBrowser({
   const [chmodValue, setChmodValue] = useState("644");
   const [deletingEntry, setDeletingEntry] = useState<SftpEntry | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [editorFile, setEditorFile] = useState<{ path: string; name: string; content: string } | null>(
-    null,
-  );
+  const [editorFile, setEditorFile] = useState<{
+    path: string;
+    name: string;
+    content: string;
+    savedContent: string;
+  } | null>(null);
+  const [confirmDiscardEditor, setConfirmDiscardEditor] = useState(false);
   const [savingEditor, setSavingEditor] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
 
@@ -288,13 +292,13 @@ export function SftpBrowser({
     if (focusedFilePath !== null) {
       return entries;
     }
-    const q = filter.trim().toLowerCase();
+    const q = deferredFilter.trim().toLowerCase();
     return entries.filter((e) => {
       if (!showHidden && remoteSearchQuery === null && e.name.startsWith(".")) return false;
       if (q && !e.name.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [entries, showHidden, filter, remoteSearchQuery, focusedFilePath]);
+  }, [entries, showHidden, deferredFilter, remoteSearchQuery, focusedFilePath]);
 
   const crumbs = useMemo(() => {
     if (cwd === "/" || cwd === ".") return [{ label: "/", path: "/" }];
@@ -315,7 +319,8 @@ export function SftpBrowser({
     }
     try {
       const content = await sftpReadText(sessionId, entry.path);
-      setEditorFile({ path: entry.path, name: entry.name, content });
+      setEditorFile({ path: entry.path, name: entry.name, content, savedContent: content });
+      setConfirmDiscardEditor(false);
     } catch (err) {
       onNotify(parseIpcError(err).message, true);
     }
@@ -326,6 +331,7 @@ export function SftpBrowser({
     setSavingEditor(true);
     try {
       await sftpWriteText(sessionId, editorFile.path, editorFile.content);
+      setEditorFile((prev) => (prev ? { ...prev, savedContent: prev.content } : prev));
       setSavedFlag(true);
       window.setTimeout(() => setSavedFlag(false), 1200);
       await loadDir(cwd);
@@ -336,15 +342,20 @@ export function SftpBrowser({
     }
   };
 
+  const requestCloseEditor = () => {
+    if (editorFile && editorFile.content !== editorFile.savedContent) {
+      setConfirmDiscardEditor(true);
+      return;
+    }
+    setEditorFile(null);
+  };
+
   const handleUpload = async () => {
     try {
       const multi = await pickLocalFiles();
       if (multi.length > 0) {
         await uploadLocalPaths(multi);
-        return;
       }
-      const single = await pickLocalFile();
-      if (single) await uploadLocalPaths([single]);
     } catch (err) {
       onNotify(parseIpcError(err).message, true);
     }
@@ -493,7 +504,7 @@ export function SftpBrowser({
             <Button
               variant="ghost"
               size="icon"
-              title="上传文件（支持从 Finder 拖入）"
+              title="上传文件"
               onClick={() => void handleUpload()}
             >
               <Upload size={14} />
@@ -877,7 +888,7 @@ export function SftpBrowser({
       {editorFile && (
         <Dialog
           size="lg"
-          onClose={() => setEditorFile(null)}
+          onClose={requestCloseEditor}
           title={<span className="mono">{editorFile.path}</span>}
           testId="remote-editor-modal"
           headerRight={
@@ -905,6 +916,19 @@ export function SftpBrowser({
           />
         </Dialog>
       )}
+
+      <ConfirmDialog
+        open={confirmDiscardEditor}
+        title="放弃未保存的更改"
+        detail={editorFile?.path}
+        confirmLabel="放弃"
+        danger
+        onConfirm={() => {
+          setConfirmDiscardEditor(false);
+          setEditorFile(null);
+        }}
+        onClose={() => setConfirmDiscardEditor(false)}
+      />
     </>
   );
 }

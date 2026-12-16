@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "./Button";
 
 export interface DialogProps {
@@ -27,6 +27,9 @@ export function Dialog({
   testId,
   children,
 }: DialogProps) {
+  const titleId = useId();
+  const backdropPressedRef = useRef(false);
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -39,16 +42,28 @@ export function Dialog({
   if (!open) return null;
 
   return (
-    <div className="ui-backdrop" onClick={onClose}>
+    <div
+      className="ui-backdrop"
+      onMouseDown={(e) => {
+        backdropPressedRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropPressedRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropPressedRef.current = false;
+      }}
+    >
       <div
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         className={`ui-dialog ui-dialog-${size}`}
         data-testid={testId}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="ui-dialog-header">
-          <div className="ui-dialog-title">
+          <div id={titleId} className="ui-dialog-title">
             {icon}
             <span>{title}</span>
           </div>
@@ -83,23 +98,37 @@ export function ConfirmDialog({
   onConfirm: () => void | Promise<void>;
   onClose: () => void;
 }) {
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) setBusy(false);
+  }, [open]);
+
   return (
     <Dialog
       open={open}
-      onClose={onClose}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
       title={title}
       size="sm"
       testId="confirm-dialog"
       footer={
         <>
-          <Button variant="secondary" onClick={onClose}>
+          <Button variant="secondary" disabled={busy} onClick={onClose}>
             取消
           </Button>
           <Button
             variant={danger ? "danger" : "primary"}
+            disabled={busy}
             data-testid="confirm-dialog-submit"
             onClick={() => {
-              void Promise.resolve(onConfirm()).finally(onClose);
+              if (busy) return;
+              setBusy(true);
+              void Promise.resolve(onConfirm()).finally(() => {
+                setBusy(false);
+                onClose();
+              });
             }}
           >
             {confirmLabel}

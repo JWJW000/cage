@@ -1,7 +1,7 @@
 import { ExternalLink, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { deleteTunnel, openLocalUrl, startTunnel, stopTunnel, upsertTunnel } from "../api";
-import type { ActiveTunnelInfo, TunnelSpec } from "../types";
+import { parseIpcError, type ActiveTunnelInfo, type TunnelSpec } from "../types";
 import { Badge, Button, DrawerShell, Field, SegmentedControl, Switch, TextInput } from "./ui";
 
 interface TunnelsPanelProps {
@@ -69,7 +69,7 @@ export function TunnelsPanel({
       setName("");
       await onRefresh();
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     }
   };
 
@@ -80,7 +80,7 @@ export function TunnelsPanel({
       else await startTunnel(sessionId, spec);
       await onRefresh();
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     } finally {
       setBusyId(null);
     }
@@ -92,7 +92,7 @@ export function TunnelsPanel({
       await deleteTunnel(spec.id);
       await onRefresh();
     } catch (err) {
-      onNotify(String(err), true);
+      onNotify(parseIpcError(err).message, true);
     }
   };
 
@@ -259,7 +259,11 @@ export function TunnelsPanel({
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => void stopTunnel(active.tunnel_id).then(onRefresh)}
+                  onClick={() =>
+                    void stopTunnel(active.tunnel_id)
+                      .then(onRefresh)
+                      .catch((err) => onNotify(parseIpcError(err).message, true))
+                  }
                 >
                   停止
                 </Button>

@@ -11,15 +11,11 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          xterm: [
-            "@xterm/xterm",
-            "@xterm/addon-fit",
-            "@xterm/addon-search",
-            "@xterm/addon-web-links",
-            "@xterm/addon-webgl",
-          ],
-          react: ["react", "react-dom"],
+        manualChunks(id) {
+          if (/[\\/]node_modules[\\/]@xterm[\\/]/.test(id)) return "xterm";
+          if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return "react";
+          if (/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)) return "lucide";
+          return undefined;
         },
       },
     },

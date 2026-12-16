@@ -213,7 +213,7 @@ export function PeerDevicesView({
                 size="sm"
                 variant="secondary"
                 disabled={settingSigner}
-                title="安装本机固定代码签名证书，后续升级免重新勾选权限"
+                title="更新后保持系统权限"
                 onClick={async () => {
                   setSettingSigner(true);
                   try {
@@ -223,7 +223,7 @@ export function PeerDevicesView({
                   }
                 }}
               >
-                {settingSigner ? "安装中" : "启用固定签名"}
+                {settingSigner ? "设置中" : "持久授权"}
               </Button>
             )}
             <Button size="sm" variant="secondary" onClick={() => void onRequestPermissions()}>
@@ -456,6 +456,8 @@ export function PeerSettingsModal({
       }
       await onSave(patch);
       onClose();
+    } catch {
+      // Error toast is already displayed by caller; keep modal open for edits.
     } finally {
       setSaving(false);
     }
@@ -563,7 +565,7 @@ export function PeerSettingsModal({
               }}
               placeholder={
                 status.has_relay_token && !clearRelayToken
-                  ? "已保存在钥匙串，留空保持不变"
+                  ? "已设置，留空保持不变"
                   : "输入中继访问令牌"
               }
               data-testid="peer-relay-token-input"
@@ -599,7 +601,7 @@ export function PeerSettingsModal({
                     {checkingPerms ? "检查中" : "重新检查"}
                   </Button>
                   <Button size="sm" variant="secondary" onClick={() => void onRequestPermissions()}>
-                    触发授权
+                    授权
                   </Button>
                 </div>
               </div>
@@ -628,7 +630,7 @@ export function PeerSettingsModal({
                   type="button"
                   data-testid="peer-setup-signer-btn"
                   disabled={settingSigner}
-                  title="安装本机固定代码签名证书，后续升级免重新勾选屏幕录制与辅助功能"
+                  title="更新后保持系统权限"
                   className={`peer-perm-pill is-wide${status.permissions.stable_signer ? " is-ok" : ""}`}
                   onClick={async () => {
                     setSettingSigner(true);
@@ -639,10 +641,10 @@ export function PeerSettingsModal({
                     }
                   }}
                 >
-                  <span>固定签名</span>
+                  <span>持久授权</span>
                   <span className="mono">
                     {settingSigner
-                      ? "安装中"
+                      ? "设置中"
                       : status.permissions.stable_signer
                         ? "已启用"
                         : "启用"}

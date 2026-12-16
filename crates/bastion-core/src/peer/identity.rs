@@ -7,9 +7,14 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair as _, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use std::collections::HashMap;
 use std::fs;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static IDENTITY_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 pub const RELAY_TOKEN_KEYCHAIN_ACCOUNT: &str = "bastion-relay-token";
 pub const ACCOUNT_SESSION_KEYCHAIN_ACCOUNT: &str = "bastion-account-session";
@@ -37,15 +42,21 @@ pub struct PeerIdentityFile {
     pub access_password_hash: Option<String>,
     /// Optional self-hosted relay endpoint ("host:port", default port 24433)
     pub relay_addr: Option<String>,
-    /// Logged-in self-hosted relay account username (normalized lowercase)
+    /// Logged-in self-hosted relay account username (normalized lowercase, or "@handle" for GitHub)
     #[serde(default)]
     pub account_username: Option<String>,
-    /// Public Ed25519 key of the client-derived zero-knowledge account trust key (never private)
+    /// Immutable account subject identifier (e.g. "gh:<github_id>" for GitHub accounts)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Public Ed25519 key of the account trust authority (client-derived or TOFU-pinned relay key)
     #[serde(default)]
     pub account_trust_pub_b64: Option<String>,
-    /// Ed25519 signature by the account trust key certifying this device belongs to `account_username`
+    /// Ed25519 signature certifying this device belongs to the logged-in account
     #[serde(default)]
     pub account_device_cert_b64: Option<String>,
+    /// TOFU-pinned relay server Ed25519 public keys keyed by normalized relay address ("host:port")
+    #[serde(default)]
+    pub pinned_relays: HashMap<String, String>,
     pub trusted_peers: Vec<TrustedPeer>,
 }
 
@@ -60,8 +71,10 @@ impl Default for PeerIdentityFile {
             access_password_hash: None,
             relay_addr: None,
             account_username: None,
+            account_id: None,
             account_trust_pub_b64: None,
             account_device_cert_b64: None,
+            pinned_relays: HashMap::new(),
             trusted_peers: Vec::new(),
         }
     }
@@ -193,10 +206,22 @@ pub fn verify_access_password(plain: &str, encoded: &str) -> bool {
     pbkdf2::verify(PBKDF2_HMAC_SHA256, iters, &salt, plain.trim().as_bytes(), &dk).is_ok()
 }
 
+pub(crate) fn append_lp_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    buf.extend_from_slice(data);
+}
+
+pub(crate) fn append_lp_str(buf: &mut Vec<u8>, s: &str) {
+    append_lp_bytes(buf, s.as_bytes());
+}
+
 pub fn verify_ed25519_sig(pubkey_b64: &str, message: &[u8], sig_b64: &str) -> Result<()> {
     let pub_bytes = base64::engine::general_purpose::STANDARD
         .decode(pubkey_b64.trim())
         .map_err(|_| BastionError::AuthFailed("无效的设备公钥格式".into()))?;
+    if pub_bytes.len() != 32 {
+        return Err(BastionError::AuthFailed("无效的 Ed25519 公钥长度".into()));
+    }
     let sig_bytes = base64::engine::general_purpose::STANDARD
         .decode(sig_b64.trim())
         .map_err(|_| BastionError::AuthFailed("无效的设备签名格式".into()))?;
@@ -308,29 +333,15 @@ pub fn verify_account_device_cert(
     verify_ed25519_sig(trust_pub_b64, msg.as_bytes(), cert_b64).is_ok()
 }
 
-pub(crate) fn generate_account_trust_pkcs8_b64() -> Result<String> {
-    let rng = SystemRandom::new();
-    let doc = Ed25519KeyPair::generate_pkcs8(&rng)
-        .map_err(|_| BastionError::Desktop("生成账号信任密钥失败".into()))?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(doc.as_ref()))
-}
-
-pub(crate) fn sign_account_device_cert_with_pkcs8(
-    pkcs8_b64: &str,
-    username: &str,
+pub(crate) fn sign_account_device_cert(
+    keypair: &Ed25519KeyPair,
+    subject: &str,
     device_id: &str,
     device_pubkey_b64: &str,
-) -> Result<(String, String)> {
-    let pkcs8 = base64::engine::general_purpose::STANDARD
-        .decode(pkcs8_b64.trim())
-        .map_err(|_| BastionError::Desktop("读取账号信任密钥失败".into()))?;
-    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8)
-        .map_err(|_| BastionError::Desktop("解析账号信任密钥失败".into()))?;
-    let trust_pub_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
-    let msg = account_device_cert_payload(username, device_id, device_pubkey_b64);
-    let sig = kp.sign(msg.as_bytes());
-    let device_cert_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
-    Ok((trust_pub_b64, device_cert_b64))
+) -> String {
+    let msg = account_device_cert_payload(subject, device_id, device_pubkey_b64);
+    let sig = keypair.sign(msg.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(sig.as_ref())
 }
 
 /// Computes an opaque 16-hex discovery tag from `account_trust_pub_b64` so devices logged into
@@ -339,6 +350,18 @@ pub fn compute_account_tag(trust_pub_b64: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"bastion-account-tag-v1|");
     h.update(trust_pub_b64.trim().as_bytes());
+    let digest = h.finalize();
+    hex_encode(&digest[..8])
+}
+
+/// Computes an opaque 16-hex discovery tag scoped to an immutable `account_id` (e.g. `gh:<id>`),
+/// ensuring distinct GitHub users sharing the same relay signing key never collide on LAN.
+pub(crate) fn compute_scoped_account_tag(trust_pub_b64: &str, account_id: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"bastion-account-tag-v2|");
+    h.update(trust_pub_b64.trim().as_bytes());
+    h.update(b"|");
+    h.update(account_id.trim().to_ascii_lowercase().as_bytes());
     let digest = h.finalize();
     hex_encode(&digest[..8])
 }
@@ -400,11 +423,35 @@ impl PeerIdentityFile {
         self.trusted_peers.len() != before
     }
 
-    pub fn account_tag(&self) -> Option<String> {
-        self.account_trust_pub_b64
+    pub fn account_subject(&self) -> Option<&str> {
+        self.account_id
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(compute_account_tag)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.account_username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    pub fn account_tag(&self) -> Option<String> {
+        let trust_pub = self
+            .account_trust_pub_b64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if let Some(acct_id) = self
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(compute_scoped_account_tag(trust_pub, acct_id))
+        } else {
+            Some(compute_account_tag(trust_pub))
+        }
     }
 
     pub fn is_same_account_peer(
@@ -414,93 +461,236 @@ impl PeerIdentityFile {
         peer_pubkey_b64: &str,
         peer_cert_b64: Option<&str>,
     ) -> bool {
-        let (Some(my_user), Some(my_trust_pub), Some(p_user), Some(p_cert)) = (
-            self.account_username.as_deref(),
+        let (Some(my_subject), Some(my_trust_pub), Some(p_subject), Some(p_cert)) = (
+            self.account_subject(),
             self.account_trust_pub_b64.as_deref(),
             peer_username,
             peer_cert_b64,
         ) else {
             return false;
         };
-        if !my_user.eq_ignore_ascii_case(p_user.trim()) {
+        if !my_subject.eq_ignore_ascii_case(p_subject.trim()) {
             return false;
         }
-        verify_account_device_cert(my_trust_pub, my_user, peer_device_id, peer_pubkey_b64, p_cert)
+        verify_account_device_cert(
+            my_trust_pub,
+            my_subject,
+            peer_device_id,
+            peer_pubkey_b64,
+            p_cert,
+        )
     }
 
     pub fn clear_account(&mut self) {
         self.account_username = None;
+        self.account_id = None;
         self.account_trust_pub_b64 = None;
         self.account_device_cert_b64 = None;
     }
-}
 
-pub fn load_or_create_identity_at(path: &Path) -> Result<PeerIdentityFile> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(BastionError::SafetyBlocked(format!(
-                "拒绝读取符号链接设备身份文件: {}",
-                path.display()
+    /// TOFU-verifies or pins a relay server's persistent Ed25519 public key.
+    /// Returns `Ok(true)` if newly pinned, `Ok(false)` if already matching, or `Err(AuthFailed)` on MITM mismatch.
+    pub fn verify_or_pin_relay_pubkey(
+        &mut self,
+        relay_addr: &str,
+        relay_pubkey_b64: &str,
+    ) -> Result<bool> {
+        let key = normalize_relay_addr(relay_addr)
+            .unwrap_or_else(|| relay_addr.trim().to_ascii_lowercase());
+        if key.is_empty() {
+            return Err(BastionError::InvalidInput("无效的中继服务器地址".into()));
+        }
+        let pub_trimmed = relay_pubkey_b64.trim();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(pub_trimmed)
+            .map_err(|_| BastionError::AuthFailed("无效的中继服务器公钥格式".into()))?;
+        if decoded.len() != 32 {
+            return Err(BastionError::AuthFailed("无效的中继服务器 Ed25519 公钥长度".into()));
+        }
+        if let Some(expected) = self.pinned_relays.get(&key) {
+            if expected == pub_trimmed {
+                return Ok(false);
+            }
+            return Err(BastionError::AuthFailed(format!(
+                "中继服务器身份公钥不匹配，疑似中间人攻击 ({key} · 预期 {}，实际 {})",
+                pubkey_fingerprint(expected),
+                pubkey_fingerprint(pub_trimmed)
             )));
         }
+        self.pinned_relays.insert(key, pub_trimmed.to_string());
+        Ok(true)
     }
+}
 
-    if path.is_file() {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(mut parsed) = serde_json::from_str::<PeerIdentityFile>(&raw) {
-                let mut dirty = false;
-                let norm_id = normalize_device_id(&parsed.device_id);
-                if norm_id.len() != 9 {
-                    let rng = SystemRandom::new();
-                    parsed.device_id = generate_device_id(&rng)?;
-                    dirty = true;
-                } else if norm_id != parsed.device_id {
-                    parsed.device_id = norm_id;
-                    dirty = true;
+pub(crate) fn backup_corrupt_file(path: &Path, raw_bytes: &[u8]) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| BastionError::InvalidInput("无法定位损坏文件所在目录".into()))?;
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.json");
+    let prefix = format!("{base_name}.corrupt.");
+
+    // Avoid creating duplicate backups if the exact same corrupt bytes are already backed up
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&prefix) {
+                if let Ok(existing) = fs::read(entry.path()) {
+                    if existing == raw_bytes {
+                        return Ok(entry.path());
+                    }
                 }
-                if parsed.device_name.trim().is_empty() {
-                    parsed.device_name = default_device_name();
-                    dirty = true;
-                }
-                if parsed.keypair().is_err() {
-                    let rng = SystemRandom::new();
-                    let doc = Ed25519KeyPair::generate_pkcs8(&rng)
-                        .map_err(|_| BastionError::Desktop("生成设备密钥失败".into()))?;
-                    parsed.ed25519_pkcs8_b64 =
-                        base64::engine::general_purpose::STANDARD.encode(doc.as_ref());
-                    dirty = true;
-                }
-                if dirty {
-                    save_identity_at(path, &parsed)?;
-                }
-                return Ok(parsed);
             }
         }
     }
 
-    let rng = SystemRandom::new();
-    let doc = Ed25519KeyPair::generate_pkcs8(&rng)
-        .map_err(|_| BastionError::Desktop("生成设备密钥失败".into()))?;
-    let id = PeerIdentityFile {
-        device_id: generate_device_id(&rng)?,
-        device_name: default_device_name(),
-        ed25519_pkcs8_b64: base64::engine::general_purpose::STANDARD.encode(doc.as_ref()),
-        host_enabled: false,
-        allow_approval: true,
-        access_password_hash: None,
-        relay_addr: None,
-        account_username: None,
-        account_trust_pub_b64: None,
-        account_device_cert_b64: None,
-        trusted_peers: Vec::new(),
-    };
-    save_identity_at(path, &id)?;
-    Ok(id)
+    let ts = Utc::now().timestamp_millis();
+    let backup = parent.join(format!("{prefix}{ts}"));
+    write_private_atomic(&backup, raw_bytes)?;
+    Ok(backup)
+}
+
+fn load_or_create_identity_at_unlocked(path: &Path) -> Result<PeerIdentityFile> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(BastionError::SafetyBlocked(format!(
+                    "拒绝读取符号链接设备身份文件: {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(BastionError::SafetyBlocked(format!(
+                    "设备身份路径不是普通文件: {}",
+                    path.display()
+                )));
+            }
+            let raw_bytes = fs::read(path)?;
+            let parsed_res = std::str::from_utf8(&raw_bytes)
+                .ok()
+                .and_then(|s| serde_json::from_str::<PeerIdentityFile>(s).ok());
+            let mut parsed = match parsed_res {
+                Some(p) => p,
+                None => {
+                    let backup = backup_corrupt_file(path, &raw_bytes)?;
+                    return Err(BastionError::Desktop(format!(
+                        "设备身份文件已损坏，已备份至 {}（拒绝自动覆盖）",
+                        backup.display()
+                    )));
+                }
+            };
+
+            let mut dirty = false;
+            let norm_id = normalize_device_id(&parsed.device_id);
+            if norm_id.len() != 9 {
+                let rng = SystemRandom::new();
+                parsed.device_id = generate_device_id(&rng)?;
+                dirty = true;
+            } else if norm_id != parsed.device_id {
+                parsed.device_id = norm_id;
+                dirty = true;
+            }
+            if parsed.device_name.trim().is_empty() {
+                parsed.device_name = default_device_name();
+                dirty = true;
+            }
+            if parsed.ed25519_pkcs8_b64.trim().is_empty() {
+                let rng = SystemRandom::new();
+                let doc = Ed25519KeyPair::generate_pkcs8(&rng)
+                    .map_err(|_| BastionError::Desktop("生成设备密钥失败".into()))?;
+                parsed.ed25519_pkcs8_b64 =
+                    base64::engine::general_purpose::STANDARD.encode(doc.as_ref());
+                dirty = true;
+            } else if parsed.keypair().is_err() {
+                let backup = backup_corrupt_file(path, &raw_bytes)?;
+                return Err(BastionError::Desktop(format!(
+                    "设备身份密钥已损坏，已备份至 {}（拒绝自动覆盖）",
+                    backup.display()
+                )));
+            }
+            if dirty {
+                save_identity_at_unlocked(path, &parsed)?;
+            }
+            Ok(parsed)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let rng = SystemRandom::new();
+            let doc = Ed25519KeyPair::generate_pkcs8(&rng)
+                .map_err(|_| BastionError::Desktop("生成设备密钥失败".into()))?;
+            let id = PeerIdentityFile {
+                device_id: generate_device_id(&rng)?,
+                device_name: default_device_name(),
+                ed25519_pkcs8_b64: base64::engine::general_purpose::STANDARD.encode(doc.as_ref()),
+                host_enabled: false,
+                allow_approval: true,
+                access_password_hash: None,
+                relay_addr: None,
+                account_username: None,
+                account_id: None,
+                account_trust_pub_b64: None,
+                account_device_cert_b64: None,
+                pinned_relays: HashMap::new(),
+                trusted_peers: Vec::new(),
+            };
+            save_identity_at_unlocked(path, &id)?;
+            Ok(id)
+        }
+        Err(e) => Err(BastionError::Io(e)),
+    }
+}
+
+fn save_identity_at_unlocked(path: &Path, identity: &PeerIdentityFile) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(identity)?;
+    write_private_atomic(path, &bytes)
+}
+
+pub fn load_or_create_identity_at(path: &Path) -> Result<PeerIdentityFile> {
+    let _guard = IDENTITY_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    load_or_create_identity_at_unlocked(path)
 }
 
 pub fn save_identity_at(path: &Path, identity: &PeerIdentityFile) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(identity)?;
-    write_private_atomic(path, &bytes)
+    let _guard = IDENTITY_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    save_identity_at_unlocked(path, identity)
+}
+
+pub(crate) fn verify_or_pin_relay_pubkey_at(
+    path: &Path,
+    relay_addr: &str,
+    relay_pubkey_b64: &str,
+) -> Result<()> {
+    let _guard = IDENTITY_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut id = load_or_create_identity_at_unlocked(path)?;
+    if id.verify_or_pin_relay_pubkey(relay_addr, relay_pubkey_b64)? {
+        save_identity_at_unlocked(path, &id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_or_pin_relay_pubkey(relay_addr: &str, relay_pubkey_b64: &str) -> Result<()> {
+    let path = peer_identity_path()?;
+    verify_or_pin_relay_pubkey_at(&path, relay_addr, relay_pubkey_b64)
+}
+
+pub(crate) fn save_identity_preserving_pins(identity: &mut PeerIdentityFile) -> Result<()> {
+    let path = peer_identity_path()?;
+    let _guard = IDENTITY_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Ok(disk) = load_or_create_identity_at_unlocked(&path) {
+        for (addr, pubkey) in disk.pinned_relays {
+            identity.pinned_relays.entry(addr).or_insert(pubkey);
+        }
+    }
+    save_identity_at_unlocked(&path, identity)
 }
 
 pub fn load_or_create_identity() -> Result<PeerIdentityFile> {
@@ -522,11 +712,29 @@ pub fn normalize_relay_addr(raw: &str) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
-    if cleaned.contains(':') {
-        Some(cleaned.to_string())
-    } else {
-        Some(format!("{cleaned}:24433"))
+    if let Ok(sock) = cleaned.parse::<SocketAddr>() {
+        return Some(sock.to_string());
     }
+    if let Ok(ip) = cleaned.parse::<IpAddr>() {
+        return Some(match ip {
+            IpAddr::V4(v4) => format!("{v4}:24433"),
+            IpAddr::V6(v6) => format!("[{v6}]:24433"),
+        });
+    }
+    if let Some(rest) = cleaned.strip_prefix('[') {
+        if let Some(inner) = rest.strip_suffix(']') {
+            if let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() {
+                return Some(format!("[{v6}]:24433"));
+            }
+        }
+        return Some(cleaned.to_ascii_lowercase());
+    }
+    if let Some((host, port_str)) = cleaned.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') && port_str.parse::<u16>().is_ok() {
+            return Some(format!("{}:{port_str}", host.to_ascii_lowercase()));
+        }
+    }
+    Some(format!("{}:24433", cleaned.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -561,6 +769,99 @@ mod tests {
         assert_eq!(reloaded.device_id, id.device_id);
         assert_eq!(reloaded.pubkey_b64().unwrap(), pubkey);
         assert!(reloaded.is_trusted_pubkey("peer-pub-1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_peer_identity_fails_closed_with_backup_and_refuses_symlinks() {
+        let dir = std::env::temp_dir().join(format!("bastion-peer-corrupt-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peer_identity.json");
+        fs::write(&path, "{not-valid-json").unwrap();
+
+        let err = load_or_create_identity_at(&path).unwrap_err();
+        assert!(err.to_string().contains("损坏") || err.to_string().contains("corrupt"));
+        // Original corrupt file must NOT be silently overwritten
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{not-valid-json");
+
+        // A .corrupt.<ts> backup must exist with identical contents
+        let backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("peer_identity.json.corrupt."))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "{not-valid-json");
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("real.json");
+            fs::write(&target, "{}").unwrap();
+            let link = dir.join("link_identity.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(matches!(
+                load_or_create_identity_at(&link),
+                Err(BastionError::SafetyBlocked(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pins_relay_pubkey_tofu_rejects_mitm_and_handles_ipv6_addrs() {
+        let dir = std::env::temp_dir().join(format!("bastion-peer-pin-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peer_identity.json");
+
+        let rng = SystemRandom::new();
+        let kp1 = Ed25519KeyPair::from_pkcs8(
+            Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref(),
+        )
+        .unwrap();
+        let kp2 = Ed25519KeyPair::from_pkcs8(
+            Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref(),
+        )
+        .unwrap();
+        let pub1 = base64::engine::general_purpose::STANDARD.encode(kp1.public_key().as_ref());
+        let pub2 = base64::engine::general_purpose::STANDARD.encode(kp2.public_key().as_ref());
+
+        verify_or_pin_relay_pubkey_at(&path, "Relay.Example.COM", &pub1).unwrap();
+        // Normalized with default port matches same entry
+        verify_or_pin_relay_pubkey_at(&path, "relay.example.com:24433", &pub1).unwrap();
+        // Different pubkey on same relay address is hard-rejected as MITM
+        let mitm_err = verify_or_pin_relay_pubkey_at(&path, "relay.example.com:24433", &pub2)
+            .unwrap_err();
+        assert!(matches!(mitm_err, BastionError::AuthFailed(_)));
+
+        // IPv6 address normalization
+        assert_eq!(normalize_relay_addr("::1").as_deref(), Some("[::1]:24433"));
+        assert_eq!(normalize_relay_addr("[::1]").as_deref(), Some("[::1]:24433"));
+        assert_eq!(
+            normalize_relay_addr("[2001:db8::1]:25000").as_deref(),
+            Some("[2001:db8::1]:25000")
+        );
+        assert_eq!(
+            normalize_relay_addr("relay.example.com").as_deref(),
+            Some("relay.example.com:24433")
+        );
+
+        // Distinct GitHub account IDs sharing same relay trust pubkey produce distinct account tags
+        let mut u1 = load_or_create_identity_at(&path).unwrap();
+        u1.account_username = Some("@alice".into());
+        u1.account_id = Some("gh:1001".into());
+        u1.account_trust_pub_b64 = Some(pub1.clone());
+
+        let mut u2 = u1.clone();
+        u2.account_username = Some("@bob".into());
+        u2.account_id = Some("gh:2002".into());
+        assert_ne!(u1.account_tag(), u2.account_tag());
 
         let _ = fs::remove_dir_all(&dir);
     }

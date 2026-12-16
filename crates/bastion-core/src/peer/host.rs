@@ -7,12 +7,12 @@ use super::discovery::{
 use super::identity::hex_encode;
 use super::identity::{
     derive_account_credentials, format_device_id, hash_access_password, load_or_create_identity,
-    normalize_relay_addr, save_identity, PeerIdentityFile, TrustedPeer,
-    ACCOUNT_SESSION_KEYCHAIN_ACCOUNT, RELAY_TOKEN_KEYCHAIN_ACCOUNT,
+    normalize_relay_addr, save_identity_preserving_pins, verify_account_device_cert,
+    PeerIdentityFile, TrustedPeer, ACCOUNT_SESSION_KEYCHAIN_ACCOUNT, RELAY_TOKEN_KEYCHAIN_ACCOUNT,
 };
 use super::protocol::{server_handshake, ApprovalDecision, IncomingApprovalRequest};
 use super::relay::{
-    relay_accept_peer_stream, relay_github_device_poll, relay_github_device_start,
+    relay_accept_peer_stream, relay_github_device_poll_verified, relay_github_device_start,
     relay_list_peers, relay_login_account, relay_logout_account, relay_register_account,
     run_relay_host_session, DiscoveredPeer, GithubDevicePollResult, GithubDeviceStartResult,
     RelayAuth, RelayHostRegistration,
@@ -27,13 +27,18 @@ use crate::{BastionError, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{oneshot, Mutex, RwLock, Semaphore};
 
 pub const DEFAULT_PEER_TCP_PORT: u16 = 21118;
+const MAX_CONCURRENT_INCOMING_HANDSHAKES: usize = 16;
+#[cfg(target_os = "macos")]
+const MACOS_O_NONBLOCK: i32 = 0x0004;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalStreamPermissions {
@@ -135,10 +140,73 @@ pub struct PeerHostManager {
     lan_listen_port: Arc<RwLock<Option<u16>>>,
     relay_state: Arc<RwLock<RelayLiveState>>,
     pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
+    pending_approval_pubkeys: Arc<Mutex<HashSet<String>>>,
+    incoming_handshake_sem: Arc<Semaphore>,
     active_sessions: Arc<Mutex<HashMap<String, ActiveSessionHandle>>>,
     host_tasks: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    sync_lock: Arc<Mutex<()>>,
+    runtime_generation: Arc<AtomicU64>,
     discovery_started: Arc<Mutex<bool>>,
     event_cb: Arc<RwLock<Option<PeerEventCallback>>>,
+}
+
+fn jitter_reconnect_backoff(base: Duration) -> Duration {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    let mut b = [0u8; 4];
+    let ratio = if SystemRandom::new().fill(&mut b).is_ok() {
+        (u32::from_be_bytes(b) as f64) / (u32::MAX as f64)
+    } else {
+        0.5
+    };
+    let factor = 0.75 + ratio * 0.50;
+    let ms = ((base.as_millis() as f64) * factor).round().max(250.0) as u64;
+    Duration::from_millis(ms)
+}
+
+struct PendingApprovalGuard {
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
+    pending_pubkeys: Arc<Mutex<HashSet<String>>>,
+    request_id: String,
+    pubkey_b64: String,
+}
+
+impl Drop for PendingApprovalGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.pending.try_lock() {
+            g.remove(&self.request_id);
+        } else if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let pending = Arc::clone(&self.pending);
+            let req_id = self.request_id.clone();
+            h.spawn(async move {
+                pending.lock().await.remove(&req_id);
+            });
+        }
+        if let Ok(mut g) = self.pending_pubkeys.try_lock() {
+            g.remove(&self.pubkey_b64);
+        } else if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let pubkeys = Arc::clone(&self.pending_approval_pubkeys_ref());
+            let pk = self.pubkey_b64.clone();
+            h.spawn(async move {
+                pubkeys.lock().await.remove(&pk);
+            });
+        }
+    }
+}
+
+impl PendingApprovalGuard {
+    fn pending_approval_pubkeys_ref(&self) -> Arc<Mutex<HashSet<String>>> {
+        Arc::clone(&self.pending_pubkeys)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct BeaconCacheKey {
+    device_id: String,
+    device_name: String,
+    has_password: bool,
+    allow_approval: bool,
+    account_tag: Option<String>,
+    tcp_port: u16,
 }
 
 impl PeerHostManager {
@@ -150,11 +218,30 @@ impl PeerHostManager {
             lan_listen_port: Arc::new(RwLock::new(None)),
             relay_state: Arc::new(RwLock::new(RelayLiveState::default())),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            pending_approval_pubkeys: Arc::new(Mutex::new(HashSet::new())),
+            incoming_handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_INCOMING_HANDSHAKES)),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             host_tasks: Arc::new(Mutex::new(Vec::new())),
+            sync_lock: Arc::new(Mutex::new(())),
+            runtime_generation: Arc::new(AtomicU64::new(0)),
             discovery_started: Arc::new(Mutex::new(false)),
             event_cb: Arc::new(RwLock::new(None)),
         }
+    }
+
+    async fn persist_identity_snapshot(&self, mut snapshot: PeerIdentityFile) -> Result<()> {
+        let merged_pins = tokio::task::spawn_blocking(move || -> Result<HashMap<String, String>> {
+            save_identity_preserving_pins(&mut snapshot)?;
+            Ok(snapshot.pinned_relays)
+        })
+        .await
+        .map_err(|_| BastionError::Desktop("保存设备身份任务失败".into()))??;
+
+        let mut id = self.identity.write().await;
+        for (addr, pk) in merged_pins {
+            id.pinned_relays.entry(addr).or_insert(pk);
+        }
+        Ok(())
     }
 
     pub async fn set_event_callback(&self, cb: PeerEventCallback) {
@@ -192,9 +279,30 @@ impl PeerHostManager {
                     return;
                 };
                 let mut buf = [0u8; 2048];
-                let mut last_broadcast = std::time::Instant::now()
+                let mut last_broadcast = Instant::now()
                     .checked_sub(Duration::from_secs(10))
-                    .unwrap_or_else(std::time::Instant::now);
+                    .unwrap_or_else(Instant::now);
+                let mut cached_beacon: Option<(BeaconCacheKey, Instant, Vec<u8>)> = None;
+                let mut probe_reply_times: HashMap<IpAddr, Instant> = HashMap::new();
+
+                let mut get_or_build_beacon = |id_snap: &PeerIdentityFile, port: u16| -> Option<Vec<u8>> {
+                    let key = BeaconCacheKey {
+                        device_id: id_snap.device_id.clone(),
+                        device_name: id_snap.device_name.clone(),
+                        has_password: id_snap.access_password_hash.is_some(),
+                        allow_approval: id_snap.allow_approval,
+                        account_tag: id_snap.account_tag(),
+                        tcp_port: port,
+                    };
+                    if let Some((ref ck, built_at, ref pkt)) = cached_beacon {
+                        if *ck == key && built_at.elapsed() < Duration::from_secs(2) {
+                            return Some(pkt.clone());
+                        }
+                    }
+                    let pkt = build_signed_beacon(id_snap, port)?;
+                    cached_beacon = Some((key, Instant::now(), pkt.clone()));
+                    Some(pkt)
+                };
 
                 loop {
                     let (id_snap, listen_port) = {
@@ -205,11 +313,11 @@ impl PeerHostManager {
 
                     if id_snap.host_enabled && last_broadcast.elapsed() >= Duration::from_secs(3) {
                         if let Some(port) = listen_port {
-                            if let Some(pkt) = build_signed_beacon(&id_snap, port) {
+                            if let Some(pkt) = get_or_build_beacon(&id_snap, port) {
                                 send_lan_packet(&sock, LAN_DISCOVERY_PORT, &pkt);
                             }
                         }
-                        last_broadcast = std::time::Instant::now();
+                        last_broadcast = Instant::now();
                     }
 
                     match sock.recv_from(&mut buf) {
@@ -218,8 +326,21 @@ impl PeerHostManager {
                             if is_probe_packet(raw, &id_snap.device_id) {
                                 if id_snap.host_enabled {
                                     if let Some(port) = listen_port {
-                                        if let Some(pkt) = build_signed_beacon(&id_snap, port) {
-                                            let _ = sock.send_to(&pkt, src);
+                                        let now = Instant::now();
+                                        let allow_reply = !matches!(
+                                            probe_reply_times.get(&src.ip()),
+                                            Some(prev) if now.duration_since(*prev) < Duration::from_secs(1)
+                                        );
+                                        if allow_reply {
+                                            if probe_reply_times.len() >= 128 {
+                                                probe_reply_times.retain(|_, t| {
+                                                    now.duration_since(*t) < Duration::from_secs(5)
+                                                });
+                                            }
+                                            probe_reply_times.insert(src.ip(), now);
+                                            if let Some(pkt) = get_or_build_beacon(&id_snap, port) {
+                                                let _ = sock.send_to(&pkt, src);
+                                            }
                                         }
                                     }
                                 }
@@ -229,7 +350,17 @@ impl PeerHostManager {
                                 mgr.lan_cache.upsert(peer);
                             }
                         }
-                        Err(_) => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
                     }
                 }
             })
@@ -237,6 +368,9 @@ impl PeerHostManager {
     }
 
     pub async fn sync_host_runtime(self: &Arc<Self>) {
+        let _sync_guard = self.sync_lock.lock().await;
+        let my_gen = self.runtime_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
         // Stop any previously spawned host tasks
         {
             let mut tasks = self.host_tasks.lock().await;
@@ -282,9 +416,7 @@ impl PeerHostManager {
                             Ok((stream, peer_addr)) => {
                                 let _ = stream.set_nodelay(true);
                                 let transport = match peer_addr.ip() {
-                                    std::net::IpAddr::V4(v4) if is_tailscale_ipv4(v4) => {
-                                        "Tailscale 直连"
-                                    }
+                                    IpAddr::V4(v4) if is_tailscale_ipv4(v4) => "Tailscale 直连",
                                     _ => "局域网直连",
                                 };
                                 let m = Arc::clone(&mgr);
@@ -310,6 +442,9 @@ impl PeerHostManager {
             let relay_task = tokio::spawn(async move {
                 let mut backoff = Duration::from_secs(2);
                 loop {
+                    if mgr.runtime_generation.load(Ordering::SeqCst) != my_gen {
+                        break;
+                    }
                     let cur_id = mgr.identity.read().await.clone();
                     if !cur_id.host_enabled {
                         break;
@@ -317,7 +452,9 @@ impl PeerHostManager {
                     let relay_auth = resolve_relay_auth(&cur_id).await;
 
                     let lan_addrs: Vec<String> = match bound_port {
-                        Some(p) => list_local_lan_ipv4s()
+                        Some(p) => tokio::task::spawn_blocking(list_local_lan_ipv4s)
+                            .await
+                            .unwrap_or_default()
                             .into_iter()
                             .map(|ip| format!("{ip}:{p}"))
                             .collect(),
@@ -339,6 +476,8 @@ impl PeerHostManager {
                         account_tag: cur_id.account_tag(),
                     };
 
+                    let connected_this_attempt = Arc::new(AtomicBool::new(false));
+                    let connected_flag = Arc::clone(&connected_this_attempt);
                     let mgr_status = Arc::clone(&mgr);
                     let mgr_incoming = Arc::clone(&mgr);
                     let relay_addr_in = relay_addr.clone();
@@ -350,10 +489,19 @@ impl PeerHostManager {
                         &relay_auth,
                         reg,
                         move |connected, err| {
+                            if connected && err.is_none() {
+                                connected_flag.store(true, Ordering::SeqCst);
+                            }
                             let m = Arc::clone(&mgr_status);
                             tokio::spawn(async move {
+                                if m.runtime_generation.load(Ordering::SeqCst) != my_gen {
+                                    return;
+                                }
                                 {
                                     let mut rs = m.relay_state.write().await;
+                                    if m.runtime_generation.load(Ordering::SeqCst) != my_gen {
+                                        return;
+                                    }
                                     rs.connected = connected;
                                     rs.error = err;
                                 }
@@ -377,12 +525,18 @@ impl PeerHostManager {
                     )
                     .await;
 
-                    if res.is_ok() {
-                        backoff = Duration::from_secs(2);
-                    } else {
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(20));
+                    if mgr.runtime_generation.load(Ordering::SeqCst) != my_gen {
+                        break;
                     }
+                    if matches!(res, Err(BastionError::AuthFailed(_))) {
+                        // Do not hammer the relay on authentication or MITM pubkey mismatch errors
+                        break;
+                    }
+                    if connected_this_attempt.load(Ordering::SeqCst) || res.is_ok() {
+                        backoff = Duration::from_secs(2);
+                    }
+                    tokio::time::sleep(jitter_reconnect_backoff(backoff)).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(20));
                 }
             });
             self.host_tasks.lock().await.push(relay_task.abort_handle());
@@ -392,6 +546,11 @@ impl PeerHostManager {
     }
 
     async fn handle_incoming_stream(self: &Arc<Self>, mut stream: TcpStream, transport: &'static str) {
+        let Ok(handshake_permit) = Arc::clone(&self.incoming_handshake_sem).try_acquire_owned()
+        else {
+            return;
+        };
+
         let host_id = self.identity.read().await.clone();
         if !host_id.host_enabled {
             return;
@@ -401,12 +560,26 @@ impl PeerHostManager {
         let handshake_res = server_handshake(&mut stream, &host_id, move |req: IncomingApprovalRequest| {
             let m = Arc::clone(&mgr);
             async move {
+                // Deduplicate concurrent approval popups per controller pubkey
+                {
+                    let mut pks = m.pending_approval_pubkeys.lock().await;
+                    if !pks.insert(req.controller_pubkey_b64.clone()) {
+                        return ApprovalDecision::Reject;
+                    }
+                }
                 let request_id = format!("req-{}", uuid::Uuid::new_v4().simple());
                 let (tx, rx) = oneshot::channel();
                 m.pending_approvals
                     .lock()
                     .await
                     .insert(request_id.clone(), tx);
+
+                let _cleanup = PendingApprovalGuard {
+                    pending: Arc::clone(&m.pending_approvals),
+                    pending_pubkeys: Arc::clone(&m.pending_approval_pubkeys),
+                    request_id: request_id.clone(),
+                    pubkey_b64: req.controller_pubkey_b64.clone(),
+                };
 
                 m.emit(PeerHostEvent::IncomingApproval(IncomingApprovalEvent {
                     request_id: request_id.clone(),
@@ -419,30 +592,26 @@ impl PeerHostManager {
                 }))
                 .await;
 
-                let decision = match tokio::time::timeout(Duration::from_secs(60), rx).await {
+                match tokio::time::timeout(Duration::from_secs(60), rx).await {
                     Ok(Ok(d)) => d,
                     _ => ApprovalDecision::Reject,
-                };
-                m.pending_approvals.lock().await.remove(&request_id);
-                decision
+                }
             }
         })
         .await;
+
+        drop(handshake_permit);
 
         let Ok(Some((approved, responder))) = handshake_res else {
             return;
         };
 
-        if approved.remember_device {
-            let mut id_w = self.identity.write().await;
-            id_w.trust_peer(
-                approved.controller_pubkey_b64.clone(),
-                approved.controller_device_id.clone(),
-                approved.controller_name.clone(),
-            );
-            let _ = save_identity(&id_w);
-            drop(id_w);
-            self.emit(PeerHostEvent::StatusChanged).await;
+        // Re-verify host_enabled after potentially long approval wait
+        if !self.identity.read().await.host_enabled {
+            let _ = responder
+                .send_rejected(&mut stream, "被控端已关闭远程控制".into())
+                .await;
+            return;
         }
 
         // Launch local macOS BastionStream.app with the negotiated E2E AES-256-GCM session_key
@@ -456,7 +625,7 @@ impl PeerHostManager {
         )
         .await;
 
-        let (mut local_stream, enc_w, enc_h) = match spawned {
+        let (mut local_stream, enc_w, enc_h, agent_guard) = match spawned {
             Ok(v) => v,
             Err(e) => {
                 let _ = responder.send_rejected(&mut stream, e.to_string()).await;
@@ -464,8 +633,31 @@ impl PeerHostManager {
             }
         };
 
-        if responder.send_approved(&mut stream, enc_w, enc_h).await.is_err() {
+        if !self.identity.read().await.host_enabled {
+            let _ = responder
+                .send_rejected(&mut stream, "被控端已关闭远程控制".into())
+                .await;
             return;
+        }
+
+        if responder.send_approved(&mut stream, enc_w, enc_h).await.is_err() {
+            // agent_guard drops here and terminates BastionStream.app; trust_peer is NOT committed
+            return;
+        }
+
+        // Commit trust_peer strictly AFTER send_approved succeeds
+        if approved.remember_device {
+            let snapshot = {
+                let mut id_w = self.identity.write().await;
+                id_w.trust_peer(
+                    approved.controller_pubkey_b64.clone(),
+                    approved.controller_device_id.clone(),
+                    approved.controller_name.clone(),
+                );
+                id_w.clone()
+            };
+            let _ = self.persist_identity_snapshot(snapshot).await;
+            self.emit(PeerHostEvent::StatusChanged).await;
         }
 
         let sid = format!("in-{}", uuid::Uuid::new_v4().simple());
@@ -477,21 +669,31 @@ impl PeerHostManager {
             connected_at: Utc::now(),
         };
 
-        let mgr_done = Arc::clone(self);
-        let sid_done = sid.clone();
-        let bridge_task = tokio::spawn(async move {
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream).await;
-            mgr_done.active_sessions.lock().await.remove(&sid_done);
-            mgr_done.emit(PeerHostEvent::StatusChanged).await;
-        });
-
-        self.active_sessions.lock().await.insert(
-            sid,
-            ActiveSessionHandle {
-                info,
-                abort: bridge_task.abort_handle(),
-            },
-        );
+        // Insert into active_sessions BEFORE bridge_task cleanup can acquire the lock
+        {
+            let mut sessions = self.active_sessions.lock().await;
+            let mgr_done = Arc::clone(self);
+            let sid_done = sid.clone();
+            let bridge_task = tokio::spawn(async move {
+                let _agent_guard = agent_guard;
+                let _ = tokio::io::copy_bidirectional_with_sizes(
+                    &mut stream,
+                    &mut local_stream,
+                    64 * 1024,
+                    64 * 1024,
+                )
+                .await;
+                mgr_done.active_sessions.lock().await.remove(&sid_done);
+                mgr_done.emit(PeerHostEvent::StatusChanged).await;
+            });
+            sessions.insert(
+                sid,
+                ActiveSessionHandle {
+                    info,
+                    abort: bridge_task.abort_handle(),
+                },
+            );
+        }
         self.emit(PeerHostEvent::StatusChanged).await;
     }
 
@@ -530,7 +732,19 @@ impl PeerHostManager {
         self: &Arc<Self>,
         patch: PeerHostConfigUpdate,
     ) -> Result<PeerRuntimeStatus> {
-        {
+        // Run PBKDF2 off-lock in spawn_blocking before acquiring self.identity write lock
+        let new_pw_hash: Option<Option<String>> = match patch.access_password {
+            None => None,
+            Some(pw) if pw.trim().is_empty() => Some(None),
+            Some(pw) => {
+                let hashed = tokio::task::spawn_blocking(move || hash_access_password(&pw))
+                    .await
+                    .map_err(|_| BastionError::Desktop("计算访问密码哈希任务失败".into()))??;
+                Some(Some(hashed))
+            }
+        };
+
+        let snapshot = {
             let mut id = self.identity.write().await;
             if let Some(name) = patch.device_name {
                 let clean = name.trim().to_string();
@@ -544,18 +758,15 @@ impl PeerHostManager {
             if let Some(allow) = patch.allow_approval {
                 id.allow_approval = allow;
             }
-            if let Some(pw) = patch.access_password {
-                if pw.trim().is_empty() {
-                    id.access_password_hash = None;
-                } else {
-                    id.access_password_hash = Some(hash_access_password(&pw)?);
-                }
+            if let Some(pw_hash_opt) = new_pw_hash {
+                id.access_password_hash = pw_hash_opt;
             }
             if let Some(addr) = patch.relay_addr {
                 id.relay_addr = normalize_relay_addr(&addr);
             }
-            save_identity(&id)?;
-        }
+            id.clone()
+        };
+        self.persist_identity_snapshot(snapshot).await?;
 
         if let Some(tok) = patch.relay_token {
             tokio::task::spawn_blocking(move || {
@@ -574,11 +785,12 @@ impl PeerHostManager {
     }
 
     pub async fn revoke_trusted_peer(&self, pubkey_b64: &str) -> Result<PeerRuntimeStatus> {
-        {
+        let snapshot = {
             let mut id = self.identity.write().await;
             id.revoke_trusted_peer(pubkey_b64);
-            save_identity(&id)?;
-        }
+            id.clone()
+        };
+        self.persist_identity_snapshot(snapshot).await?;
         self.emit(PeerHostEvent::StatusChanged).await;
         Ok(self.status(false).await)
     }
@@ -622,15 +834,16 @@ impl PeerHostManager {
         .await
         .map_err(|_| BastionError::Desktop("保存账号会话失败".into()))??;
 
-        {
+        let snapshot = {
             let mut id = self.identity.write().await;
             id.relay_addr = Some(norm_addr);
             id.account_username = Some(authed.username);
+            id.account_id = None;
             id.account_trust_pub_b64 = Some(creds.trust_pub_b64);
             id.account_device_cert_b64 = Some(creds.device_cert_b64);
-            id.host_enabled = true;
-            save_identity(&id)?;
-        }
+            id.clone()
+        };
+        self.persist_identity_snapshot(snapshot).await?;
 
         self.sync_host_runtime().await;
         Ok(self.status(false).await)
@@ -673,30 +886,31 @@ impl PeerHostManager {
         .await
         .map_err(|_| BastionError::Desktop("保存账号会话失败".into()))??;
 
-        {
+        let snapshot = {
             let mut id = self.identity.write().await;
             id.relay_addr = Some(norm_addr);
             id.account_username = Some(authed.username);
+            id.account_id = None;
             id.account_trust_pub_b64 = Some(creds.trust_pub_b64);
             id.account_device_cert_b64 = Some(creds.device_cert_b64);
-            id.host_enabled = true;
-            save_identity(&id)?;
-        }
+            id.clone()
+        };
+        self.persist_identity_snapshot(snapshot).await?;
 
         self.sync_host_runtime().await;
         Ok(self.status(false).await)
     }
 
     pub async fn logout_account(self: &Arc<Self>) -> Result<PeerRuntimeStatus> {
-        let (relay_addr, acct_user, dev_id) = {
+        let (relay_addr, acct_ref, dev_id) = {
             let id = self.identity.read().await;
             (
                 id.relay_addr.clone(),
-                id.account_username.clone(),
+                id.account_id.clone().or_else(|| id.account_username.clone()),
                 id.device_id.clone(),
             )
         };
-        if let (Some(addr), Some(user)) = (relay_addr, acct_user) {
+        if let (Some(addr), Some(user)) = (relay_addr, acct_ref) {
             let sess_tok = tokio::task::spawn_blocking(|| {
                 keychain::get_host_password(ACCOUNT_SESSION_KEYCHAIN_ACCOUNT).unwrap_or_default()
             })
@@ -715,11 +929,12 @@ impl PeerHostManager {
         })
         .await;
 
-        {
+        let snapshot = {
             let mut id = self.identity.write().await;
             id.clear_account();
-            save_identity(&id)?;
-        }
+            id.clone()
+        };
+        self.persist_identity_snapshot(snapshot).await?;
         self.sync_host_runtime().await;
         Ok(self.status(false).await)
     }
@@ -748,13 +963,48 @@ impl PeerHostManager {
             (id.device_id.clone(), id.device_name.clone(), id.pubkey_b64()?)
         };
 
-        match relay_github_device_poll(&norm_addr, &flow_id, &device_id, &device_name, &pubkey_b64)
-            .await?
-        {
+        let (polled, verified_relay_pubkey) = relay_github_device_poll_verified(
+            &norm_addr,
+            &flow_id,
+            &device_id,
+            &device_name,
+            &pubkey_b64,
+            None,
+        )
+        .await?;
+
+        match polled {
             GithubDevicePollResult::Pending { interval } => {
                 Ok(PeerGithubPollResponse::Pending { interval })
             }
             GithubDevicePollResult::Completed(authed) => {
+                // Strictly verify returned trust_pub & device_cert before persisting any credential
+                let (Some(trust_pub), Some(device_cert)) = (
+                    authed.trust_pub_b64.as_deref(),
+                    authed.device_cert_b64.as_deref(),
+                ) else {
+                    return Err(BastionError::AuthFailed(
+                        "中继未返回有效的设备信任证明，登录已中止".into(),
+                    ));
+                };
+                let cert_subject = authed
+                    .account_id
+                    .as_deref()
+                    .unwrap_or(authed.username.as_str());
+                if trust_pub.trim() != verified_relay_pubkey
+                    || !verify_account_device_cert(
+                        trust_pub,
+                        cert_subject,
+                        &device_id,
+                        &pubkey_b64,
+                        device_cert,
+                    )
+                {
+                    return Err(BastionError::AuthFailed(
+                        "中继返回的设备信任证明校验失败，已拒绝保存".into(),
+                    ));
+                }
+
                 let sess_tok = authed.session_token.clone();
                 tokio::task::spawn_blocking(move || {
                     keychain::save_host_password(ACCOUNT_SESSION_KEYCHAIN_ACCOUNT, &sess_tok)
@@ -762,15 +1012,20 @@ impl PeerHostManager {
                 .await
                 .map_err(|_| BastionError::Desktop("保存账号会话失败".into()))??;
 
-                {
+                // Preserve user's explicit host_enabled setting; never silently auto-enable remote control
+                let snapshot = {
                     let mut id = self.identity.write().await;
-                    id.relay_addr = Some(norm_addr);
+                    id.relay_addr = Some(norm_addr.clone());
+                    id.pinned_relays
+                        .entry(norm_addr)
+                        .or_insert(verified_relay_pubkey);
                     id.account_username = Some(authed.username);
+                    id.account_id = authed.account_id;
                     id.account_trust_pub_b64 = authed.trust_pub_b64;
                     id.account_device_cert_b64 = authed.device_cert_b64;
-                    id.host_enabled = true;
-                    save_identity(&id)?;
-                }
+                    id.clone()
+                };
+                self.persist_identity_snapshot(snapshot).await?;
 
                 self.sync_host_runtime().await;
                 Ok(PeerGithubPollResponse::Completed {
@@ -888,11 +1143,13 @@ impl Default for PeerHostManager {
 }
 
 /// Resolves the active relay credential for this device: prefers a logged-in account's
-/// revocable Keychain session token, falling back cleanly to the legacy shared relay token.
+/// revocable Keychain session token (using immutable `account_id` when available),
+/// falling back cleanly to the legacy shared relay token.
 pub(crate) async fn resolve_relay_auth(identity: &PeerIdentityFile) -> RelayAuth {
     if let Some(username) = identity
-        .account_username
+        .account_id
         .clone()
+        .or_else(|| identity.account_username.clone())
         .filter(|s| !s.trim().is_empty())
     {
         let session_token = tokio::task::spawn_blocking(|| {
@@ -1014,6 +1271,36 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn sanitize_security_interactive_arg(raw: &str, label: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err(BastionError::InvalidInput(format!(
+            "非法的钥匙串导入参数 ({label})"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+/// Formats the interactive `/usr/bin/security -i` stdin command for importing the local signer
+/// PKCS#12 bundle without exposing `-P <pass>` on process argv and strictly trusting only `codesign`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn format_security_import_stdin(
+    p12_path: &Path,
+    kc_path: &Path,
+    p12_pass: &str,
+) -> Result<String> {
+    let p12 = sanitize_security_interactive_arg(&p12_path.to_string_lossy(), "p12_path")?;
+    let kc = sanitize_security_interactive_arg(&kc_path.to_string_lossy(), "keychain_path")?;
+    let pass = sanitize_security_interactive_arg(p12_pass, "p12_pass")?;
+    Ok(format!(
+        "import \"{p12}\" -k \"{kc}\" -f pkcs12 -P \"{pass}\" -T /usr/bin/codesign\n"
+    ))
+}
+
 /// One-time setup of a persistent self-signed macOS Code Signing certificate in the user's
 /// login keychain (`BastionStream Local Signer`), trusted strictly for `codeSign` policy.
 /// Once enabled, future `BastionStream` upgrades retain their Designated Requirement so macOS
@@ -1021,21 +1308,36 @@ impl Drop for TempDirGuard {
 #[cfg(target_os = "macos")]
 pub fn setup_local_macos_signer() -> Result<LocalStreamPermissions> {
     use ring::rand::{SecureRandom as _, SystemRandom};
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    use std::process::Stdio;
 
     if find_macos_signing_identity().is_none() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "bastion-signer-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&tmp_dir)?;
-        let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&tmp_dir)?;
         let _guard = TempDirGuard(tmp_dir.clone());
 
         let cnf_path = tmp_dir.join("cert.cnf");
         let key_path = tmp_dir.join("key.pem");
         let cert_path = tmp_dir.join("cert.pem");
         let p12_path = tmp_dir.join("signer.p12");
+
+        // Pre-create private key and PKCS#12 files atomically with mode 0600 before invoking openssl
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&key_path)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p12_path)?;
 
         let openssl_cnf = format!(
             "[req]\n\
@@ -1076,7 +1378,7 @@ pub fn setup_local_macos_signer() -> Result<LocalStreamPermissions> {
                 String::from_utf8_lossy(&req_out.stderr).trim()
             )));
         }
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
 
         let mut pass_bytes = [0u8; 20];
         SystemRandom::new()
@@ -1106,32 +1408,32 @@ pub fn setup_local_macos_signer() -> Result<LocalStreamPermissions> {
                 String::from_utf8_lossy(&p12_out.stderr).trim()
             )));
         }
-        let _ = std::fs::set_permissions(&p12_path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&p12_path, std::fs::Permissions::from_mode(0o600))?;
 
         let kc_path = resolve_login_keychain_path()?;
         let kc_str = kc_path.to_string_lossy().to_string();
+        let import_stdin = format_security_import_stdin(&p12_path, &kc_path, &p12_pass)?;
 
-        let import_out = std::process::Command::new("/usr/bin/security")
-            .args([
-                "import",
-                p12_path.to_string_lossy().as_ref(),
-                "-k",
-                &kc_str,
-                "-f",
-                "pkcs12",
-                "-P",
-                &p12_pass,
-                "-T",
-                "/usr/bin/codesign",
-                "-T",
-                "/usr/bin/security",
-            ])
-            .output()
+        // Pipe `import ... -P <pass>` via `security -i` stdin so the password never appears in `ps` argv
+        let mut import_child = std::process::Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| BastionError::Desktop(format!("启动钥匙串导入进程失败: {e}")))?;
+        if let Some(mut stdin) = import_child.stdin.take() {
+            stdin
+                .write_all(import_stdin.as_bytes())
+                .map_err(|e| BastionError::Desktop(format!("写入钥匙串导入指令失败: {e}")))?;
+        }
+        let import_out = import_child
+            .wait_with_output()
             .map_err(|e| BastionError::Desktop(format!("导入签名证书到钥匙串失败: {e}")))?;
-        if !import_out.status.success() {
+        let import_err = String::from_utf8_lossy(&import_out.stderr).trim().to_string();
+        if !import_out.status.success() || import_err.contains("SecKeychainItemImport") {
             return Err(BastionError::Desktop(format!(
-                "导入签名证书到钥匙串失败: {}",
-                String::from_utf8_lossy(&import_out.stderr).trim()
+                "导入签名证书到钥匙串失败: {import_err}"
             )));
         }
 
@@ -1399,91 +1701,72 @@ pub fn request_local_stream_permissions() -> LocalStreamPermissions {
     LocalStreamPermissions::default()
 }
 
-#[cfg(target_os = "macos")]
-async fn spawn_local_macos_stream_for_peer(
-    session_key: &[u8; 32],
-    max_w: u16,
-    max_h: u16,
-    fps: u16,
-    bitrate: u32,
-    codec: Option<&str>,
-) -> Result<(TcpStream, u16, u16)> {
-    use std::os::unix::fs::PermissionsExt as _;
+struct AgentPidGuard {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pid: u32,
+}
 
-    let app_dir = tokio::task::spawn_blocking(ensure_local_macos_stream_app)
-        .await
-        .map_err(|_| BastionError::Desktop("初始化本地 BastionStream 任务失败".into()))??;
-
-    let tag = uuid::Uuid::new_v4().simple().to_string();
-    let sess_file = std::env::temp_dir().join(format!("bastion-peer-sess-{tag}"));
-    let ready_fifo = std::env::temp_dir().join(format!("bastion-peer-ready-{tag}"));
-
-    let key_hex = hex_encode(session_key);
-    let cfg_line = format_stream_session_config(&key_hex, fps, bitrate, max_w, max_h, codec, false);
-    tokio::fs::write(&sess_file, cfg_line.as_bytes()).await?;
-    let _ = std::fs::set_permissions(&sess_file, std::fs::Permissions::from_mode(0o600));
-
-    // Create a named pipe (FIFO) for zero-latency READY handoff from LaunchServices child
-    let fifo_status = tokio::process::Command::new("mkfifo")
-        .args(["-m", "600", ready_fifo.to_string_lossy().as_ref()])
-        .status()
-        .await?;
-    if !fifo_status.success() {
-        let _ = std::fs::remove_file(&sess_file);
-        return Err(BastionError::Desktop("创建视频流就绪通道失败".into()));
+impl Drop for AgentPidGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = self.pid;
+            if pid <= 1 || pid == std::process::id() {
+                return;
+            }
+            let pid_str = pid.to_string();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::process::Command::new("/bin/kill")
+                        .args(["-TERM", &pid_str])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .await;
+                });
+            } else {
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-TERM", &pid_str])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
     }
+}
 
-    let open_status = tokio::process::Command::new("open")
-        .args([
-            "-n",
-            "-g",
-            app_dir.to_string_lossy().as_ref(),
-            "--args",
-            "--session-file",
-            sess_file.to_string_lossy().as_ref(),
-            "--ready-file",
-            ready_fifo.to_string_lossy().as_ref(),
-        ])
-        .status()
-        .await;
+#[cfg(any(target_os = "macos", test))]
+struct FileUnlinkGuard(PathBuf);
 
-    if open_status.is_err() || !open_status.unwrap().success() {
-        let _ = std::fs::remove_file(&sess_file);
-        let _ = std::fs::remove_file(&ready_fifo);
-        return Err(BastionError::Desktop("启动本地 BastionStream.app 失败".into()));
+#[cfg(any(target_os = "macos", test))]
+impl Drop for FileUnlinkGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
+}
 
-    let ready_fifo_read = ready_fifo.clone();
-    let ready_line = tokio::time::timeout(
-        Duration::from_secs(12),
-        tokio::task::spawn_blocking(move || std::fs::read_to_string(&ready_fifo_read)),
-    )
-    .await;
-    let _ = std::fs::remove_file(&ready_fifo);
-    let _ = std::fs::remove_file(&sess_file);
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedStreamReady {
+    port: u16,
+    enc_w: u16,
+    enc_h: u16,
+    agent_pid: Option<u32>,
+}
 
-    let raw = match ready_line {
-        Ok(Ok(Ok(s))) => s,
-        _ => return Err(BastionError::Desktop("等待被控端视频流就绪超时".into())),
-    };
-    let line = raw.lines().next().unwrap_or("").trim();
-    if line == "ERR_PERMISSION:SCREEN_RECORDING" {
-        tokio::task::spawn_blocking(|| {
-            reset_stale_tcc_service("ScreenCapture");
-            let _ = run_stream_app_perm_flag("--request-permissions");
-        });
-        return Err(BastionError::Desktop(
-            "被控 Mac 尚未授予当前版本 BastionStream 屏幕录制权限：已自动清理旧版本签名缓存，请在被控端重新打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 BastionStream 后重试".into(),
-        ));
-    }
-    if let Some(err) = line.strip_prefix("ERR_") {
+#[cfg(any(target_os = "macos", test))]
+fn parse_stream_ready_line(line: &str) -> Result<ParsedStreamReady> {
+    let trimmed = line.trim();
+    if let Some(err) = trimmed.strip_prefix("ERR_") {
         return Err(BastionError::Desktop(format!(
             "被控端视频流启动失败: {err}"
         )));
     }
-    let Some(rest) = line.strip_prefix("READY ") else {
+    let Some(rest) = trimmed.strip_prefix("READY ") else {
         return Err(BastionError::Desktop(format!(
-            "被控端视频流返回未知状态: {line}"
+            "被控端视频流返回未知状态: {trimmed}"
         )));
     };
     let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -1496,16 +1779,167 @@ async fn spawn_local_macos_stream_for_peer(
     if port == 0 {
         return Err(BastionError::Desktop("被控端视频流监听端口无效".into()));
     }
+    let agent_pid = parts
+        .get(5)
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&pid| pid > 1);
+    Ok(ParsedStreamReady {
+        port,
+        enc_w,
+        enc_h,
+        agent_pid,
+    })
+}
+
+/// Polls an already-opened `O_RDONLY | O_NONBLOCK` FIFO asynchronously with zero blocking OS threads.
+/// Dropping or timing out immediately closes the file descriptor without leaking any worker thread.
+#[cfg(target_os = "macos")]
+async fn read_ready_fifo_nonblocking(
+    mut fifo_file: std::fs::File,
+    timeout: Duration,
+) -> Result<String> {
+    use std::io::Read as _;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut acc = Vec::<u8>::with_capacity(256);
+    let mut buf = [0u8; 512];
+    loop {
+        match fifo_file.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                acc.extend_from_slice(&buf[..n]);
+                if acc.contains(&b'\n') || acc.len() >= 4096 {
+                    return Ok(String::from_utf8_lossy(&acc).to_string());
+                }
+            }
+            Ok(_) => {
+                if !acc.is_empty() {
+                    return Ok(String::from_utf8_lossy(&acc).to_string());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(BastionError::Desktop("等待被控端视频流就绪超时".into()));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(BastionError::Desktop("等待被控端视频流就绪超时".into()));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => {
+                return Err(BastionError::Desktop(format!(
+                    "读取被控端视频流就绪通道失败: {e}"
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn spawn_local_macos_stream_for_peer(
+    session_key: &[u8; 32],
+    max_w: u16,
+    max_h: u16,
+    fps: u16,
+    bitrate: u32,
+    codec: Option<&str>,
+) -> Result<(TcpStream, u16, u16, Option<AgentPidGuard>)> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let app_dir = tokio::task::spawn_blocking(ensure_local_macos_stream_app)
+        .await
+        .map_err(|_| BastionError::Desktop("初始化本地 BastionStream 任务失败".into()))??;
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let sess_file = std::env::temp_dir().join(format!("bastion-peer-sess-{tag}"));
+    let ready_fifo = std::env::temp_dir().join(format!("bastion-peer-ready-{tag}"));
+
+    let key_hex = hex_encode(session_key);
+    let cfg_line = format_stream_session_config(&key_hex, fps, bitrate, max_w, max_h, codec, false);
+
+    // Create session key file atomically with mode 0600 (eliminating umask 0644 TOCTOU) + RAII unlink
+    let _sess_guard = FileUnlinkGuard(sess_file.clone());
+    let sess_write_path = sess_file.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&sess_write_path)?;
+        f.write_all(cfg_line.as_bytes())?;
+        f.sync_data()
+    })
+    .await
+    .map_err(|_| BastionError::Desktop("写入视频流会话密钥失败".into()))??;
+
+    // Create a named pipe (FIFO) with mode 0600 + RAII unlink guard
+    let _fifo_guard = FileUnlinkGuard(ready_fifo.clone());
+    let fifo_status = tokio::process::Command::new("mkfifo")
+        .args(["-m", "600", ready_fifo.to_string_lossy().as_ref()])
+        .status()
+        .await?;
+    if !fifo_status.success() {
+        return Err(BastionError::Desktop("创建视频流就绪通道失败".into()));
+    }
+
+    // Open FIFO with O_RDONLY | O_NONBLOCK BEFORE launching BastionStream.app so writer never blocks
+    // and timeout/cancellation never leaks an OS blocking thread.
+    let fifo_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(MACOS_O_NONBLOCK)
+        .open(&ready_fifo)
+        .map_err(|e| BastionError::Desktop(format!("打开视频流就绪通道失败: {e}")))?;
+
+    let open_status = tokio::process::Command::new("open")
+        .args([
+            "-n",
+            "-g",
+            "--env",
+            "BASTION_STREAM_BIND=127.0.0.1",
+            app_dir.to_string_lossy().as_ref(),
+            "--args",
+            "--session-file",
+            sess_file.to_string_lossy().as_ref(),
+            "--ready-file",
+            ready_fifo.to_string_lossy().as_ref(),
+        ])
+        .status()
+        .await;
+
+    if open_status.is_err() || !open_status.unwrap().success() {
+        return Err(BastionError::Desktop("启动本地 BastionStream.app 失败".into()));
+    }
+
+    let raw = read_ready_fifo_nonblocking(fifo_file, Duration::from_secs(12)).await?;
+    let line = raw.lines().next().unwrap_or("").trim();
+    if line == "ERR_PERMISSION:SCREEN_RECORDING" {
+        tokio::task::spawn_blocking(|| {
+            reset_stale_tcc_service("ScreenCapture");
+            let _ = run_stream_app_perm_flag("--request-permissions");
+        });
+        return Err(BastionError::Desktop(
+            "被控 Mac 尚未授予当前版本 BastionStream 屏幕录制权限：已自动清理旧版本签名缓存，请在被控端重新打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 BastionStream 后重试".into(),
+        ));
+    }
+
+    let parsed = parse_stream_ready_line(line)?;
+    let agent_guard = parsed.agent_pid.map(|pid| AgentPidGuard { pid });
 
     let tcp = tokio::time::timeout(
         Duration::from_secs(5),
-        TcpStream::connect(("127.0.0.1", port)),
+        TcpStream::connect(("127.0.0.1", parsed.port)),
     )
     .await
     .map_err(|_| BastionError::Desktop("连接本地视频流端口超时".into()))?
     .map_err(|e| BastionError::Desktop(format!("连接本地视频流端口失败: {e}")))?;
     let _ = tcp.set_nodelay(true);
-    Ok((tcp, enc_w, enc_h))
+    Ok((tcp, parsed.enc_w, parsed.enc_h, agent_guard))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1516,7 +1950,7 @@ async fn spawn_local_macos_stream_for_peer(
     _fps: u16,
     _bitrate: u32,
     _codec: Option<&str>,
-) -> Result<(TcpStream, u16, u16)> {
+) -> Result<(TcpStream, u16, u16, Option<AgentPidGuard>)> {
     Err(BastionError::Desktop(
         "本机被控视频流托管目前仅支持 macOS".into(),
     ))
@@ -1555,5 +1989,100 @@ mod tests {
         );
 
         assert_eq!(parse_codesign_identities("     0 valid identities found\n"), None);
+    }
+
+    #[test]
+    fn formats_security_import_stdin_without_argv_password_or_security_trust() {
+        let p12 = Path::new("/tmp/bastion-signer-test/signer.p12");
+        let kc = Path::new("/Users/demo/Library/Keychains/login.keychain-db");
+        let pass = "0123456789abcdef0123456789abcdef01234567";
+        let cmd = format_security_import_stdin(p12, kc, pass).unwrap();
+        assert_eq!(
+            cmd,
+            "import \"/tmp/bastion-signer-test/signer.p12\" -k \"/Users/demo/Library/Keychains/login.keychain-db\" -f pkcs12 -P \"0123456789abcdef0123456789abcdef01234567\" -T /usr/bin/codesign\n"
+        );
+        assert!(!cmd.contains("/usr/bin/security"));
+
+        // Rejects injection characters
+        assert!(format_security_import_stdin(p12, kc, "bad\"pass").is_err());
+        assert!(format_security_import_stdin(p12, kc, "bad\npass").is_err());
+        assert!(format_security_import_stdin(Path::new("/tmp/a\"b.p12"), kc, pass).is_err());
+    }
+
+    #[test]
+    fn parses_stream_ready_line_including_agent_pid_and_errors() {
+        let ok = parse_stream_ready_line("READY 43210 1920 1080 2560 1600 8421").unwrap();
+        assert_eq!(
+            ok,
+            ParsedStreamReady {
+                port: 43210,
+                enc_w: 1920,
+                enc_h: 1080,
+                agent_pid: Some(8421),
+            }
+        );
+
+        let no_pid = parse_stream_ready_line("READY 43210 1920 1080").unwrap();
+        assert_eq!(no_pid.agent_pid, None);
+
+        assert!(parse_stream_ready_line("ERR_SOCKET:BIND_FAILED").is_err());
+        assert!(parse_stream_ready_line("READY 0 1920 1080").is_err());
+        assert!(parse_stream_ready_line("GARBAGE").is_err());
+    }
+
+    #[test]
+    fn jitter_reconnect_backoff_stays_within_25_percent() {
+        let base = Duration::from_secs(4);
+        for _ in 0..32 {
+            let d = jitter_reconnect_backoff(base);
+            assert!(d >= Duration::from_millis(3000) && d <= Duration::from_millis(5000));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn nonblocking_ready_fifo_times_out_cleanly_and_reads_async_writer() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("bastion-fifo-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("ready.fifo");
+        let st = std::process::Command::new("mkfifo")
+            .args(["-m", "600", fifo.to_string_lossy().as_ref()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        // 1. Timeout with no writer returns promptly without blocking/leaking
+        let f1 = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(MACOS_O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let start = Instant::now();
+        let res = read_ready_fifo_nonblocking(f1, Duration::from_millis(120)).await;
+        assert!(res.is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // 2. Async writer delivers READY line cleanly
+        let f2 = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(MACOS_O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let fifo_w = fifo.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = std::fs::write(&fifo_w, "READY 51234 1920 1080 2560 1600 42424\n");
+        });
+        let got = read_ready_fifo_nonblocking(f2, Duration::from_secs(2))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        let parsed = parse_stream_ready_line(got.trim()).unwrap();
+        assert_eq!(parsed.port, 51234);
+        assert_eq!(parsed.agent_pid, Some(42424));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

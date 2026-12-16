@@ -1,7 +1,7 @@
 use super::discovery::{is_tailscale_endpoint, probe_lan_peers_once, probe_tailscale_peers};
 use super::host::{resolve_relay_auth, DEFAULT_PEER_TCP_PORT};
 use super::identity::{format_device_id, load_or_create_identity, normalize_device_id};
-use super::protocol::client_handshake;
+use super::protocol::client_handshake_for_target;
 use super::relay::{relay_list_peers, relay_open_peer_stream_timed, RelayAuth};
 use crate::desktop::stream::run_authenticated_h264_stream;
 use crate::desktop::{DesktopFrameSender, DesktopInputEvent};
@@ -127,6 +127,14 @@ async fn try_direct_connect_timed(
     None
 }
 
+struct AbortHandleGuard(tokio::task::AbortHandle);
+
+impl Drop for AbortHandleGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn connect_best_peer_transport(
     lan_candidates: &[String],
     relay_addr: Option<&str>,
@@ -153,6 +161,7 @@ async fn connect_best_peer_transport(
             let mut ts_handle = tokio::spawn(async move {
                 try_direct_connect_timed(&ts_addrs_owned, TAILSCALE_CONNECT_TIMEOUT).await
             });
+            let _ts_abort_guard = AbortHandleGuard(ts_handle.abort_handle());
 
             // Give direct P2P Tailscale a 110ms head start; if it wins within 110ms, skip relay completely
             match tokio::time::timeout(TAILSCALE_FAST_WIN_THRESHOLD, &mut ts_handle).await {
@@ -345,11 +354,14 @@ pub async fn connect_peer_and_spawn(
         let (lan_res, ts_found) = tokio::join!(lan_fut, ts_fut);
         let lan_found = lan_res.unwrap_or_default();
 
-        if let Some(p) = lan_found
-            .into_iter()
-            .chain(ts_found)
-            .find(|p| p.device_id == target_id)
-        {
+        let matches_target = |p: &super::relay::DiscoveredPeer| -> bool {
+            p.device_id == target_id
+                && resolved_pubkey
+                    .as_deref()
+                    .filter(|k| !k.is_empty())
+                    .is_none_or(|k| p.pubkey_b64 == k)
+        };
+        if let Some(p) = lan_found.into_iter().chain(ts_found).find(matches_target) {
             lan_candidates.extend(p.lan_addrs);
             if resolved_name.is_none() {
                 resolved_name = Some(p.device_name);
@@ -360,7 +372,7 @@ pub async fn connect_peer_and_spawn(
         } else if let Some(ref r_addr) = relay_addr {
             if let Ok(peers) = relay_list_peers(r_addr, &relay_auth, &my_identity.device_id).await
             {
-                if let Some(p) = peers.into_iter().find(|p| p.device_id == target_id) {
+                if let Some(p) = peers.into_iter().find(matches_target) {
                     lan_candidates.extend(p.lan_addrs);
                     if resolved_name.is_none() {
                         resolved_name = Some(p.device_name);
@@ -393,9 +405,10 @@ pub async fn connect_peer_and_spawn(
 
     let req_w = (req.width.clamp(640, max_w_cap) / 2) * 2;
     let req_h = (req.height.clamp(480, max_h_cap) / 2) * 2;
-    let outcome = client_handshake(
+    let outcome = client_handshake_for_target(
         &mut tcp,
         &my_identity,
+        Some(&target_id),
         resolved_pubkey.as_deref(),
         req.password.clone(),
         req.request_trust,

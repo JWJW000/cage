@@ -10,7 +10,7 @@ import IOKit.pwr_mgt
 import ScreenCaptureKit
 import VideoToolbox
 
-let AGENT_VERSION = "1.3.0"
+let AGENT_VERSION = "1.4.0"
 
 // Wire frame tags (encrypted inside AES-256-GCM envelopes)
 let TAG_HELLO: UInt8 = 0x00
@@ -28,6 +28,7 @@ let TAG_UNICODE_TEXT: UInt8 = 0x14
 let TAG_CLIPBOARD_SET: UInt8 = 0x15
 let TAG_REQUEST_KEYFRAME: UInt8 = 0x16
 let TAG_FRAME_ACK: UInt8 = 0x17
+let TAG_RESIZE: UInt8 = 0x18
 
 let DIR_CLIENT_TO_SERVER: UInt8 = 0x01
 let DIR_SERVER_TO_CLIENT: UInt8 = 0x02
@@ -360,6 +361,55 @@ private func onMainSync<T>(_ work: () -> T) -> T {
     return DispatchQueue.main.sync(execute: work)
 }
 
+// MARK: - Pure Coordinate & Geometry Helpers (shared with --self-test)
+
+func parseResizeFrame(_ frame: Data) -> (width: Int, height: Int)? {
+    guard frame.count >= 5, frame[frame.startIndex] == TAG_RESIZE else { return nil }
+    let b1 = frame[frame.index(frame.startIndex, offsetBy: 1)]
+    let b2 = frame[frame.index(frame.startIndex, offsetBy: 2)]
+    let b3 = frame[frame.index(frame.startIndex, offsetBy: 3)]
+    let b4 = frame[frame.index(frame.startIndex, offsetBy: 4)]
+    let rawW = Int(UInt16(b1) | (UInt16(b2) << 8))
+    let rawH = Int(UInt16(b3) | (UInt16(b4) << 8))
+    let clampedW = (max(640, min(3840, rawW)) / 2) * 2
+    let clampedH = (max(480, min(2160, rawH)) / 2) * 2
+    return (clampedW, clampedH)
+}
+
+func computeEncodedDimensions(
+    nativeWidth: Int,
+    nativeHeight: Int,
+    maxWidth: Int,
+    maxHeight: Int
+) -> (width: Int, height: Int) {
+    let nw = max(640, nativeWidth)
+    let nh = max(480, nativeHeight)
+    let mw = max(640, min(3840, maxWidth))
+    let mh = max(480, min(2160, maxHeight))
+    let scale = min(1.0, min(Double(mw) / Double(nw), Double(mh) / Double(nh)))
+    let encW = max(640, (Int(Double(nw) * scale) / 2) * 2)
+    let encH = max(480, (Int(Double(nh) * scale) / 2) * 2)
+    return (encW, encH)
+}
+
+func mapEncodedPoint(
+    x: UInt16,
+    y: UInt16,
+    encWidth: Int,
+    encHeight: Int,
+    displayBounds: CGRect
+) -> CGPoint {
+    let safeEncW = max(1.0, CGFloat(encWidth))
+    let safeEncH = max(1.0, CGFloat(encHeight))
+    let dispW = max(1.0, displayBounds.size.width)
+    let dispH = max(1.0, displayBounds.size.height)
+    let normX = min(1.0, max(0.0, CGFloat(x) / max(1.0, safeEncW - 1.0)))
+    let normY = min(1.0, max(0.0, CGFloat(y) / max(1.0, safeEncH - 1.0)))
+    let px = displayBounds.origin.x + normX * max(0.0, dispW - 1.0)
+    let py = displayBounds.origin.y + normY * max(0.0, dispH - 1.0)
+    return CGPoint(x: px, y: py)
+}
+
 // MARK: - Input Injection (CGEvent) & Clipboard Sync
 
 final class InputInjector: @unchecked Sendable {
@@ -368,12 +418,9 @@ final class InputInjector: @unchecked Sendable {
     ]
     private static let modifierKeycodes: Set<UInt16> = [54, 55, 56, 58, 59, 60, 61, 62]
 
-    private let displayOriginX: CGFloat
-    private let displayOriginY: CGFloat
-    private let displayWidth: CGFloat
-    private let displayHeight: CGFloat
-    private let encWidth: CGFloat
-    private let encHeight: CGFloat
+    private var displayBounds: CGRect
+    private var encWidth: Int
+    private var encHeight: Int
     private let inputLock = NSLock()
     private var pressedButtons: UInt8 = 0
     private var pressedModifiers: Set<UInt16> = []
@@ -387,22 +434,28 @@ final class InputInjector: @unchecked Sendable {
     private let clipLock = NSLock()
 
     init(displayBounds: CGRect, encWidth: Int, encHeight: Int) {
-        self.displayOriginX = displayBounds.origin.x
-        self.displayOriginY = displayBounds.origin.y
-        self.displayWidth = max(1, displayBounds.size.width)
-        self.displayHeight = max(1, displayBounds.size.height)
-        self.encWidth = max(1, CGFloat(encWidth))
-        self.encHeight = max(1, CGFloat(encHeight))
+        self.displayBounds = displayBounds
+        self.encWidth = max(1, encWidth)
+        self.encHeight = max(1, encHeight)
         self.lastCursorPos = CGPoint(x: displayBounds.midX, y: displayBounds.midY)
         self.lastClipboardChangeCount = onMainSync { NSPasteboard.general.changeCount }
     }
 
+    func updateGeometry(displayBounds: CGRect, encWidth: Int, encHeight: Int) {
+        inputLock.lock()
+        self.displayBounds = displayBounds
+        self.encWidth = max(1, encWidth)
+        self.encHeight = max(1, encHeight)
+        inputLock.unlock()
+    }
+
     private func mapPoint(x: UInt16, y: UInt16) -> CGPoint {
-        let normX = min(1.0, max(0.0, CGFloat(x) / max(1.0, encWidth - 1.0)))
-        let normY = min(1.0, max(0.0, CGFloat(y) / max(1.0, encHeight - 1.0)))
-        let px = displayOriginX + normX * max(0.0, displayWidth - 1.0)
-        let py = displayOriginY + normY * max(0.0, displayHeight - 1.0)
-        return CGPoint(x: px, y: py)
+        inputLock.lock()
+        let bounds = displayBounds
+        let ew = encWidth
+        let eh = encHeight
+        inputLock.unlock()
+        return mapEncodedPoint(x: x, y: y, encWidth: ew, encHeight: eh, displayBounds: bounds)
     }
 
     private func currentModifierFlagsLocked() -> CGEventFlags {
@@ -689,9 +742,12 @@ final class VideoEncoder: @unchecked Sendable {
 
     private var session: VTCompressionSession?
     private var invalidated: Bool = false
+    private var reconfiguring: Bool = false
     private var activeEncodes: Int = 0
-    private let width: Int32
-    private let height: Int32
+    private var width: Int32
+    private var height: Int32
+    private let fps: Int
+    private let preferredCodec: StreamVideoCodec
     private var codec: StreamVideoCodec = .h264
     private var isLowLatencyRateControl: Bool = false
     private let channel: EncryptedChannel
@@ -717,21 +773,21 @@ final class VideoEncoder: @unchecked Sendable {
         DispatchTime.now().uptimeNanoseconds / 1_000
     }
 
-    init?(width: Int, height: Int, fps: Int, bitrate: Int, preferredCodec: StreamVideoCodec, channel: EncryptedChannel) {
-        self.width = Int32(width)
-        self.height = Int32(height)
-        self.channel = channel
-        self.currentBitrate = max(600_000, min(40_000_000, bitrate))
-        self.maxBitrate = min(40_000_000, max(self.currentBitrate, 14_000_000))
-        self.lastAdaptUs = VideoEncoder.nowMonotonicUs()
+    private static let outputCallback: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
+        guard status == noErr, let refcon = refcon, let sb = sampleBuffer else { return }
+        let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
+        encoder.handleEncodedSample(sb)
+    }
 
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let outputCb: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
-            guard status == noErr, let refcon = refcon, let sb = sampleBuffer else { return }
-            let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
-            encoder.handleEncodedSample(sb)
-        }
-
+    private static func createCompressionSession(
+        width: Int32,
+        height: Int32,
+        fps: Int,
+        bitrate: Int,
+        maxQp: Int,
+        preferredCodec: StreamVideoCodec,
+        refcon: UnsafeMutableRawPointer
+    ) -> (VTCompressionSession, StreamVideoCodec, Bool)? {
         let candidates: [(StreamVideoCodec, CMVideoCodecType, CFString)] = preferredCodec == .hevc
             ? [
                 (.hevc, kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel),
@@ -757,13 +813,13 @@ final class VideoEncoder: @unchecked Sendable {
                 var vtSession: VTCompressionSession?
                 let st = VTCompressionSessionCreate(
                     allocator: kCFAllocatorDefault,
-                    width: self.width,
-                    height: self.height,
+                    width: width,
+                    height: height,
                     codecType: codecType,
                     encoderSpecification: spec as CFDictionary,
                     imageBufferAttributes: nil,
                     compressedDataAllocator: nil,
-                    outputCallback: outputCb,
+                    outputCallback: VideoEncoder.outputCallback,
                     refcon: refcon,
                     compressionSessionOut: &vtSession
                 )
@@ -781,14 +837,13 @@ final class VideoEncoder: @unchecked Sendable {
         }
 
         guard let s = createdSession else { return nil }
-        self.codec = resolvedCodec
-        self.isLowLatencyRateControl = usedLowLatencyRC
 
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: resolvedProfile)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        // Align VUI TransferFunction with ScreenCaptureKit's CGColorSpace.sRGB capture to prevent dark-theme gamma shift
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_sRGB)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         // On reliable ordered TCP, avoid frequent periodic IDR keyframes that cause multi-hundred-KB WAN spikes
@@ -797,11 +852,117 @@ final class VideoEncoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
         if #available(macOS 12.0, *) {
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: currentMaxQp))
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: maxQp))
         }
-        VideoEncoder.applyBitrate(session: s, bitrate: self.currentBitrate, lowLatencyRC: usedLowLatencyRC)
+        VideoEncoder.applyBitrate(session: s, bitrate: bitrate, lowLatencyRC: usedLowLatencyRC)
         VTCompressionSessionPrepareToEncodeFrames(s)
+        return (s, resolvedCodec, usedLowLatencyRC)
+    }
+
+    init?(width: Int, height: Int, fps: Int, bitrate: Int, preferredCodec: StreamVideoCodec, channel: EncryptedChannel) {
+        self.width = Int32(width)
+        self.height = Int32(height)
+        self.fps = fps
+        self.preferredCodec = preferredCodec
+        self.channel = channel
+        self.currentBitrate = max(600_000, min(40_000_000, bitrate))
+        self.maxBitrate = min(40_000_000, max(self.currentBitrate, 14_000_000))
+        self.lastAdaptUs = VideoEncoder.nowMonotonicUs()
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        guard let (s, resolvedCodec, usedLowLatencyRC) = VideoEncoder.createCompressionSession(
+            width: self.width,
+            height: self.height,
+            fps: fps,
+            bitrate: self.currentBitrate,
+            maxQp: self.currentMaxQp,
+            preferredCodec: preferredCodec,
+            refcon: refcon
+        ) else {
+            return nil
+        }
+        self.codec = resolvedCodec
+        self.isLowLatencyRateControl = usedLowLatencyRC
         self.session = s
+    }
+
+    func reconfigure(width newWidth: Int, height newHeight: Int) -> Bool {
+        let targetW = Int32((max(640, min(3840, newWidth)) / 2) * 2)
+        let targetH = Int32((max(480, min(2160, newHeight)) / 2) * 2)
+
+        configCond.lock()
+        while reconfiguring && !invalidated {
+            configCond.wait()
+        }
+        if invalidated {
+            configCond.unlock()
+            return false
+        }
+        if self.width == targetW && self.height == targetH && self.session != nil {
+            forceNextKeyframe = true
+            lastConfigAtom = nil
+            configCond.unlock()
+            return true
+        }
+        reconfiguring = true
+        while activeEncodes > 0 {
+            configCond.wait()
+        }
+        if invalidated {
+            reconfiguring = false
+            configCond.broadcast()
+            configCond.unlock()
+            return false
+        }
+        let oldSession = self.session
+        self.session = nil
+        let savedBitrate = self.currentBitrate
+        let savedMaxQp = self.currentMaxQp
+        configCond.unlock()
+
+        // Complete & invalidate old session outside configCond so outputCallback cannot deadlock
+        if let oldSession = oldSession {
+            VTCompressionSessionCompleteFrames(oldSession, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(oldSession)
+        }
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let created = VideoEncoder.createCompressionSession(
+            width: targetW,
+            height: targetH,
+            fps: self.fps,
+            bitrate: savedBitrate,
+            maxQp: savedMaxQp,
+            preferredCodec: self.preferredCodec,
+            refcon: refcon
+        )
+
+        configCond.lock()
+        defer {
+            reconfiguring = false
+            configCond.broadcast()
+            configCond.unlock()
+        }
+        if invalidated {
+            if let (newSess, _, _) = created {
+                VTCompressionSessionInvalidate(newSess)
+            }
+            return false
+        }
+        guard let (newSess, resolvedCodec, usedLowLatencyRC) = created else {
+            return false
+        }
+        self.width = targetW
+        self.height = targetH
+        self.codec = resolvedCodec
+        self.isLowLatencyRateControl = usedLowLatencyRC
+        self.session = newSess
+        self.lastConfigAtom = nil
+        self.forceNextKeyframe = true
+        self.inFlight.removeAll()
+        self.inFlightBytes = 0
+        self.lastEncodeUs = 0
+        return true
     }
 
     deinit {
@@ -877,7 +1038,8 @@ final class VideoEncoder: @unchecked Sendable {
             nextBitrate = min(maxBitrate, currentBitrate + 300_000)
             targetQp = 36
         }
-        if abs(nextBitrate - currentBitrate) >= 150_000 {
+        let minBitrateDelta = max(250_000, currentBitrate / 10)
+        if abs(nextBitrate - currentBitrate) >= minBitrateDelta {
             currentBitrate = nextBitrate
             VideoEncoder.applyBitrate(session: session, bitrate: nextBitrate, lowLatencyRC: isLowLatencyRateControl)
         }
@@ -893,13 +1055,22 @@ final class VideoEncoder: @unchecked Sendable {
         guard !channel.isClosed else { return }
         let nowUs = VideoEncoder.nowMonotonicUs()
         let sockQueued = channel.pendingVideoCount
+        let pbW = CVPixelBufferGetWidth(pixelBuffer)
+        let pbH = CVPixelBufferGetHeight(pixelBuffer)
 
         configCond.lock()
-        guard !invalidated, let s = session else {
+        guard !invalidated, !reconfiguring, let s = session else {
             configCond.unlock()
             return
         }
-        maybeAdaptBitrateLocked(nowUs: nowUs, session: s)
+        if pbW != Int(self.width) || pbH != Int(self.height) {
+            configCond.unlock()
+            return
+        }
+        // Only adapt bitrate during live motion frames; avoid toggling AverageBitRate on motion->idle settle passes
+        if !isSettle {
+            maybeAdaptBitrateLocked(nowUs: nowUs, session: s)
+        }
 
         let forceKey = forceNextKeyframe
         // Only allow staleProbe when socket send queue is completely drained
@@ -967,7 +1138,7 @@ final class VideoEncoder: @unchecked Sendable {
     func invalidate() {
         configCond.lock()
         invalidated = true
-        while activeEncodes > 0 {
+        while activeEncodes > 0 || reconfiguring {
             configCond.wait()
         }
         let s = session
@@ -986,18 +1157,30 @@ final class VideoEncoder: @unchecked Sendable {
         let notSync = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
         let isKeyframe = !notSync
 
-        if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
-            if let atom = extractConfigAtom(from: fmt) {
+        configCond.lock()
+        let curW = width
+        let curH = height
+        let curCodec = codec
+        let isInvalid = invalidated || reconfiguring
+        configCond.unlock()
+        if isInvalid { return }
+
+        if let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt)
+            if dims.width != curW || dims.height != curH {
+                return
+            }
+            if isKeyframe, let atom = extractConfigAtom(from: fmt, codec: curCodec) {
                 configCond.lock()
                 let changed = (lastConfigAtom != atom)
                 if changed { lastConfigAtom = atom }
                 configCond.unlock()
                 if changed {
-                    let configTag: UInt8 = (codec == .hevc) ? TAG_VIDEO_CONFIG_HEVC : TAG_VIDEO_CONFIG
+                    let configTag: UInt8 = (curCodec == .hevc) ? TAG_VIDEO_CONFIG_HEVC : TAG_VIDEO_CONFIG
                     var cfg = Data(capacity: 5 + atom.count)
                     cfg.append(configTag)
-                    var w = UInt16(width).littleEndian
-                    var h = UInt16(height).littleEndian
+                    var w = UInt16(curW).littleEndian
+                    var h = UInt16(curH).littleEndian
                     withUnsafeBytes(of: &w) { cfg.append(contentsOf: $0) }
                     withUnsafeBytes(of: &h) { cfg.append(contentsOf: $0) }
                     cfg.append(atom)
@@ -1043,7 +1226,7 @@ final class VideoEncoder: @unchecked Sendable {
         channel.sendVideo(payload, isKeyframe: isKeyframe)
     }
 
-    private func extractConfigAtom(from formatDesc: CMFormatDescription) -> Data? {
+    private func extractConfigAtom(from formatDesc: CMFormatDescription, codec: StreamVideoCodec) -> Data? {
         let atomKey = (codec == .hevc) ? "hvcC" : "avcC"
         guard let exts = CMFormatDescriptionGetExtensions(formatDesc) as? [CFString: Any],
               let atoms = exts[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] as? [String: Any],
@@ -1126,6 +1309,16 @@ final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
             self.lastPtsNs = nextNs
             let pts = CMTime(value: nextNs, timescale: 1_000_000_000)
             self.encoder.encode(pixelBuffer: buf, pts: pts, duration: .invalid, isSettle: false)
+        }
+    }
+
+    /// Drops the cached pixel buffer on captureQueue before a dynamic resize/reconfiguration so
+    /// settle passes never feed a stale pre-resize buffer into the rebuilt VTCompressionSession.
+    func clearCachedFrame() {
+        queue.sync {
+            disarmSettleOnQueue()
+            settleStep = 0
+            lastPixelBuffer = nil
         }
     }
 
@@ -1311,6 +1504,478 @@ func sendStatusFrame(_ channel: EncryptedChannel, _ text: String) {
     channel.sendControl(data)
 }
 
+func buildStreamConfiguration(width: Int, height: Int, cfg: SessionConfig) -> SCStreamConfiguration {
+    let streamCfg = SCStreamConfiguration()
+    streamCfg.width = width
+    streamCfg.height = height
+    streamCfg.minimumFrameInterval = CMTime(value: 1, timescale: Int32(cfg.fps))
+    streamCfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    streamCfg.colorSpaceName = CGColorSpace.sRGB
+    streamCfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+    streamCfg.showsCursor = cfg.showCursor
+    streamCfg.queueDepth = 5
+    return streamCfg
+}
+
+func resolveDisplayNativePixels(display: SCDisplay, filter: SCContentFilter) -> (width: Int, height: Int) {
+    if #available(macOS 14.0, *) {
+        let w = max(640, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()))
+        let h = max(480, Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded()))
+        return (w, h)
+    } else if let mode = CGDisplayCopyDisplayMode(display.displayID) {
+        return (max(640, mode.pixelWidth), max(480, mode.pixelHeight))
+    } else {
+        return (max(640, Int(display.width)), max(480, Int(display.height)))
+    }
+}
+
+func currentDisplayModePixels(_ displayID: CGDirectDisplayID) -> (width: Int, height: Int) {
+    if let mode = CGDisplayCopyDisplayMode(displayID) {
+        return (mode.pixelWidth, mode.pixelHeight)
+    }
+    return (0, 0)
+}
+
+final class StreamReconfigurator: @unchecked Sendable {
+    private let scStream: SCStream
+    private let cfg: SessionConfig
+    private let encoder: VideoEncoder
+    private let injector: InputInjector
+    private let captureOutput: ScreenCaptureOutput
+    private let channel: EncryptedChannel
+
+    private let lock = NSLock()
+    private var displayID: CGDirectDisplayID
+    private var requestedMaxW: Int
+    private var requestedMaxH: Int
+    private var appliedEncW: Int
+    private var appliedEncH: Int
+    private var appliedNativeW: Int
+    private var appliedNativeH: Int
+    private var appliedBounds: CGRect
+    private var lastObservedBounds: CGRect
+    private var lastObservedModePixels: (width: Int, height: Int)
+    private var pendingResize: Bool = false
+    private var pendingDisplayRefresh: Bool = false
+    private var workerRunning: Bool = false
+    private var stopped: Bool = false
+
+    init(
+        scStream: SCStream,
+        displayID: CGDirectDisplayID,
+        cfg: SessionConfig,
+        encoder: VideoEncoder,
+        injector: InputInjector,
+        captureOutput: ScreenCaptureOutput,
+        channel: EncryptedChannel,
+        encW: Int,
+        encH: Int,
+        nativeW: Int,
+        nativeH: Int,
+        displayBounds: CGRect
+    ) {
+        self.scStream = scStream
+        self.displayID = displayID
+        self.cfg = cfg
+        self.encoder = encoder
+        self.injector = injector
+        self.captureOutput = captureOutput
+        self.channel = channel
+        self.requestedMaxW = cfg.maxW
+        self.requestedMaxH = cfg.maxH
+        self.appliedEncW = encW
+        self.appliedEncH = encH
+        self.appliedNativeW = nativeW
+        self.appliedNativeH = nativeH
+        self.appliedBounds = displayBounds
+        self.lastObservedBounds = displayBounds
+        self.lastObservedModePixels = currentDisplayModePixels(displayID)
+    }
+
+    func handlesDisplay(_ id: CGDirectDisplayID) -> Bool {
+        lock.lock()
+        let cur = displayID
+        lock.unlock()
+        return id == cur || id == CGMainDisplayID()
+    }
+
+    func requestResize(maxW: Int, maxH: Int) {
+        lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        requestedMaxW = max(640, min(3840, maxW))
+        requestedMaxH = max(480, min(2160, maxH))
+        pendingResize = true
+        let shouldLaunch = !workerRunning
+        if shouldLaunch { workerRunning = true }
+        lock.unlock()
+
+        if shouldLaunch {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                await self?.drainPendingReconfigurations(initialDebounceNs: 0)
+            }
+        }
+    }
+
+    func notifyDisplayReconfiguration() {
+        lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        pendingDisplayRefresh = true
+        let shouldLaunch = !workerRunning
+        if shouldLaunch { workerRunning = true }
+        lock.unlock()
+
+        if shouldLaunch {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                await self?.drainPendingReconfigurations(initialDebounceNs: 150_000_000)
+            }
+        }
+    }
+
+    func checkDisplayGeometryIfChanged() {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        let curID = displayID
+        let prevBounds = lastObservedBounds
+        let prevMode = lastObservedModePixels
+        lock.unlock()
+
+        let activeID = CGDisplayBounds(curID).isEmpty ? CGMainDisplayID() : curID
+        let curBounds = CGDisplayBounds(activeID)
+        let curMode = currentDisplayModePixels(activeID)
+        if activeID != curID || curBounds != prevBounds || curMode.width != prevMode.width || curMode.height != prevMode.height {
+            lock.lock()
+            lastObservedBounds = curBounds
+            lastObservedModePixels = curMode
+            lock.unlock()
+            notifyDisplayReconfiguration()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        pendingResize = false
+        pendingDisplayRefresh = false
+        lock.unlock()
+    }
+
+    private struct PendingReconfigWork {
+        let reqW: Int
+        let reqH: Int
+        let refreshDisplay: Bool
+        let curDisplayID: CGDirectDisplayID
+        let prevEncW: Int
+        let prevEncH: Int
+        let prevNativeW: Int
+        let prevNativeH: Int
+        let prevBounds: CGRect
+    }
+
+    private func takePendingWork() -> PendingReconfigWork? {
+        lock.withLock {
+            if stopped || channel.isClosed || (!pendingResize && !pendingDisplayRefresh) {
+                workerRunning = false
+                return nil
+            }
+            let work = PendingReconfigWork(
+                reqW: requestedMaxW,
+                reqH: requestedMaxH,
+                refreshDisplay: pendingDisplayRefresh,
+                curDisplayID: displayID,
+                prevEncW: appliedEncW,
+                prevEncH: appliedEncH,
+                prevNativeW: appliedNativeW,
+                prevNativeH: appliedNativeH,
+                prevBounds: appliedBounds
+            )
+            pendingResize = false
+            pendingDisplayRefresh = false
+            return work
+        }
+    }
+
+    private func commitApplied(
+        displayID nextDisplayID: CGDirectDisplayID,
+        encW: Int,
+        encH: Int,
+        nativeW: Int,
+        nativeH: Int,
+        bounds: CGRect
+    ) {
+        let modePixels = currentDisplayModePixels(nextDisplayID)
+        lock.withLock {
+            self.displayID = nextDisplayID
+            self.appliedEncW = encW
+            self.appliedEncH = encH
+            self.appliedNativeW = nativeW
+            self.appliedNativeH = nativeH
+            self.appliedBounds = bounds
+            self.lastObservedBounds = bounds
+            self.lastObservedModePixels = modePixels
+        }
+    }
+
+    private func drainPendingReconfigurations(initialDebounceNs: UInt64) async {
+        if initialDebounceNs > 0 {
+            try? await Task.sleep(nanoseconds: initialDebounceNs)
+        }
+        while let work = takePendingWork() {
+            var nextDisplayID = work.curDisplayID
+            var nextNativeW = work.prevNativeW
+            var nextNativeH = work.prevNativeH
+            var nextBounds = work.prevBounds
+            var refreshedFilter: SCContentFilter? = nil
+
+            if work.refreshDisplay {
+                if let shareable = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) {
+                    let mainId = CGMainDisplayID()
+                    if let disp = shareable.displays.first(where: { $0.displayID == work.curDisplayID })
+                        ?? shareable.displays.first(where: { $0.displayID == mainId })
+                        ?? shareable.displays.first
+                    {
+                        nextDisplayID = disp.displayID
+                        let filter = SCContentFilter(display: disp, excludingWindows: [])
+                        let native = resolveDisplayNativePixels(display: disp, filter: filter)
+                        nextNativeW = native.width
+                        nextNativeH = native.height
+                        nextBounds = CGDisplayBounds(disp.displayID)
+                        refreshedFilter = filter
+                    }
+                }
+            }
+
+            let target = computeEncodedDimensions(
+                nativeWidth: nextNativeW,
+                nativeHeight: nextNativeH,
+                maxWidth: work.reqW,
+                maxHeight: work.reqH
+            )
+            let encChanged = (target.width != work.prevEncW || target.height != work.prevEncH)
+            let displayChanged = (
+                nextDisplayID != work.curDisplayID
+                    || nextBounds != work.prevBounds
+                    || nextNativeW != work.prevNativeW
+                    || nextNativeH != work.prevNativeH
+            )
+
+            if !encChanged && !displayChanged {
+                continue
+            }
+
+            do {
+                if let filter = refreshedFilter {
+                    try await scStream.updateContentFilter(filter)
+                }
+                if encChanged || refreshedFilter != nil {
+                    let nextCfg = buildStreamConfiguration(width: target.width, height: target.height, cfg: cfg)
+                    try await scStream.updateConfiguration(nextCfg)
+                    captureOutput.clearCachedFrame()
+                    if encoder.reconfigure(width: target.width, height: target.height) {
+                        injector.updateGeometry(displayBounds: nextBounds, encWidth: target.width, encHeight: target.height)
+                    } else {
+                        continue
+                    }
+                } else {
+                    injector.updateGeometry(displayBounds: nextBounds, encWidth: target.width, encHeight: target.height)
+                    captureOutput.triggerImmediateKeyframe()
+                }
+
+                commitApplied(
+                    displayID: nextDisplayID,
+                    encW: target.width,
+                    encH: target.height,
+                    nativeW: nextNativeW,
+                    nativeH: nextNativeH,
+                    bounds: nextBounds
+                )
+            } catch {
+                // Keep current stream running if macOS rejects a transient reconfiguration
+            }
+        }
+    }
+}
+
+private func displayReconfigCallback(
+    _ displayID: CGDirectDisplayID,
+    _ flags: CGDisplayChangeSummaryFlags,
+    _ userInfo: UnsafeMutableRawPointer?
+) {
+    guard !flags.contains(.beginConfigurationFlag), let userInfo = userInfo else { return }
+    let ctrl = Unmanaged<StreamReconfigurator>.fromOpaque(userInfo).takeUnretainedValue()
+    if ctrl.handlesDisplay(displayID)
+        || flags.contains(.desktopShapeChangedFlag)
+        || flags.contains(.setModeFlag)
+    {
+        ctrl.notifyDisplayReconfiguration()
+    }
+}
+
+// MARK: - Headless --self-test Suite (zero GUI / ScreenCaptureKit permissions required)
+
+func runSelfTests() -> Int32 {
+    func fail(_ msg: String) -> Int32 {
+        fputs("SELF_TEST_FAIL: \(msg)\n", stderr)
+        return 1
+    }
+
+    // 1. Wire tag uniqueness check
+    let controlTags: [UInt8] = [
+        TAG_MOUSE_MOVE, TAG_MOUSE_BUTTON, TAG_MOUSE_WHEEL, TAG_KEY,
+        TAG_UNICODE_TEXT, TAG_CLIPBOARD_SET, TAG_REQUEST_KEYFRAME, TAG_FRAME_ACK, TAG_RESIZE,
+    ]
+    if Set(controlTags).count != controlTags.count {
+        return fail("duplicate client-to-server wire tag detected")
+    }
+    if TAG_RESIZE != 0x18 {
+        return fail("expected TAG_RESIZE == 0x18, got \(TAG_RESIZE)")
+    }
+
+    // 2. TAG_RESIZE parsing & computeEncodedDimensions bounds/aspect clamping
+    let validResize = Data([TAG_RESIZE, 0x00, 0x0A, 0xA0, 0x05]) // 2560x1440 LE
+    guard let parsed = parseResizeFrame(validResize), parsed.width == 2560, parsed.height == 1440 else {
+        return fail("parseResizeFrame failed for 2560x1440")
+    }
+    let tinyResize = Data([TAG_RESIZE, 0x01, 0x00, 0x01, 0x00]) // 1x1 -> clamps to 640x480
+    guard let clampedMin = parseResizeFrame(tinyResize), clampedMin.width == 640, clampedMin.height == 480 else {
+        return fail("parseResizeFrame min clamp failed")
+    }
+    let hugeOddResize = Data([TAG_RESIZE, 0xA1, 0x0F, 0xB9, 0x0B]) // 4001x3001 -> 3840x2160
+    guard let clampedMax = parseResizeFrame(hugeOddResize), clampedMax.width == 3840, clampedMax.height == 2160 else {
+        return fail("parseResizeFrame max even clamp failed")
+    }
+    if parseResizeFrame(Data([TAG_RESIZE, 0x00, 0x05])) != nil {
+        return fail("truncated TAG_RESIZE must return nil")
+    }
+    if parseResizeFrame(Data([TAG_REQUEST_KEYFRAME, 0x00, 0x05, 0xD0, 0x02])) != nil {
+        return fail("wrong tag must return nil in parseResizeFrame")
+    }
+    let scaledDown = computeEncodedDimensions(nativeWidth: 2880, nativeHeight: 1800, maxWidth: 1920, maxHeight: 1200)
+    guard scaledDown.width == 1920 && scaledDown.height == 1200 else {
+        return fail("computeEncodedDimensions downscale expected 1920x1200, got \(scaledDown)")
+    }
+    let noUpscale = computeEncodedDimensions(nativeWidth: 1920, nativeHeight: 1080, maxWidth: 3840, maxHeight: 2160)
+    guard noUpscale.width == 1920 && noUpscale.height == 1080 else {
+        return fail("computeEncodedDimensions must not upscale above native display, got \(noUpscale)")
+    }
+
+    // 3. Pointer coordinate edge mapping (0,0) & (encWidth-1, encHeight-1) including multi-monitor origin
+    let retinaBounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let topLeft = mapEncodedPoint(x: 0, y: 0, encWidth: 2880, encHeight: 1800, displayBounds: retinaBounds)
+    let botRight = mapEncodedPoint(x: 2879, y: 1799, encWidth: 2880, encHeight: 1800, displayBounds: retinaBounds)
+    guard abs(topLeft.x - 0.0) < 0.001 && abs(topLeft.y - 0.0) < 0.001 else {
+        return fail("pointer (0,0) expected (0,0), got \(topLeft)")
+    }
+    guard abs(botRight.x - 1439.0) < 0.001 && abs(botRight.y - 899.0) < 0.001 else {
+        return fail("pointer (encW-1,encH-1) expected (1439,899), got \(botRight)")
+    }
+    let secondaryBounds = CGRect(x: 1920, y: -200, width: 2560, height: 1440)
+    let secOrigin = mapEncodedPoint(x: 0, y: 0, encWidth: 1920, encHeight: 1080, displayBounds: secondaryBounds)
+    let secEdge = mapEncodedPoint(x: 1919, y: 1079, encWidth: 1920, encHeight: 1080, displayBounds: secondaryBounds)
+    guard abs(secOrigin.x - 1920.0) < 0.001 && abs(secOrigin.y - (-200.0)) < 0.001 else {
+        return fail("secondary display (0,0) expected (1920,-200), got \(secOrigin)")
+    }
+    guard abs(secEdge.x - 4479.0) < 0.001 && abs(secEdge.y - 1239.0) < 0.001 else {
+        return fail("secondary display bottom-right expected (4479,1239), got \(secEdge)")
+    }
+    let degenerate = mapEncodedPoint(x: 0, y: 0, encWidth: 1, encHeight: 1, displayBounds: retinaBounds)
+    guard degenerate.x.isFinite && degenerate.y.isFinite else {
+        return fail("degenerate 1x1 pointer mapping produced non-finite value")
+    }
+
+    // 4. EncryptedChannel AES-256-GCM nonce/framing roundtrip & tamper rejection over socketpair
+    let keyHex = String(repeating: "42", count: 32)
+    guard let symKey = parseHexKey(keyHex) else {
+        return fail("parseHexKey failed for valid 64-hex key")
+    }
+    var fds: [Int32] = [-1, -1]
+    guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
+        return fail("socketpair failed")
+    }
+    let serverFd = fds[0]
+    let peerFd = fds[1]
+    defer { Darwin.close(peerFd) }
+
+    let channel = EncryptedChannel(fd: serverFd, key: symKey)
+    defer { channel.close() }
+
+    // 4a. Server -> Client sendControl roundtrip across seq 0 and seq 1
+    let s2cPayloads: [Data] = [
+        Data([TAG_STATUS]) + Data("ready".utf8),
+        Data([TAG_VIDEO_CONFIG, 0x80, 0x07, 0x38, 0x04, 0x01, 0x64, 0x00, 0x28]),
+    ]
+    for (idx, expectedPlain) in s2cPayloads.enumerated() {
+        channel.sendControl(expectedPlain)
+        guard let lenBytes = readExact(fd: peerFd, count: 4) else {
+            return fail("failed reading encrypted length header for seq \(idx)")
+        }
+        let bodyLen = Int(
+            (UInt32(lenBytes[0]) << 24) |
+            (UInt32(lenBytes[1]) << 16) |
+            (UInt32(lenBytes[2]) << 8) |
+            UInt32(lenBytes[3])
+        )
+        guard bodyLen == expectedPlain.count + 16,
+              let body = readExact(fd: peerFd, count: bodyLen) else {
+            return fail("unexpected encrypted body length \(bodyLen) for seq \(idx)")
+        }
+        let nonce = makeNonce(direction: DIR_SERVER_TO_CLIENT, seq: UInt64(idx))
+        guard let box = try? AES.GCM.SealedBox(
+            nonce: nonce,
+            ciphertext: body.prefix(body.count - 16),
+            tag: body.suffix(16)
+        ), let opened = try? AES.GCM.open(box, using: symKey), opened == expectedPlain else {
+            return fail("AES-GCM server->client decrypt mismatch for seq \(idx)")
+        }
+    }
+
+    // 4b. Client -> Server readFrame roundtrip across seq 0 (TAG_HELLO) and seq 1 (TAG_RESIZE)
+    func writeClientFrame(_ plain: Data, seq: UInt64, tamper: Bool = false) -> Bool {
+        let nonce = makeNonce(direction: DIR_CLIENT_TO_SERVER, seq: seq)
+        guard let sealed = try? AES.GCM.seal(plain, using: symKey, nonce: nonce) else { return false }
+        var ct = sealed.ciphertext
+        if tamper && !ct.isEmpty {
+            ct[ct.startIndex] ^= 0xFF
+        }
+        var pkt = Data(capacity: 4 + ct.count + sealed.tag.count)
+        var beLen = UInt32(ct.count + sealed.tag.count).bigEndian
+        withUnsafeBytes(of: &beLen) { pkt.append(contentsOf: $0) }
+        pkt.append(ct)
+        pkt.append(sealed.tag)
+        return writeExact(fd: peerFd, data: pkt)
+    }
+
+    let c2sPayloads: [Data] = [Data([TAG_HELLO]), validResize]
+    for (idx, expectedPlain) in c2sPayloads.enumerated() {
+        guard writeClientFrame(expectedPlain, seq: UInt64(idx)) else {
+            return fail("failed writing client->server frame seq \(idx)")
+        }
+        guard let got = channel.readFrame(), got == expectedPlain else {
+            return fail("EncryptedChannel.readFrame mismatch for seq \(idx)")
+        }
+    }
+
+    // 4c. Tampered ciphertext must be rejected (readFrame returns nil)
+    guard writeClientFrame(Data([TAG_REQUEST_KEYFRAME]), seq: 2, tamper: true) else {
+        return fail("failed writing tampered frame")
+    }
+    if channel.readFrame() != nil {
+        return fail("EncryptedChannel accepted tampered AES-GCM ciphertext")
+    }
+
+    print("SELF_TEST_OK: version=\(AGENT_VERSION) channel_roundtrip=ok tamper_reject=ok pointer_edges=ok tag_resize=ok")
+    fflush(stdout)
+    return 0
+}
+
 @main
 struct BastionStreamMain {
     static func main() async {
@@ -1324,6 +1989,10 @@ struct BastionStreamMain {
         if args.contains("--version") {
             emitReady("bastion-stream \(AGENT_VERSION)", readyFilePath: readyFilePath)
             exit(0)
+        }
+
+        if args.contains("--self-test") {
+            exit(runSelfTests())
         }
 
         if args.contains("--request-permissions") {
@@ -1393,21 +2062,17 @@ struct BastionStreamMain {
 
         let displayBounds = CGDisplayBounds(display.displayID)
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        let nativeW: Int
-        let nativeH: Int
-        if #available(macOS 14.0, *) {
-            nativeW = max(640, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()))
-            nativeH = max(480, Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded()))
-        } else if let mode = CGDisplayCopyDisplayMode(display.displayID) {
-            nativeW = max(640, mode.pixelWidth)
-            nativeH = max(480, mode.pixelHeight)
-        } else {
-            nativeW = max(640, Int(display.width))
-            nativeH = max(480, Int(display.height))
-        }
-        let scale = min(1.0, min(Double(cfg.maxW) / Double(nativeW), Double(cfg.maxH) / Double(nativeH)))
-        let encW = max(640, (Int(Double(nativeW) * scale) / 2) * 2)
-        let encH = max(480, (Int(Double(nativeH) * scale) / 2) * 2)
+        let nativeDims = resolveDisplayNativePixels(display: display, filter: filter)
+        let nativeW = nativeDims.width
+        let nativeH = nativeDims.height
+        let initialEnc = computeEncodedDimensions(
+            nativeWidth: nativeW,
+            nativeHeight: nativeH,
+            maxWidth: cfg.maxW,
+            maxHeight: cfg.maxH
+        )
+        let encW = initialEnc.width
+        let encH = initialEnc.height
 
         let bindHost = argValue(after: "--bind", in: args)
             ?? env["BASTION_STREAM_BIND"]
@@ -1482,15 +2147,7 @@ struct BastionStreamMain {
         }
         let axLock = NSLock()
 
-        let streamCfg = SCStreamConfiguration()
-        streamCfg.width = encW
-        streamCfg.height = encH
-        streamCfg.minimumFrameInterval = CMTime(value: 1, timescale: Int32(cfg.fps))
-        streamCfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        streamCfg.colorSpaceName = CGColorSpace.sRGB
-        streamCfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-        streamCfg.showsCursor = cfg.showCursor
-        streamCfg.queueDepth = 5
+        let streamCfg = buildStreamConfiguration(width: encW, height: encH, cfg: cfg)
 
         let captureQueue = DispatchQueue(label: "dev.bastionapp.stream.capture", qos: .userInteractive)
         let captureOutput = ScreenCaptureOutput(encoder: encoder, queue: captureQueue) { _ in
@@ -1512,6 +2169,23 @@ struct BastionStreamMain {
             exit(9)
         }
 
+        let reconfigurator = StreamReconfigurator(
+            scStream: scStream,
+            displayID: display.displayID,
+            cfg: cfg,
+            encoder: encoder,
+            injector: injector,
+            captureOutput: captureOutput,
+            channel: channel,
+            encW: encW,
+            encH: encH,
+            nativeW: nativeW,
+            nativeH: nativeH,
+            displayBounds: displayBounds
+        )
+        let reconfigUserInfo = Unmanaged.passUnretained(reconfigurator).toOpaque()
+        CGDisplayRegisterReconfigurationCallback(displayReconfigCallback, reconfigUserInfo)
+
         // Only watch stdin EOF when running in direct stdin mode (non-LaunchServices)
         if sessionFilePath == nil {
             let stdinWatch = DispatchQueue(label: "dev.bastionapp.stream.stdin")
@@ -1521,11 +2195,12 @@ struct BastionStreamMain {
             }
         }
 
-        // Poll remote macOS clipboard + Accessibility state cleanly
+        // Poll remote macOS clipboard, Accessibility state, and fallback display-geometry checks
         let clipTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         clipTimer.schedule(deadline: .now() + 0.5, repeating: 0.4)
         clipTimer.setEventHandler {
             if channel.isClosed { return }
+            reconfigurator.checkDisplayGeometryIfChanged()
             if let text = injector.pollRemoteClipboardChange() {
                 var pkt = Data([TAG_CLIPBOARD])
                 pkt.append(Data(text.utf8))
@@ -1585,6 +2260,10 @@ struct BastionStreamMain {
                             ackTs |= UInt64(frame[1 + i]) << (UInt64(i) * 8)
                         }
                         encoder.handleFrameAck(ackedTsUs: ackTs)
+                    case TAG_RESIZE where frame.count >= 5:
+                        if let dims = parseResizeFrame(frame) {
+                            reconfigurator.requestResize(maxW: dims.width, maxH: dims.height)
+                        }
                     default:
                         break
                     }
@@ -1593,6 +2272,8 @@ struct BastionStreamMain {
             }
         }
 
+        CGDisplayRemoveReconfigurationCallback(displayReconfigCallback, reconfigUserInfo)
+        reconfigurator.stop()
         clipTimer.cancel()
         injector.releaseAllInputs()
         captureOutput.stop()

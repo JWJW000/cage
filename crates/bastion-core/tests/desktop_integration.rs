@@ -626,3 +626,111 @@ fn rdp_tofu_cert_store_keymap_and_vault_protocols() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn desktop_ws_bridge_public_pause_resume_and_reconnect_recovery() {
+    use bastion_core::desktop::ws_bridge::{DesktopWsBridge, WS_CLIENT_PAUSE_TAG};
+    use bastion_core::desktop::{
+        encode_h264_chunk_frame, encode_h264_config_frame, encode_resize_frame,
+        FRAME_TYPE_H264_CHUNK, FRAME_TYPE_H264_CONFIG,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpStream;
+
+    async fn read_ws_frame(sock: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let op = hdr[0] & 0x0f;
+        let len7 = hdr[1] & 0x7f;
+        let len = match len7 {
+            0..=125 => usize::from(len7),
+            126 => {
+                let mut b = [0u8; 2];
+                sock.read_exact(&mut b).await.unwrap();
+                usize::from(u16::from_be_bytes(b))
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                sock.read_exact(&mut b).await.unwrap();
+                u64::from_be_bytes(b) as usize
+            }
+            _ => unreachable!(),
+        };
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).await.unwrap();
+        (op, payload)
+    }
+
+    async fn send_masked_binary(sock: &mut TcpStream, payload: &[u8]) {
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut out = Vec::with_capacity(6 + payload.len());
+        out.push(0x82);
+        out.push(0x80 | (payload.len() as u8));
+        out.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i & 3]);
+        }
+        sock.write_all(&out).await.unwrap();
+    }
+
+    let (fb_tx, mut fb_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let fallback: DesktopFrameSender = Arc::new(move |b| fb_tx.send(b).is_ok());
+    let keyframe_reqs = Arc::new(AtomicUsize::new(0));
+    let kf_cb = Arc::clone(&keyframe_reqs);
+
+    let (bridge, sender, _ack_bridge) = DesktopWsBridge::start(
+        fallback,
+        Some(Arc::new(move || {
+            kf_cb.fetch_add(1, Ordering::SeqCst);
+        })),
+    )
+    .await
+    .unwrap();
+
+    assert!((sender)(encode_resize_frame(1440, 900)));
+    let ws_frame = fb_rx.recv().await.unwrap();
+    assert_eq!(ws_frame[0], FRAME_TYPE_WS_URL);
+    let url = String::from_utf8(ws_frame[1..].to_vec()).unwrap();
+    let (addr, path_q) = url.strip_prefix("ws://").unwrap().split_once('/').unwrap();
+
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /{path_q} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut hdr_buf = Vec::new();
+    let mut b = [0u8; 1];
+    while !hdr_buf.ends_with(b"\r\n\r\n") {
+        sock.read_exact(&mut b).await.unwrap();
+        hdr_buf.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&hdr_buf).starts_with("HTTP/1.1 101"));
+    let (_, init_resize) = read_ws_frame(&mut sock).await;
+    assert_eq!(init_resize[0], FRAME_TYPE_RESIZE);
+    assert_eq!(keyframe_reqs.load(Ordering::SeqCst), 1);
+
+    // Pause, update config + drop deltas, then resume -> config replayed + recovery keyframe requested
+    send_masked_binary(&mut sock, &[WS_CLIENT_PAUSE_TAG, 1]).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!((sender)(encode_h264_config_frame(2880, 1800, &[1, 0x64, 0, 0x33])));
+    assert!((sender)(encode_h264_chunk_frame(false, 1, &[0xAA; 64])));
+
+    send_masked_binary(&mut sock, &[WS_CLIENT_PAUSE_TAG, 0]).await;
+    let (_, cfg) = tokio::time::timeout(Duration::from_secs(2), read_ws_frame(&mut sock))
+        .await
+        .unwrap();
+    assert_eq!(cfg[0], FRAME_TYPE_H264_CONFIG);
+    assert_eq!(u16::from_le_bytes([cfg[1], cfg[2]]), 2880);
+    assert_eq!(keyframe_reqs.load(Ordering::SeqCst), 2);
+
+    assert!((sender)(encode_h264_chunk_frame(false, 2, &[0xBB; 64])));
+    assert!((sender)(encode_h264_chunk_frame(true, 3, &[0xCC; 64])));
+    let (_, kf) = tokio::time::timeout(Duration::from_secs(2), read_ws_frame(&mut sock))
+        .await
+        .unwrap();
+    assert_eq!(kf[0], FRAME_TYPE_H264_CHUNK);
+    assert_eq!(kf[1], 1);
+    assert_eq!(u64::from_le_bytes(kf[2..10].try_into().unwrap()), 3);
+
+    bridge.shutdown();
+}

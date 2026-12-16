@@ -16,6 +16,16 @@ import {
 
 const DESKTOP_FRAME_WS_URL = 0x0a;
 const WS_CLIENT_ACK_TAG = 0xac;
+const WS_CLIENT_PAUSE_TAG = 0xad;
+
+interface CachedVideoConfig {
+  isHevc: boolean;
+  width: number;
+  height: number;
+  desc: Uint8Array;
+  codec: string;
+  avccKey: string;
+}
 
 const MODIFIER_CODES = new Set([
   "MetaLeft",
@@ -93,6 +103,30 @@ function makeRgbaView(
 
 let cachedHevcSupportPromise: Promise<boolean> | null = null;
 
+const HEVC_SUPPORT_PROBES: ReadonlyArray<VideoDecoderConfig> = [
+  {
+    codec: "hvc1.1.6.L153.B0",
+    codedWidth: 3840,
+    codedHeight: 2160,
+    hardwareAcceleration: "prefer-hardware",
+    optimizeForLatency: true,
+  },
+  {
+    codec: "hvc1.1.6.L150.B0",
+    codedWidth: 2560,
+    codedHeight: 1440,
+    hardwareAcceleration: "prefer-hardware",
+    optimizeForLatency: true,
+  },
+  {
+    codec: "hvc1.1.6.L123.B0",
+    codedWidth: 1920,
+    codedHeight: 1080,
+    hardwareAcceleration: "prefer-hardware",
+    optimizeForLatency: true,
+  },
+];
+
 export function detectHardwareHevcSupport(): Promise<boolean> {
   if (cachedHevcSupportPromise) return cachedHevcSupportPromise;
   cachedHevcSupportPromise = (async () => {
@@ -102,18 +136,17 @@ export function detectHardwareHevcSupport(): Promise<boolean> {
     ) {
       return false;
     }
-    try {
-      const res = await VideoDecoder.isConfigSupported({
-        codec: "hvc1.1.6.L123.B0",
-        codedWidth: 1920,
-        codedHeight: 1080,
-        hardwareAcceleration: "prefer-hardware",
-        optimizeForLatency: true,
-      });
-      return Boolean(res?.supported);
-    } catch {
-      return false;
+    for (const probe of HEVC_SUPPORT_PROBES) {
+      try {
+        const res = await VideoDecoder.isConfigSupported(probe);
+        if (res?.supported) {
+          return true;
+        }
+      } catch {
+        // Fall through to lower profile level probe
+      }
     }
+    return false;
   })();
   return cachedHevcSupportPromise;
 }
@@ -201,13 +234,28 @@ export function RemoteDesktopPane({
   const hasFrameRef = useRef<boolean>(false);
   const needsKeyFrameRef = useRef<boolean>(true);
   const lastAvccKeyRef = useRef<string>("");
+  const latestVideoConfigRef = useRef<CachedVideoConfig | null>(null);
+  const droppedWhileHiddenRef = useRef<boolean>(false);
   const wheelAccumRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const sizeRef = useRef<{ width: number; height: number }>({
     width: initialWidth || 1280,
     height: initialHeight || 800,
   });
+  const [frameSize, setFrameSize] = useState<{ width: number; height: number }>(() => ({
+    width: initialWidth || 1280,
+    height: initialHeight || 800,
+  }));
+  const [devicePixelRatio, setDevicePixelRatio] = useState<number>(() =>
+    typeof window !== "undefined" && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1,
+  );
+  const [documentHidden, setDocumentHidden] = useState<boolean>(() =>
+    typeof document !== "undefined" ? Boolean(document.hidden) : false,
+  );
   const [hasFrame, setHasFrame] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  const effectiveVisible = visible && !documentHidden;
+  const prevEffectiveVisibleRef = useRef<boolean>(effectiveVisible);
 
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
   const moveTimerRef = useRef<number | null>(null);
@@ -220,8 +268,8 @@ export function RemoteDesktopPane({
   const lastPointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const composingRef = useRef<boolean>(false);
 
-  const visibleRef = useRef(visible);
-  visibleRef.current = visible;
+  const visibleRef = useRef(effectiveVisible);
+  visibleRef.current = effectiveVisible;
   const exitedRef = useRef(exited);
   exitedRef.current = exited;
   const viewOnlyRef = useRef(viewOnly);
@@ -230,6 +278,18 @@ export function RemoteDesktopPane({
   onResolutionChangeRef.current = onResolutionChange;
   const onRemoteClipboardRef = useRef(onRemoteClipboard);
   onRemoteClipboardRef.current = onRemoteClipboard;
+
+  const updateResolution = useCallback((width: number, height: number) => {
+    if (width <= 0 || height <= 0) return;
+    const prev = sizeRef.current;
+    sizeRef.current = { width, height };
+    if (prev.width !== width || prev.height !== height) {
+      setFrameSize((cur) =>
+        cur.width === width && cur.height === height ? cur : { width, height },
+      );
+    }
+    onResolutionChangeRef.current?.(width, height);
+  }, []);
 
   const ensureContext = useCallback((): CanvasRenderingContext2D | null => {
     if (canvasTransferredRef.current) return null;
@@ -299,6 +359,16 @@ export function RemoteDesktopPane({
     }
   }, []);
 
+  const sendMainWsPauseState = useCallback((paused: boolean) => {
+    const sock = mainWsRef.current;
+    if (!sock || sock.readyState !== WebSocket.OPEN) return;
+    try {
+      sock.send(new Uint8Array([WS_CLIENT_PAUSE_TAG, paused ? 1 : 0]));
+    } catch {
+      // Ignore close races
+    }
+  }, []);
+
   const cancelMainPendingVideoFrame = useCallback(() => {
     if (videoRafRef.current !== null) {
       window.cancelAnimationFrame(videoRafRef.current);
@@ -340,8 +410,7 @@ export function RemoteDesktopPane({
               if (fw > 0 && fh > 0 && (targetCanvas.width !== fw || targetCanvas.height !== fh)) {
                 targetCanvas.width = fw;
                 targetCanvas.height = fh;
-                sizeRef.current = { width: fw, height: fh };
-                onResolutionChangeRef.current?.(fw, fh);
+                updateResolution(fw, fh);
               }
               targetCtx.drawImage(f, 0, 0, targetCanvas.width, targetCanvas.height);
               markHasFrame();
@@ -352,7 +421,66 @@ export function RemoteDesktopPane({
         });
       }
     },
-    [ensureContext, markHasFrame, sendMainWsFrameAck],
+    [ensureContext, markHasFrame, sendMainWsFrameAck, updateResolution],
+  );
+
+  const configureMainVideoDecoder = useCallback(
+    (cfg: CachedVideoConfig) => {
+      if (typeof VideoDecoder === "undefined") {
+        setStatusNotice("当前环境不支持 WebCodecs 硬解");
+        return;
+      }
+      if (
+        decoderRef.current &&
+        decoderRef.current.state === "configured" &&
+        lastAvccKeyRef.current === cfg.avccKey
+      ) {
+        return;
+      }
+      try {
+        if (decoderRef.current && decoderRef.current.state !== "closed") {
+          decoderRef.current.close();
+        }
+      } catch {
+        // Ignore close errors
+      }
+      const decoder = new VideoDecoder({
+        output: (frame) => {
+          scheduleMainVideoFrame(frame);
+        },
+        error: () => {
+          decoderRef.current = null;
+          lastAvccKeyRef.current = "";
+          needsKeyFrameRef.current = true;
+          if (visibleRef.current) {
+            requestKeyframe(true);
+          }
+        },
+      });
+      try {
+        decoder.configure({
+          codec: cfg.codec,
+          description: cfg.desc,
+          codedWidth: cfg.width || undefined,
+          codedHeight: cfg.height || undefined,
+          optimizeForLatency: true,
+          hardwareAcceleration: "prefer-hardware",
+        });
+        decoderRef.current = decoder;
+        lastAvccKeyRef.current = cfg.avccKey;
+        needsKeyFrameRef.current = true;
+      } catch {
+        try {
+          if (decoder.state !== "closed") decoder.close();
+        } catch {
+          // Ignore
+        }
+        decoderRef.current = null;
+        lastAvccKeyRef.current = "";
+        setStatusNotice(`初始化 ${cfg.isHevc ? "HEVC" : "H.264"} 硬件解码器失败`);
+      }
+    },
+    [requestKeyframe, scheduleMainVideoFrame],
   );
 
   const drainMainDrawQueue = useCallback(() => {
@@ -395,8 +523,7 @@ export function RemoteDesktopPane({
           c.width = w;
           c.height = h;
         }
-        sizeRef.current = { width: w, height: h };
-        onResolutionChangeRef.current?.(w, h);
+        updateResolution(w, h);
       };
 
       const applyRgba = (
@@ -417,8 +544,7 @@ export function RemoteDesktopPane({
           c.width = nextW;
           c.height = nextH;
           if (snapshot) targetCtx.putImageData(snapshot, 0, 0);
-          sizeRef.current = { width: nextW, height: nextH };
-          onResolutionChangeRef.current?.(nextW, nextH);
+          updateResolution(nextW, nextH);
         }
         const imgData = new ImageData(pixels, w, h);
         targetCtx.putImageData(imgData, x, y);
@@ -454,6 +580,10 @@ export function RemoteDesktopPane({
       }
 
       if (tag === DESKTOP_FRAME_RGBA_RECT) {
+        if (!visibleRef.current) {
+          droppedWhileHiddenRef.current = true;
+          return;
+        }
         if (bytes.byteLength < 9) return;
         const x = dv.getUint16(1, true);
         const y = dv.getUint16(3, true);
@@ -474,6 +604,10 @@ export function RemoteDesktopPane({
       }
 
       if (tag === DESKTOP_FRAME_COPY_RECT) {
+        if (!visibleRef.current) {
+          droppedWhileHiddenRef.current = true;
+          return;
+        }
         if (bytes.byteLength < 13) return;
         const srcX = dv.getUint16(1, true);
         const srcY = dv.getUint16(3, true);
@@ -491,6 +625,10 @@ export function RemoteDesktopPane({
       }
 
       if (tag === DESKTOP_FRAME_JPEG_RECT) {
+        if (!visibleRef.current) {
+          droppedWhileHiddenRef.current = true;
+          return;
+        }
         if (bytes.byteLength < 10 || typeof createImageBitmap !== "function") return;
         const x = dv.getUint16(1, true);
         const y = dv.getUint16(3, true);
@@ -502,7 +640,7 @@ export function RemoteDesktopPane({
           const bmp = await bmpPromise;
           try {
             const targetCtx = ensureContext();
-            if (targetCtx) {
+            if (targetCtx && visibleRef.current) {
               targetCtx.drawImage(bmp, x, y, w || bmp.width, h || bmp.height);
               markHasFrame();
             }
@@ -523,71 +661,47 @@ export function RemoteDesktopPane({
         if (w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h)) {
           canvas.width = w;
           canvas.height = h;
-          sizeRef.current = { width: w, height: h };
-          onResolutionChangeRef.current?.(w, h);
-        }
-        if (typeof VideoDecoder === "undefined") {
-          setStatusNotice("当前环境不支持 WebCodecs 硬解");
-          return;
+          updateResolution(w, h);
         }
         const codec = isHevc ? buildHevcCodecString(desc) : buildAvcCodecString(desc);
         const avccKey = `${isHevc ? "hevc" : "h264"}:${w}x${h}:${codec}:${bytesToHex(desc)}`;
-        if (
-          decoderRef.current &&
-          decoderRef.current.state === "configured" &&
-          lastAvccKeyRef.current === avccKey
-        ) {
-          return;
-        }
-        try {
-          if (decoderRef.current && decoderRef.current.state !== "closed") {
-            decoderRef.current.close();
-          }
-        } catch {
-          // Ignore close errors
-        }
-        const decoder = new VideoDecoder({
-          output: (frame) => {
-            scheduleMainVideoFrame(frame);
-          },
-          error: () => {
+        const cfg: CachedVideoConfig = { isHevc, width: w, height: h, desc, codec, avccKey };
+        latestVideoConfigRef.current = cfg;
+        if (!visibleRef.current) {
+          if (decoderRef.current && lastAvccKeyRef.current !== avccKey) {
+            try {
+              if (decoderRef.current.state !== "closed") decoderRef.current.close();
+            } catch {
+              // Ignore
+            }
             decoderRef.current = null;
             lastAvccKeyRef.current = "";
-            needsKeyFrameRef.current = true;
-            requestKeyframe(true);
-          },
-        });
-        try {
-          decoder.configure({
-            codec,
-            description: desc,
-            codedWidth: w || undefined,
-            codedHeight: h || undefined,
-            optimizeForLatency: true,
-            hardwareAcceleration: "prefer-hardware",
-          });
-          decoderRef.current = decoder;
-          lastAvccKeyRef.current = avccKey;
-          needsKeyFrameRef.current = true;
-        } catch {
-          try {
-            if (decoder.state !== "closed") decoder.close();
-          } catch {
-            // Ignore
           }
-          decoderRef.current = null;
-          lastAvccKeyRef.current = "";
-          setStatusNotice(`初始化 ${isHevc ? "HEVC" : "H.264"} 硬件解码器失败`);
+          needsKeyFrameRef.current = true;
+          droppedWhileHiddenRef.current = true;
+          return;
         }
+        configureMainVideoDecoder(cfg);
         return;
       }
 
       if (tag === DESKTOP_FRAME_H264_CHUNK) {
         if (bytes.byteLength <= 10 || typeof EncodedVideoChunk === "undefined") return;
-        const decoder = decoderRef.current;
-        if (!decoder || decoder.state !== "configured") {
-          requestKeyframe(false);
+        if (!visibleRef.current) {
+          needsKeyFrameRef.current = true;
+          droppedWhileHiddenRef.current = true;
           return;
+        }
+        let decoder = decoderRef.current;
+        if (!decoder || decoder.state !== "configured") {
+          if (latestVideoConfigRef.current) {
+            configureMainVideoDecoder(latestVideoConfigRef.current);
+            decoder = decoderRef.current;
+          }
+          if (!decoder || decoder.state !== "configured") {
+            requestKeyframe(false);
+            return;
+          }
         }
         const isKey = (bytes[1] & 1) !== 0;
         if (needsKeyFrameRef.current && !isKey) return;
@@ -628,7 +742,14 @@ export function RemoteDesktopPane({
         setStatusNotice(text || null);
       }
     },
-    [drainMainDrawQueue, ensureContext, markHasFrame, requestKeyframe, scheduleMainVideoFrame],
+    [
+      configureMainVideoDecoder,
+      drainMainDrawQueue,
+      ensureContext,
+      markHasFrame,
+      requestKeyframe,
+      updateResolution,
+    ],
   );
 
   const closeWsTransports = useCallback(() => {
@@ -666,6 +787,9 @@ export function RemoteDesktopPane({
 
         sock.onopen = () => {
           wsActiveRef.current = true;
+          if (!visibleRef.current) {
+            sendMainWsPauseState(true);
+          }
         };
         sock.onmessage = (ev: MessageEvent) => {
           if (exitedRef.current) return;
@@ -693,7 +817,7 @@ export function RemoteDesktopPane({
         mainWsRef.current = null;
       }
     },
-    [applyMainBinaryFrame],
+    [applyMainBinaryFrame, sendMainWsPauseState],
   );
 
   // When Worker requests fallback to main-thread WS after OffscreenCanvas transfer,
@@ -749,8 +873,7 @@ export function RemoteDesktopPane({
               return;
             }
             if (msg.type === "resolution") {
-              sizeRef.current = { width: msg.width, height: msg.height };
-              onResolutionChangeRef.current?.(msg.width, msg.height);
+              updateResolution(msg.width, msg.height);
               return;
             }
             if (msg.type === "clipboard") {
@@ -827,7 +950,7 @@ export function RemoteDesktopPane({
 
       connectMainThreadWs(wsUrl);
     },
-    [connectMainThreadWs, isStream, markHasFrame, requestKeyframe],
+    [connectMainThreadWs, isStream, markHasFrame, requestKeyframe, updateResolution],
   );
 
   const pushFrame = useCallback(
@@ -964,22 +1087,78 @@ export function RemoteDesktopPane({
     viewOnly,
   ]);
 
-  // Notify Worker of visibility changes & release stuck keys on hide/viewOnly/exit
+  // Track devicePixelRatio across display moves so `actual` mode stays crisp 1:1 on Retina displays
   useEffect(() => {
+    const syncDpr = () => {
+      const next =
+        typeof window !== "undefined" && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+      setDevicePixelRatio((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener("resize", syncDpr);
+    let mql: MediaQueryList | null = null;
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      mql = window.matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+      mql.addEventListener?.("change", syncDpr);
+    }
+    return () => {
+      window.removeEventListener("resize", syncDpr);
+      mql?.removeEventListener?.("change", syncDpr);
+    };
+  }, [devicePixelRatio]);
+
+  // Notify Worker / main-thread decoder of visibility changes & release stuck keys on hide/viewOnly/exit
+  useEffect(() => {
+    const wasVisible = prevEffectiveVisibleRef.current;
+    prevEffectiveVisibleRef.current = effectiveVisible;
+
     if (workerRef.current) {
       try {
-        workerRef.current.postMessage({ type: "visibility", visible });
+        workerRef.current.postMessage({ type: "visibility", visible: effectiveVisible });
       } catch {
         // Ignore
       }
+    } else if (!canvasTransferredRef.current) {
+      if (!effectiveVisible) {
+        cancelMainPendingVideoFrame();
+        drawQueueRef.current.length = 0;
+        needsKeyFrameRef.current = true;
+        if (wasVisible) {
+          sendMainWsPauseState(true);
+        }
+      } else if (!wasVisible && !exited) {
+        if (latestVideoConfigRef.current) {
+          configureMainVideoDecoder(latestVideoConfigRef.current);
+        }
+        sendMainWsPauseState(false);
+        if (
+          droppedWhileHiddenRef.current ||
+          latestVideoConfigRef.current !== null ||
+          hasFrameRef.current
+        ) {
+          droppedWhileHiddenRef.current = false;
+          needsKeyFrameRef.current = true;
+          requestKeyframe(true);
+        }
+      }
     }
-    if (!visible || exited || viewOnly) {
+
+    if (!effectiveVisible || exited || viewOnly) {
       releaseAllPressedInputs();
     }
     if (exited) {
       closeWsTransports();
     }
-  }, [closeWsTransports, exited, releaseAllPressedInputs, viewOnly, visible]);
+  }, [
+    cancelMainPendingVideoFrame,
+    closeWsTransports,
+    configureMainVideoDecoder,
+    effectiveVisible,
+    exited,
+    releaseAllPressedInputs,
+    requestKeyframe,
+    sendMainWsPauseState,
+    viewOnly,
+  ]);
 
   // Flush stuck keys/modifiers if window loses focus or tab becomes hidden
   useEffect(() => {
@@ -987,7 +1166,9 @@ export function RemoteDesktopPane({
       releaseAllPressedInputs();
     };
     const onVisibilityChange = () => {
-      if (document.hidden) {
+      const hidden = Boolean(document.hidden);
+      setDocumentHidden(hidden);
+      if (hidden) {
         releaseAllPressedInputs();
       }
     };
@@ -1001,7 +1182,7 @@ export function RemoteDesktopPane({
 
   // Dynamic remote desktop resize in fit mode (debounced to avoid resize storms)
   useEffect(() => {
-    if (!visible || scaleMode !== "fit" || exited) return;
+    if (!effectiveVisible || scaleMode !== "fit" || exited) return;
     const viewport = viewportRef.current;
     if (!viewport || typeof ResizeObserver === "undefined") return;
 
@@ -1036,7 +1217,7 @@ export function RemoteDesktopPane({
         resizeTimerRef.current = null;
       }
     };
-  }, [exited, isStream, scaleMode, sessionId, visible]);
+  }, [effectiveVisible, exited, isStream, scaleMode, sessionId]);
 
   useEffect(() => {
     return () => {
@@ -1060,6 +1241,7 @@ export function RemoteDesktopPane({
         }
       }
       decoderRef.current = null;
+      latestVideoConfigRef.current = null;
     };
   }, [cancelMainPendingVideoFrame, closeWsTransports, releaseAllPressedInputs]);
 
@@ -1375,6 +1557,16 @@ export function RemoteDesktopPane({
     }
   };
 
+  const dpr = devicePixelRatio > 0 ? devicePixelRatio : 1;
+  const canvasStyle: React.CSSProperties = {};
+  if (scaleMode === "actual") {
+    canvasStyle.width = `${Math.max(1, Math.round(frameSize.width / dpr))}px`;
+    canvasStyle.height = `${Math.max(1, Math.round(frameSize.height / dpr))}px`;
+  }
+  if (isRdp && !viewOnly && !exited) {
+    canvasStyle.cursor = "none";
+  }
+
   return (
     <div
       ref={viewportRef}
@@ -1420,6 +1612,7 @@ export function RemoteDesktopPane({
         ref={canvasRef}
         tabIndex={0}
         className={`desktop-canvas is-${scaleMode}`}
+        style={canvasStyle}
         data-testid={`desktop-canvas-${sessionId}`}
         onPointerMove={handlePointerMove}
         onPointerDown={handlePointerDown}

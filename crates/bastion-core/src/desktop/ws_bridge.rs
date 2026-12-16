@@ -19,6 +19,9 @@ use tokio::sync::{mpsc, watch, Notify};
 /// Inbound binary E2E ACK frame tag sent by the frontend Web Worker over the loopback WebSocket:
 /// `[0xAC, u64_le ts_us]` (9 bytes) or `[0xAC, u32_le frame_id]` (5 bytes).
 pub const WS_CLIENT_ACK_TAG: u8 = 0xAC;
+/// Inbound binary visibility/pause control frame sent by the frontend over the loopback WebSocket:
+/// `[0xAD, 1]` pauses media/pixel delivery while hidden; `[0xAD, 0]` resumes and triggers keyframe recovery.
+pub const WS_CLIENT_PAUSE_TAG: u8 = 0xAD;
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
@@ -98,6 +101,9 @@ struct BridgeState {
     queue: VecDeque<Vec<u8>>,
     queued_bytes: usize,
     dropping_until_keyframe: bool,
+    paused: bool,
+    resize_updated_while_paused: bool,
+    config_updated_while_paused: bool,
     latest_resize: Option<Vec<u8>>,
     latest_status: Option<Vec<u8>>,
     latest_video_config: Option<Vec<u8>>,
@@ -107,10 +113,18 @@ struct BridgeState {
 impl BridgeState {
     fn cache_latest_control(&mut self, frame: &[u8]) {
         match frame.first().copied() {
-            Some(FRAME_TYPE_RESIZE) => self.latest_resize = Some(frame.to_vec()),
+            Some(FRAME_TYPE_RESIZE) => {
+                self.latest_resize = Some(frame.to_vec());
+                if self.paused {
+                    self.resize_updated_while_paused = true;
+                }
+            }
             Some(FRAME_TYPE_STATUS) => self.latest_status = Some(frame.to_vec()),
             Some(FRAME_TYPE_H264_CONFIG | FRAME_TYPE_HEVC_CONFIG) => {
                 self.latest_video_config = Some(frame.to_vec());
+                if self.paused {
+                    self.config_updated_while_paused = true;
+                }
             }
             _ => {}
         }
@@ -120,6 +134,9 @@ impl BridgeState {
         self.queue.clear();
         self.queued_bytes = 0;
         self.dropping_until_keyframe = false;
+        self.paused = false;
+        self.resize_updated_while_paused = false;
+        self.config_updated_while_paused = false;
         if let Some(f) = self.latest_resize.clone() {
             self.queued_bytes += f.len();
             self.queue.push_back(f);
@@ -134,11 +151,67 @@ impl BridgeState {
         }
     }
 
+    /// Toggles hidden-tab pause state. Returns `true` when transitioning from paused -> resumed
+    /// so the bridge can immediately trigger keyframe / full-framebuffer recovery.
+    fn set_paused(&mut self, paused: bool) -> bool {
+        if self.closed {
+            return false;
+        }
+        if paused {
+            self.paused = true;
+            self.dropping_until_keyframe = true;
+            // Evict queued video chunks & pixel tiles while preserving control frames (clipboard/status)
+            let mut retained = VecDeque::with_capacity(self.queue.len());
+            let mut new_bytes = 0usize;
+            for item in self.queue.drain(..) {
+                if is_control_or_config_frame(&item) {
+                    new_bytes += item.len();
+                    retained.push_back(item);
+                }
+            }
+            self.queue = retained;
+            self.queued_bytes = new_bytes;
+            return false;
+        }
+
+        let was_paused = self.paused;
+        self.paused = false;
+        if !was_paused {
+            return false;
+        }
+        // Require a clean keyframe before forwarding delta video chunks again
+        self.dropping_until_keyframe = true;
+        if self.resize_updated_while_paused {
+            self.resize_updated_while_paused = false;
+            if let Some(f) = self.latest_resize.clone() {
+                self.queued_bytes += f.len();
+                self.queue.push_back(f);
+            }
+        }
+        if self.config_updated_while_paused {
+            self.config_updated_while_paused = false;
+            if let Some(f) = self.latest_video_config.clone() {
+                self.queued_bytes += f.len();
+                self.queue.push_back(f);
+            }
+        }
+        true
+    }
+
     fn enqueue_ws_frame(&mut self, frame: Vec<u8>) {
         if self.closed {
             return;
         }
         let tag = frame.first().copied().unwrap_or(0);
+        if self.paused {
+            if matches!(tag, FRAME_TYPE_CLIPBOARD | FRAME_TYPE_STATUS) {
+                self.queued_bytes += frame.len();
+                self.queue.push_back(frame);
+            } else if tag == FRAME_TYPE_H264_CHUNK {
+                self.dropping_until_keyframe = true;
+            }
+            return;
+        }
         if is_control_or_config_frame(&frame) {
             self.queued_bytes += frame.len();
             self.queue.push_back(frame);
@@ -308,6 +381,7 @@ impl DesktopWsBridge {
                 let c_connected = Arc::clone(&accept_connected);
                 let c_gen_ref = Arc::clone(&active_gen);
                 let c_ack_tx = ack_tx.clone();
+                let c_on_resume = on_ws_connected.clone();
                 let mut c_shutdown = shutdown_rx.clone();
 
                 let client_task = tokio::spawn(async move {
@@ -316,6 +390,7 @@ impl DesktopWsBridge {
                         c_state,
                         c_notify,
                         c_ack_tx,
+                        c_on_resume,
                         &mut c_shutdown,
                     )
                     .await;
@@ -694,6 +769,7 @@ async fn run_ws_connection(
     state: Arc<StdMutex<BridgeState>>,
     notify: Arc<Notify>,
     ack_tx: mpsc::UnboundedSender<u64>,
+    on_resume: Option<Arc<dyn Fn() + Send + Sync>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
     let (mut reader, mut writer) = stream.into_split();
@@ -702,6 +778,8 @@ async fn run_ws_connection(
     let w_state = Arc::clone(&state);
     let w_notify = Arc::clone(&notify);
     let mut w_shutdown = shutdown_rx.clone();
+    let r_state = Arc::clone(&state);
+    let r_notify = Arc::clone(&notify);
 
     let mut writer_task = tokio::spawn(async move {
         loop {
@@ -753,17 +831,33 @@ async fn run_ws_connection(
         loop {
             match read_ws_client_frame(&mut reader, &mut frag_buf, &mut frag_active).await {
                 Ok(WsInboundFrame::Binary(data)) => {
-                    if data.first().copied() == Some(WS_CLIENT_ACK_TAG) {
-                        if data.len() >= 9 {
-                            let ts = u64::from_le_bytes([
-                                data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-                                data[8],
-                            ]);
-                            let _ = ack_tx.send(ts);
-                        } else if data.len() >= 5 {
-                            let id = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
-                            let _ = ack_tx.send(u64::from(id));
+                    match data.first().copied() {
+                        Some(WS_CLIENT_ACK_TAG) => {
+                            if data.len() >= 9 {
+                                let ts = u64::from_le_bytes([
+                                    data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+                                    data[8],
+                                ]);
+                                let _ = ack_tx.send(ts);
+                            } else if data.len() >= 5 {
+                                let id = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                                let _ = ack_tx.send(u64::from(id));
+                            }
                         }
+                        Some(WS_CLIENT_PAUSE_TAG) if data.len() >= 2 => {
+                            let pause = data[1] != 0;
+                            let resumed = r_state
+                                .lock()
+                                .ok()
+                                .is_some_and(|mut g| g.set_paused(pause));
+                            if resumed {
+                                r_notify.notify_one();
+                                if let Some(ref cb) = on_resume {
+                                    cb();
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ok(WsInboundFrame::Ping(payload)) => {
@@ -989,5 +1083,144 @@ mod tests {
         let kf = st.pop_next().unwrap();
         assert_eq!(kf[0], FRAME_TYPE_H264_CHUNK);
         assert_eq!(kf[1], 1);
+    }
+
+    #[test]
+    fn bridge_state_pause_drops_media_caches_latest_config_and_recovers_on_keyframe() {
+        use crate::desktop::{encode_clipboard_frame, encode_rgba_rect_frame};
+
+        let mut st = BridgeState::default();
+        st.enqueue_ws_frame(encode_h264_chunk_frame(false, 1, &[0x11; 64]));
+        assert!(!st.set_paused(true));
+        // Previously queued video chunk was evicted on pause
+        assert!(st.queue.is_empty());
+
+        // While paused: chunks & pixel tiles are dropped, config & resize are cached, clipboard still passes
+        let new_resize = encode_resize_frame(2560, 1440);
+        st.cache_latest_control(&new_resize);
+        st.enqueue_ws_frame(new_resize);
+
+        let new_cfg = encode_h264_config_frame(2560, 1440, &[1, 0x64, 0, 0x33]);
+        st.cache_latest_control(&new_cfg);
+        st.enqueue_ws_frame(new_cfg);
+
+        st.enqueue_ws_frame(encode_h264_chunk_frame(true, 10, &[0x22; 128]));
+        st.enqueue_ws_frame(encode_h264_chunk_frame(false, 11, &[0x33; 128]));
+        st.enqueue_ws_frame(encode_rgba_rect_frame(0, 0, 2, 2, &[0xFF; 16]));
+        st.enqueue_ws_frame(encode_clipboard_frame("copied-while-hidden"));
+
+        // Only clipboard is queued during pause
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.pop_next().unwrap()[0], FRAME_TYPE_CLIPBOARD);
+
+        // Resuming replays cached updated resize & config, and drops deltas until a fresh keyframe
+        assert!(st.set_paused(false));
+        assert!(!st.set_paused(false), "duplicate resume must be a no-op");
+        assert!(st.dropping_until_keyframe);
+
+        // Delta arriving right after resume must be dropped cleanly
+        st.enqueue_ws_frame(encode_h264_chunk_frame(false, 12, &[0x44; 64]));
+        // Recovery keyframe unlocks stream
+        st.enqueue_ws_frame(encode_h264_chunk_frame(true, 13, &[0x55; 64]));
+        assert!(!st.dropping_until_keyframe);
+
+        let f1 = st.pop_next().unwrap();
+        assert_eq!(f1[0], FRAME_TYPE_RESIZE);
+        assert_eq!(u16::from_le_bytes([f1[1], f1[2]]), 2560);
+        let f2 = st.pop_next().unwrap();
+        assert_eq!(f2[0], FRAME_TYPE_H264_CONFIG);
+        let f3 = st.pop_next().unwrap();
+        assert_eq!(f3[0], FRAME_TYPE_H264_CHUNK);
+        assert_eq!(f3[1], 1);
+        assert_eq!(u64::from_le_bytes(f3[2..10].try_into().unwrap()), 13);
+        assert!(st.pop_next().is_none());
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_pause_and_resume_frames_trigger_keyframe_recovery_callback() {
+        use crate::desktop::encode_clipboard_frame;
+        use std::sync::atomic::AtomicUsize;
+
+        let (fb_tx, mut fb_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let fallback: DesktopFrameSender = Arc::new(move |b| fb_tx.send(b).is_ok());
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let refresh_cb_count = Arc::clone(&refresh_count);
+
+        let (bridge, sender, _ack_bridge) = DesktopWsBridge::start(
+            fallback,
+            Some(Arc::new(move || {
+                refresh_cb_count.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        .await
+        .unwrap();
+
+        assert!((sender)(encode_resize_frame(1920, 1080)));
+        let f0 = fb_rx.recv().await.unwrap();
+        assert_eq!(f0[0], FRAME_TYPE_WS_URL);
+        let ws_url = String::from_utf8(f0[1..].to_vec()).unwrap();
+        let without_scheme = ws_url.strip_prefix("ws://").unwrap();
+        let (addr, path_and_query) = without_scheme.split_once('/').unwrap();
+
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /{path_and_query} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        let mut tmp = [0u8; 1];
+        while !resp_buf.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut tmp).await.unwrap();
+            resp_buf.push(tmp[0]);
+        }
+
+        // Consume initial seeded resize frame
+        let (_op, p_init) = read_server_ws_frame(&mut sock).await;
+        assert_eq!(p_init[0], FRAME_TYPE_RESIZE);
+        assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+
+        // Client hides tab -> sends [WS_CLIENT_PAUSE_TAG, 1]
+        write_masked_client_ws_frame(&mut sock, 0x02, &[WS_CLIENT_PAUSE_TAG, 1]).await;
+        // Wait briefly for server reader task to process pause frame
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // While paused: chunks drop, updated config is cached, clipboard still arrives
+        assert!((sender)(encode_h264_chunk_frame(false, 100, &[0xAA; 128])));
+        assert!((sender)(encode_h264_config_frame(2560, 1440, &[1, 0x64, 0, 0x33])));
+        assert!((sender)(encode_clipboard_frame("tab-hidden-clip")));
+
+        let (_op, p_clip) = tokio::time::timeout(Duration::from_secs(2), read_server_ws_frame(&mut sock))
+            .await
+            .unwrap();
+        assert_eq!(p_clip[0], FRAME_TYPE_CLIPBOARD);
+        assert_eq!(&p_clip[1..], b"tab-hidden-clip");
+
+        // Client returns to tab -> sends [WS_CLIENT_PAUSE_TAG, 0]
+        write_masked_client_ws_frame(&mut sock, 0x02, &[WS_CLIENT_PAUSE_TAG, 0]).await;
+
+        // Updated config replayed immediately and keyframe recovery callback fires (count -> 2)
+        let (_op, p_cfg) = tokio::time::timeout(Duration::from_secs(2), read_server_ws_frame(&mut sock))
+            .await
+            .unwrap();
+        assert_eq!(p_cfg[0], FRAME_TYPE_H264_CONFIG);
+        assert_eq!(u16::from_le_bytes([p_cfg[1], p_cfg[2]]), 2560);
+        assert_eq!(refresh_count.load(Ordering::SeqCst), 2);
+
+        // Pre-keyframe delta dropped, recovery keyframe delivered
+        assert!((sender)(encode_h264_chunk_frame(false, 101, &[0xBB; 64])));
+        assert!((sender)(encode_h264_chunk_frame(true, 102, &[0xCC; 64])));
+        let (_op, p_kf) = tokio::time::timeout(Duration::from_secs(2), read_server_ws_frame(&mut sock))
+            .await
+            .unwrap();
+        assert_eq!(p_kf[0], FRAME_TYPE_H264_CHUNK);
+        assert_eq!(p_kf[1], 1);
+        assert_eq!(u64::from_le_bytes(p_kf[2..10].try_into().unwrap()), 102);
+
+        bridge.shutdown();
     }
 }

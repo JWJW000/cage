@@ -37,6 +37,10 @@ pub struct ConnectRequest {
     pub auth_kind: String,
     pub password: Option<String>,
     pub identity_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_files: Vec<String>,
+    #[serde(default)]
+    pub identities_only: bool,
     pub passphrase: Option<String>,
     pub proxy_jump: Option<String>,
     pub keepalive_secs: u64,
@@ -46,6 +50,17 @@ pub struct ConnectRequest {
     pub rows: u32,
     pub startup_command: Option<String>,
     pub host_key_policy: HostKeyPolicy,
+    /// Optional SHA-256 fingerprint pin (e.g. `SHA256:...`) binding interactive `TrustAndSave` /
+    /// `AcceptOnce` to a specific server key so a TOCTOU MITM swap cannot be silently trusted.
+    #[serde(default)]
+    pub expected_host_key_fingerprint: Option<String>,
+    /// Optional hostname binding for `expected_host_key_fingerprint` (used to approve a specific
+    /// `ProxyJump` hop without blindly trusting the target host or unrelated hops).
+    #[serde(default)]
+    pub expected_host_key_host: Option<String>,
+    /// Optional port binding for `expected_host_key_host`.
+    #[serde(default)]
+    pub expected_host_key_port: Option<u16>,
     /// Optional override for known_hosts path (used by tests & isolated environments)
     pub known_hosts_path: Option<PathBuf>,
 }
@@ -61,6 +76,8 @@ impl Default for ConnectRequest {
             auth_kind: "auto".into(),
             password: None,
             identity_file: None,
+            identity_files: Vec::new(),
+            identities_only: false,
             passphrase: None,
             proxy_jump: None,
             keepalive_secs: 20,
@@ -69,6 +86,9 @@ impl Default for ConnectRequest {
             rows: 32,
             startup_command: None,
             host_key_policy: HostKeyPolicy::Strict,
+            expected_host_key_fingerprint: None,
+            expected_host_key_host: None,
+            expected_host_key_port: None,
             known_hosts_path: None,
         }
     }
@@ -76,6 +96,7 @@ impl Default for ConnectRequest {
 
 impl ConnectRequest {
     pub fn from_host_profile(h: &HostProfile, cols: u32, rows: u32) -> Self {
+        let account_key = crate::keychain::host_account_key(h);
         Self {
             host_id: Some(h.id.clone()),
             name: Some(h.name.clone()),
@@ -83,8 +104,10 @@ impl ConnectRequest {
             port: h.port,
             username: h.username.clone(),
             auth_kind: h.auth_kind.clone(),
-            password: crate::keychain::get_host_password(&h.id),
+            password: crate::keychain::get_host_password(&account_key),
             identity_file: h.identity_file.clone(),
+            identity_files: h.identity_files.clone(),
+            identities_only: h.identities_only,
             passphrase: None,
             proxy_jump: h.proxy_jump.clone(),
             keepalive_secs: h.keepalive_secs,
@@ -93,9 +116,47 @@ impl ConnectRequest {
             rows,
             startup_command: h.startup_command.clone(),
             host_key_policy: HostKeyPolicy::Strict,
+            expected_host_key_fingerprint: None,
+            expected_host_key_host: None,
+            expected_host_key_port: None,
             known_hosts_path: None,
         }
     }
+}
+
+/// IPv6-safe `[host]:port` / `host:port` / bare IPv6 parser.
+/// - `[::1]:2222` -> `("::1", 2222)`
+/// - `[::1]` -> `("::1", default_port)`
+/// - `2001:db8::1` -> `("2001:db8::1", default_port)` (multiple colons without brackets)
+/// - `example.com:2222` -> `("example.com", 2222)`
+/// - `example.com` -> `("example.com", default_port)`
+pub fn parse_host_port(raw: &str, default_port: u16) -> (String, u16) {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        if let Some((host, rest)) = after_open.split_once(']') {
+            let clean_host = host.trim().to_string();
+            if let Some(port_str) = rest.trim().strip_prefix(':') {
+                if let Ok(p) = port_str.trim().parse::<u16>() {
+                    if p > 0 {
+                        return (clean_host, p);
+                    }
+                }
+            }
+            return (clean_host, default_port);
+        }
+    }
+    // Unbracketed bare IPv6 literal has 2+ colons and must not be split on the last colon.
+    let colon_count = trimmed.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1 {
+        if let Some((h, p)) = trimmed.split_once(':') {
+            if let Ok(port_num) = p.trim().parse::<u16>() {
+                if port_num > 0 {
+                    return (h.trim().to_string(), port_num);
+                }
+            }
+        }
+    }
+    (trimmed.to_string(), default_port)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,14 +235,14 @@ pub struct ManagedSshEntry {
 /// Thread-safe registry of live SSH sessions and their multiplexed SFTP / tunnel handles.
 #[derive(Default)]
 pub struct SshSessionRegistry {
-    sessions: RwLock<HashMap<String, Arc<ManagedSshEntry>>>,
+    sessions: Arc<RwLock<HashMap<String, Arc<ManagedSshEntry>>>>,
     pub tunnels: Arc<TunnelManager>,
 }
 
 impl SshSessionRegistry {
     pub fn new() -> Self {
         Self {
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
             tunnels: Arc::new(TunnelManager::new()),
         }
     }
@@ -206,16 +267,25 @@ impl SshSessionRegistry {
         let session_id = format!("ssh-{}", uuid::Uuid::new_v4().simple());
         let connected = Arc::new(ConnectedSshSession::connect_with_hooks(&req, hooks.clone()).await?);
         hooks.emit("opening_shell", None);
-        let shell = connected
+
+        let (inner_exit_tx, mut inner_exit_rx) = mpsc::unbounded_channel::<TerminalExitEvent>();
+        let shell = match connected
             .open_pty_shell(
                 session_id.clone(),
                 req.cols.max(20),
                 req.rows.max(8),
                 req.startup_command.clone(),
                 output_tx,
-                exit_tx,
+                inner_exit_tx,
             )
-            .await?;
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = connected.disconnect().await;
+                return Err(err);
+            }
+        };
 
         let label = req
             .name
@@ -245,7 +315,31 @@ impl SshSessionRegistry {
             session: connected,
             shell,
         });
-        self.sessions.write().await.insert(session_id, entry);
+        let (inserted_tx, inserted_rx) = tokio::sync::oneshot::channel::<()>();
+        self.sessions.write().await.insert(session_id.clone(), entry);
+        let _ = inserted_tx.send(());
+
+        // Auto-remove exited sessions and tear down their tunnels + SSH transport so
+        // remote shell exits or network drops never leak ghost sessions or open tunnels.
+        let sessions_weak = Arc::downgrade(&self.sessions);
+        let tunnels_ref = Arc::clone(&self.tunnels);
+        let sid_cleanup = session_id.clone();
+        tokio::spawn(async move {
+            if let Some(evt) = inner_exit_rx.recv().await {
+                let _ = inserted_rx.await;
+                tunnels_ref.stop_for_session(&sid_cleanup).await;
+                if let Some(map_arc) = sessions_weak.upgrade() {
+                    if let Some(removed) = map_arc.write().await.remove(&sid_cleanup) {
+                        let sess = Arc::clone(&removed.session);
+                        tokio::spawn(async move {
+                            let _ = sess.disconnect().await;
+                        });
+                    }
+                }
+                let _ = exit_tx.send(evt);
+            }
+        });
+
         Ok(summary)
     }
 

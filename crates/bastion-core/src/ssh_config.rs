@@ -1,11 +1,11 @@
-use crate::vault::{expand_tilde, HostProfile};
+use crate::vault::{expand_tilde, write_private_atomic, HostProfile};
 use crate::{BastionError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalSshKeyInfo {
@@ -37,17 +37,36 @@ pub struct SshConfigHostInput {
     pub forward_agent: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyJumpDirective {
+    None,
+    Jump(String),
+}
+
 #[derive(Debug, Clone, Default)]
 struct RawHostBlock {
     source_file: PathBuf,
+    /// Enclosing `Host` pattern lists inherited from parent files when this block came from
+    /// an in-`Host` `Include` directive (per `ssh_config(5)`).
+    enclosing_groups: Vec<Vec<String>>,
     patterns: Vec<String>,
     hostname: Option<String>,
     user: Option<String>,
     port: Option<u16>,
-    identity_file: Option<String>,
-    proxy_jump: Option<String>,
+    identity_files: Vec<String>,
+    identities_only: Option<bool>,
+    proxy_jump: Option<ProxyJumpDirective>,
     keepalive_secs: Option<u64>,
     forward_agent: Option<bool>,
+}
+
+impl RawHostBlock {
+    fn matches_alias(&self, alias: &str) -> bool {
+        self.enclosing_groups
+            .iter()
+            .all(|group| block_matches_alias(group, alias))
+            && block_matches_alias(&self.patterns, alias)
+    }
 }
 
 fn split_ssh_config_line(line: &str) -> Option<(String, String)> {
@@ -174,20 +193,27 @@ fn collect_include_paths(base_dir: &Path, spec: &str) -> Vec<PathBuf> {
     out
 }
 
+const MAX_SSH_CONFIG_INCLUDE_FILES: usize = 64;
+
 fn parse_blocks_recursive(
     path: &Path,
     depth: usize,
-    seen: &mut HashSet<PathBuf>,
+    enclosing_groups: &[Vec<String>],
+    active_stack: &mut HashSet<PathBuf>,
+    total_files: &mut usize,
     out: &mut Vec<RawHostBlock>,
 ) {
-    if depth > 4 {
+    if depth > 4 || *total_files >= MAX_SSH_CONFIG_INCLUDE_FILES {
         return;
     }
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !seen.insert(canon.clone()) {
+    if !active_stack.insert(canon.clone()) {
         return;
     }
+    *total_files += 1;
+
     let Ok(raw) = fs::read_to_string(&canon) else {
+        active_stack.remove(&canon);
         return;
     };
     let base_dir = canon
@@ -196,26 +222,56 @@ fn parse_blocks_recursive(
         .unwrap_or_else(|| PathBuf::from("/"));
 
     let mut current: Option<RawHostBlock> = None;
+    let mut in_match = false;
     for line in raw.lines() {
         let Some((key, val)) = split_ssh_config_line(line) else {
             continue;
         };
         match key.as_str() {
             "include" => {
+                // An `Include` inside an unsupported `Match` block is conditional on that `Match`
+                // and must not leak globally.
+                if in_match {
+                    continue;
+                }
+                let active_patterns = current.as_ref().map(|b| b.patterns.clone());
                 if let Some(blk) = current.take() {
                     out.push(blk);
                 }
+                let mut child_enclosing = enclosing_groups.to_vec();
+                if let Some(ref pats) = active_patterns {
+                    child_enclosing.push(pats.clone());
+                }
                 for inc in collect_include_paths(&base_dir, &val) {
-                    parse_blocks_recursive(&inc, depth + 1, seen, out);
+                    parse_blocks_recursive(
+                        &inc,
+                        depth + 1,
+                        &child_enclosing,
+                        active_stack,
+                        total_files,
+                        out,
+                    );
+                }
+                // Per ssh_config(5), directives following an in-Host `Include` continue belonging
+                // to the enclosing `Host` block rather than leaking into a global `Host *` block.
+                if let Some(pats) = active_patterns {
+                    current = Some(RawHostBlock {
+                        source_file: canon.clone(),
+                        enclosing_groups: enclosing_groups.to_vec(),
+                        patterns: pats,
+                        ..Default::default()
+                    });
                 }
             }
             "host" => {
+                in_match = false;
                 if let Some(blk) = current.take() {
                     out.push(blk);
                 }
                 let patterns: Vec<String> = val.split_whitespace().map(str::to_string).collect();
                 current = Some(RawHostBlock {
                     source_file: canon.clone(),
+                    enclosing_groups: enclosing_groups.to_vec(),
                     patterns,
                     ..Default::default()
                 });
@@ -224,11 +280,15 @@ fn parse_blocks_recursive(
                 if let Some(blk) = current.take() {
                     out.push(blk);
                 }
-                current = None;
+                in_match = true;
             }
             _ => {
+                if in_match {
+                    continue;
+                }
                 let blk = current.get_or_insert_with(|| RawHostBlock {
                     source_file: canon.clone(),
+                    enclosing_groups: enclosing_groups.to_vec(),
                     patterns: vec!["*".into()],
                     ..Default::default()
                 });
@@ -242,12 +302,26 @@ fn parse_blocks_recursive(
                             }
                         }
                     }
-                    "identityfile" if blk.identity_file.is_none() => {
-                        blk.identity_file = Some(expand_tilde(&val).display().to_string());
+                    "identityfile" => {
+                        let expanded = expand_tilde(&val).display().to_string();
+                        if !expanded.is_empty() && !blk.identity_files.contains(&expanded) {
+                            blk.identity_files.push(expanded);
+                        }
+                    }
+                    "identitiesonly" if blk.identities_only.is_none() => {
+                        if val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("true") {
+                            blk.identities_only = Some(true);
+                        } else if val.eq_ignore_ascii_case("no")
+                            || val.eq_ignore_ascii_case("false")
+                        {
+                            blk.identities_only = Some(false);
+                        }
                     }
                     "proxyjump" if blk.proxy_jump.is_none() => {
-                        if !val.eq_ignore_ascii_case("none") {
-                            blk.proxy_jump = Some(val);
+                        if val.eq_ignore_ascii_case("none") {
+                            blk.proxy_jump = Some(ProxyJumpDirective::None);
+                        } else {
+                            blk.proxy_jump = Some(ProxyJumpDirective::Jump(val));
                         }
                     }
                     "serveraliveinterval" if blk.keepalive_secs.is_none() => {
@@ -260,7 +334,9 @@ fn parse_blocks_recursive(
                     "forwardagent" if blk.forward_agent.is_none() => {
                         if val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("true") {
                             blk.forward_agent = Some(true);
-                        } else if val.eq_ignore_ascii_case("no") || val.eq_ignore_ascii_case("false") {
+                        } else if val.eq_ignore_ascii_case("no")
+                            || val.eq_ignore_ascii_case("false")
+                        {
                             blk.forward_agent = Some(false);
                         }
                     }
@@ -272,6 +348,7 @@ fn parse_blocks_recursive(
     if let Some(blk) = current.take() {
         out.push(blk);
     }
+    active_stack.remove(&canon);
 }
 
 pub fn default_ssh_config_path() -> Result<PathBuf> {
@@ -282,8 +359,9 @@ pub fn default_ssh_config_path() -> Result<PathBuf> {
 
 pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
     let mut blocks = Vec::new();
-    let mut seen = HashSet::new();
-    parse_blocks_recursive(path, 0, &mut seen, &mut blocks);
+    let mut active_stack = HashSet::new();
+    let mut total_files = 0usize;
+    parse_blocks_recursive(path, 0, &[], &mut active_stack, &mut total_files, &mut blocks);
 
     let default_user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
@@ -293,7 +371,13 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
     let mut seen_alias: HashSet<String> = HashSet::new();
     for blk in &blocks {
         for pat in &blk.patterns {
-            if !is_wildcard_pattern(pat) && seen_alias.insert(pat.clone()) {
+            if !is_wildcard_pattern(pat)
+                && blk
+                    .enclosing_groups
+                    .iter()
+                    .all(|g| block_matches_alias(g, pat))
+                && seen_alias.insert(pat.clone())
+            {
                 concrete_aliases.push((pat.clone(), blk.source_file.clone()));
             }
         }
@@ -304,13 +388,14 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
         let mut hostname: Option<String> = None;
         let mut user: Option<String> = None;
         let mut port: Option<u16> = None;
-        let mut identity_file: Option<String> = None;
-        let mut proxy_jump: Option<String> = None;
+        let mut identity_files: Vec<String> = Vec::new();
+        let mut identities_only: Option<bool> = None;
+        let mut proxy_jump_dir: Option<ProxyJumpDirective> = None;
         let mut keepalive_secs: Option<u64> = None;
         let mut forward_agent: Option<bool> = None;
 
         for blk in &blocks {
-            if !block_matches_alias(&blk.patterns, &alias) {
+            if !blk.matches_alias(&alias) {
                 continue;
             }
             if hostname.is_none() {
@@ -322,11 +407,16 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
             if port.is_none() {
                 port = blk.port;
             }
-            if identity_file.is_none() {
-                identity_file = blk.identity_file.clone();
+            for idf in &blk.identity_files {
+                if !identity_files.contains(idf) {
+                    identity_files.push(idf.clone());
+                }
             }
-            if proxy_jump.is_none() {
-                proxy_jump = blk.proxy_jump.clone();
+            if identities_only.is_none() {
+                identities_only = blk.identities_only;
+            }
+            if proxy_jump_dir.is_none() {
+                proxy_jump_dir = blk.proxy_jump.clone();
             }
             if keepalive_secs.is_none() {
                 keepalive_secs = blk.keepalive_secs;
@@ -337,10 +427,10 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
         }
 
         let resolved_host = hostname.unwrap_or_else(|| alias.clone());
-        let auth_kind = if identity_file.is_some() {
-            "key".into()
-        } else {
-            "auto".into()
+        let identity_file = identity_files.first().cloned();
+        let proxy_jump = match proxy_jump_dir {
+            Some(ProxyJumpDirective::Jump(j)) => Some(j),
+            _ => None,
         };
 
         hosts.push(HostProfile {
@@ -351,8 +441,12 @@ pub fn parse_ssh_config_file(path: &Path) -> Vec<HostProfile> {
             port: port.unwrap_or(22),
             username: user.unwrap_or_else(|| default_user.clone()),
             domain: None,
-            auth_kind,
+            // Default to "auto" so explicit IdentityFile still allows ssh-agent signing
+            // (for passphrase-protected keys unlocked in agent) and lazy Keychain fallback.
+            auth_kind: "auto".into(),
             identity_file,
+            identity_files,
+            identities_only: identities_only.unwrap_or(false),
             proxy_jump,
             desktop_width: None,
             desktop_height: None,
@@ -387,6 +481,8 @@ struct SshConfigDedupKey {
     port: u16,
     username: String,
     identity_file: Option<String>,
+    identity_files: Vec<String>,
+    identities_only: bool,
     proxy_jump: Option<String>,
     forward_agent: bool,
 }
@@ -418,6 +514,13 @@ fn ssh_config_dedup_key(host: &HostProfile) -> SshConfigDedupKey {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        identity_files: host
+            .identity_files
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        identities_only: host.identities_only,
         proxy_jump: host
             .proxy_jump
             .as_deref()
@@ -517,44 +620,7 @@ fn format_ssh_value(val: &str) -> String {
 }
 
 fn atomic_write_ssh_config(path: &Path, content: &str) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(BastionError::SafetyBlocked(format!(
-                "拒绝写入符号链接: {}",
-                path.display()
-            )));
-        }
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| BastionError::InvalidInput("无效 SSH Config 路径".into()))?;
-    fs::create_dir_all(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
-
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config"),
-        uuid::Uuid::new_v4().simple()
-    );
-    let tmp_path = parent.join(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    write_private_atomic(path, content.as_bytes())
 }
 
 /// Split an SSH config file into raw top-level sections:
@@ -964,33 +1030,196 @@ pub fn delete_ssh_config_host_at(path: &Path, alias: &str) -> Result<bool> {
     Ok(modified)
 }
 
+fn read_first_line_fast(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).ok()?;
+    if n == 0 {
+        None
+    } else {
+        Some(line.trim().to_string())
+    }
+}
+
+fn is_blocked_ssh_config_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "known_hosts"
+        || lower.starts_with("known_hosts.")
+        || lower == "authorized_keys"
+        || lower == "authorized_keys2"
+        || lower.starts_with("authorized_keys.")
+        || lower == "environment"
+        || lower == "rc"
+        || lower == "identity"
+        || lower == "identity.pub"
+        || lower.starts_with("id_")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".pub")
+        || lower.ends_with(".ppk")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".cert")
+        || lower.ends_with(".crt")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_key_material_file(path: &Path) -> bool {
+    let Some(first) = read_first_line_fast(path) else {
+        return false;
+    };
+    first.contains("PRIVATE KEY")
+        || first.starts_with("ssh-ed25519 ")
+        || first.starts_with("ssh-rsa ")
+        || first.starts_with("ecdsa-sha2-")
+        || first.starts_with("sk-ssh-")
+        || first.starts_with("PuTTY-User-Key-File")
+}
+
+fn canonicalize_deepest_existing_fail_closed(path: &Path) -> Result<PathBuf> {
+    let mut probe = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(BastionError::SafetyBlocked(format!(
+                        "拒绝访问符号链接路径: {}",
+                        probe.display()
+                    )));
+                }
+                let mut resolved = fs::canonicalize(&probe).map_err(|e| {
+                    BastionError::SafetyBlocked(format!(
+                        "无法解析路径 {}: {e}",
+                        probe.display()
+                    ))
+                })?;
+                for seg in tail.into_iter().rev() {
+                    resolved.push(seg);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = probe.file_name() else {
+                    return Err(BastionError::SafetyBlocked(format!(
+                        "无法解析有效父目录: {}",
+                        path.display()
+                    )));
+                };
+                tail.push(name.to_os_string());
+                if !probe.pop() {
+                    return Err(BastionError::SafetyBlocked(format!(
+                        "无法解析有效父目录: {}",
+                        path.display()
+                    )));
+                }
+            }
+            Err(e) => return Err(BastionError::Io(e)),
+        }
+    }
+}
+
+/// Validates and resolves an SSH config file path strictly within `ssh_dir`,
+/// rejecting `..` traversal, symlinks, non-regular targets, and private key /
+/// `authorized_keys` / `known_hosts` paths.
+pub fn resolve_target_config_path_in(ssh_dir: &Path, config_file: Option<&str>) -> Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(ssh_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(BastionError::SafetyBlocked(
+                "拒绝访问符号链接或非法的 ~/.ssh 目录".into(),
+            ));
+        }
+    }
+    let canon_ssh = canonicalize_deepest_existing_fail_closed(ssh_dir)?;
+
+    let Some(cf) = config_file.map(str::trim).filter(|s| !s.is_empty()) else {
+        let default_cfg = canon_ssh.join("config");
+        if let Ok(meta) = fs::symlink_metadata(&default_cfg) {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(BastionError::SafetyBlocked(
+                    "拒绝访问符号链接或目录类型的 SSH 配置文件".into(),
+                ));
+            }
+        }
+        return Ok(default_cfg);
+    };
+
+    if cf.chars().any(|c| c.is_control()) {
+        return Err(BastionError::InvalidInput("SSH 配置文件路径包含非法控制字符".into()));
+    }
+
+    let expanded = expand_tilde(cf);
+    if expanded
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(BastionError::SafetyBlocked(
+            "拒绝包含路径穿越 (..) 的 SSH 配置文件路径".into(),
+        ));
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&expanded) {
+        if meta.file_type().is_symlink() {
+            return Err(BastionError::SafetyBlocked(format!(
+                "拒绝读写符号链接文件: {}",
+                expanded.display()
+            )));
+        }
+        if meta.is_dir() {
+            return Err(BastionError::SafetyBlocked(
+                "目标路径是目录而非 SSH 配置文件".into(),
+            ));
+        }
+    }
+
+    let candidate = canonicalize_deepest_existing_fail_closed(&expanded)?;
+    if !candidate.starts_with(&canon_ssh) || candidate == canon_ssh {
+        return Err(BastionError::SafetyBlocked(
+            "仅允许编辑 ~/.ssh 目录下的配置文件".into(),
+        ));
+    }
+
+    // Also verify no existing intermediate component inside `canon_ssh` is a symlink.
+    if let Ok(rel) = candidate.strip_prefix(&canon_ssh) {
+        let mut cur = canon_ssh.clone();
+        for comp in rel.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(BastionError::SafetyBlocked(format!(
+                            "拒绝通过符号链接访问路径: {}",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    let file_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| BastionError::InvalidInput("无效 SSH 配置文件名".into()))?;
+    if is_blocked_ssh_config_filename(file_name) || is_key_material_file(&candidate) {
+        return Err(BastionError::SafetyBlocked(format!(
+            "拒绝将密钥或认证文件作为 SSH Config 读写: {file_name}"
+        )));
+    }
+
+    Ok(candidate)
+}
+
 fn resolve_target_config_path(config_file: Option<&str>) -> Result<PathBuf> {
     let default_cfg = default_ssh_config_path()?;
     let ssh_dir = default_cfg
         .parent()
         .ok_or_else(|| BastionError::InvalidInput("无效 ~/.ssh 目录".into()))?;
-    let Some(cf) = config_file.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(default_cfg);
-    };
-    let expanded = expand_tilde(cf);
-    let canon_ssh = fs::canonicalize(ssh_dir).unwrap_or_else(|_| ssh_dir.to_path_buf());
-    let candidate = if expanded.exists() {
-        fs::canonicalize(&expanded).unwrap_or(expanded)
-    } else if let Some(parent) = expanded.parent() {
-        let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        match expanded.file_name() {
-            Some(fname) => canon_parent.join(fname),
-            None => expanded,
-        }
-    } else {
-        expanded
-    };
-    if !candidate.starts_with(&canon_ssh) {
-        return Err(BastionError::SafetyBlocked(
-            "仅允许编辑 ~/.ssh 目录下的配置文件".into(),
-        ));
-    }
-    Ok(candidate)
+    resolve_target_config_path_in(ssh_dir, config_file)
 }
 
 pub fn upsert_ssh_config_host(input: &SshConfigHostInput) -> Result<()> {
@@ -1055,11 +1284,11 @@ fn inspect_private_key_file(path: &Path, managed: bool) -> Option<LocalSshKeyInf
     {
         return None;
     }
-    let raw = fs::read_to_string(path).ok()?;
-    let first_line = raw.lines().next().unwrap_or("").trim();
+    let first_line = read_first_line_fast(path)?;
     if !first_line.contains("PRIVATE KEY") {
         return None;
     }
+    let raw = fs::read_to_string(path).ok()?;
     let encrypted = is_private_key_encrypted_fast(&raw);
 
     let pub_candidate = PathBuf::from(format!("{}.pub", path.display()));
@@ -1243,6 +1472,7 @@ pub fn import_private_key_content_in(
             .and_then(|s| s.to_str())
             .unwrap_or(&base_name);
         let ext = Path::new(&base_name).extension().and_then(|e| e.to_str());
+        let mut resolved_candidate = None;
         for idx in 2..=999 {
             let candidate_name = match ext {
                 Some(e) if !e.is_empty() => format!("{stem}-{idx}.{e}"),
@@ -1250,10 +1480,13 @@ pub fn import_private_key_content_in(
             };
             let candidate = keys_dir.join(candidate_name);
             if !candidate.exists() {
-                target = candidate;
+                resolved_candidate = Some(candidate);
                 break;
             }
         }
+        target = resolved_candidate.ok_or_else(|| {
+            BastionError::SafetyBlocked("同名私钥数量过多，请指定新的私钥名称".into())
+        })?;
     }
 
     crate::vault::write_private_atomic(&target, normalized.as_bytes())?;
@@ -1343,9 +1576,25 @@ pub fn delete_managed_ssh_key(path: &str) -> Result<bool> {
 }
 
 /// Fast zero-KDF header inspection to determine if a PEM or OpenSSH private key is encrypted.
-fn is_private_key_encrypted_fast(raw: &str) -> bool {
-    if raw.contains("ENCRYPTED") {
-        return true;
+pub(crate) fn is_private_key_encrypted_fast(raw: &str) -> bool {
+    let mut header_lines = raw.lines().take(6);
+    if let Some(first) = header_lines.next() {
+        let first_t = first.trim();
+        if first_t.contains("BEGIN ENCRYPTED PRIVATE KEY") {
+            return true;
+        }
+        for line in header_lines {
+            let t = line.trim();
+            if t.is_empty() {
+                break;
+            }
+            if t.starts_with("Proc-Type:") && t.contains("ENCRYPTED") {
+                return true;
+            }
+            if t.starts_with("DEK-Info:") {
+                return true;
+            }
+        }
     }
     if raw.contains("BEGIN OPENSSH PRIVATE KEY") {
         use base64::Engine as _;
@@ -1512,6 +1761,167 @@ Host yan-mac yandeMac-mini 192.168.31.117
         assert_eq!(dedup[0].tags, vec!["yandeMac-mini", "192.168.31.117"]);
         assert_eq!(dedup[1].tags, vec!["192.168.31.30", "nas"]);
         assert!(dedup[2].tags.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn isolates_match_blocks_and_in_host_includes_and_supports_multi_keys_and_proxyjump_none() {
+        let base = std::env::temp_dir().join(format!("bastion-sshcfg-match-{}", uuid::Uuid::new_v4()));
+        let conf_d = base.join("conf.d");
+        fs::create_dir_all(&conf_d).unwrap();
+        fs::write(
+            conf_d.join("prod_extra.conf"),
+            r#"
+User prod_inc_user
+IdentityFile ~/.ssh/id_prod_secondary
+"#,
+        )
+        .unwrap();
+
+        let cfg = base.join("config");
+        fs::write(
+            &cfg,
+            format!(
+                r#"
+Match host trusted-internal
+    ForwardAgent yes
+    User match_admin
+    ProxyJump secret-jump
+    Include {}/prod_extra.conf
+
+Host prod-api
+    HostName 10.10.0.1
+    IdentityFile ~/.ssh/id_prod_primary
+    Include {}/prod_extra.conf
+    ForwardAgent yes
+    IdentitiesOnly yes
+
+Host direct-box
+    HostName 10.10.0.2
+    User directuser
+    ProxyJump none
+
+Host untrusted-box
+    HostName 10.10.0.3
+
+Host *
+    User fallback_user
+    ProxyJump default-bastion
+"#,
+                conf_d.display(),
+                conf_d.display()
+            ),
+        )
+        .unwrap();
+
+        let hosts = parse_ssh_config_file(&cfg);
+
+        // `prod-api` gets directives before Include, inside Include, and after Include,
+        // defaults to auth_kind = "auto", and preserves both IdentityFiles.
+        let prod = hosts.iter().find(|h| h.name == "prod-api").unwrap();
+        assert_eq!(prod.auth_kind, "auto");
+        assert_eq!(prod.username, "prod_inc_user");
+        assert!(prod.forward_agent);
+        assert!(prod.identities_only);
+        assert_eq!(prod.identity_files.len(), 2);
+        assert!(prod.identity_files[0].ends_with("id_prod_primary"));
+        assert!(prod.identity_files[1].ends_with("id_prod_secondary"));
+        assert_eq!(prod.identity_file.as_deref(), Some(prod.identity_files[0].as_str()));
+        assert_eq!(prod.proxy_jump.as_deref(), Some("default-bastion"));
+
+        // `direct-box` explicitly sets `ProxyJump none`, which MUST NOT be overridden by `Host *`.
+        let direct = hosts.iter().find(|h| h.name == "direct-box").unwrap();
+        assert_eq!(direct.proxy_jump, None);
+        assert!(!direct.forward_agent);
+
+        // `untrusted-box` MUST NOT inherit anything from `Match` or from `prod-api`'s in-Host `Include`!
+        let untrusted = hosts.iter().find(|h| h.name == "untrusted-box").unwrap();
+        assert!(!untrusted.forward_agent, "ForwardAgent leaked from Match or in-Host Include!");
+        assert_eq!(untrusted.username, "fallback_user");
+        assert_eq!(untrusted.proxy_jump.as_deref(), Some("default-bastion"));
+        assert!(untrusted.identity_files.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_target_config_path_blocks_traversal_symlinks_and_sensitive_files() {
+        let base = std::env::temp_dir().join(format!("bastion-sshcfg-path-{}", uuid::Uuid::new_v4()));
+        let ssh_dir = base.join(".ssh");
+        let outside = base.join("outside");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Legitimate paths inside ~/.ssh (including non-existent subdir conf.d)
+        let ok_default = resolve_target_config_path_in(&ssh_dir, None).unwrap();
+        assert!(ok_default.ends_with("config"));
+        let new_inc = ssh_dir.join("conf.d").join("prod.conf");
+        assert!(resolve_target_config_path_in(&ssh_dir, Some(new_inc.to_str().unwrap())).is_ok());
+
+        // Path traversal via non-existent intermediate dir MUST be blocked!
+        let traversal = ssh_dir.join("nonexistent_sub").join("..").join("..").join(".zshrc");
+        assert!(matches!(
+            resolve_target_config_path_in(&ssh_dir, Some(traversal.to_str().unwrap())),
+            Err(BastionError::SafetyBlocked(_))
+        ));
+
+        // Outside path MUST be blocked!
+        let outside_file = outside.join("config");
+        assert!(matches!(
+            resolve_target_config_path_in(&ssh_dir, Some(outside_file.to_str().unwrap())),
+            Err(BastionError::SafetyBlocked(_))
+        ));
+
+        // Private keys, authorized_keys, known_hosts MUST be blocked!
+        for blocked in [
+            "id_ed25519",
+            "id_rsa",
+            "id_ed25519.pub",
+            "aws.pem",
+            "deploy.key",
+            "authorized_keys",
+            "known_hosts",
+            "known_hosts.old",
+        ] {
+            let p = ssh_dir.join(blocked);
+            assert!(
+                matches!(
+                    resolve_target_config_path_in(&ssh_dir, Some(p.to_str().unwrap())),
+                    Err(BastionError::SafetyBlocked(_))
+                ),
+                "expected {blocked} to be blocked"
+            );
+        }
+
+        // Extensionless file containing PEM private key header MUST also be blocked by content check!
+        let stealth_key = ssh_dir.join("custom_secret");
+        fs::write(&stealth_key, generate_ed25519_pem()).unwrap();
+        assert!(matches!(
+            resolve_target_config_path_in(&ssh_dir, Some(stealth_key.to_str().unwrap())),
+            Err(BastionError::SafetyBlocked(_))
+        ));
+
+        // Symlink directory and symlink file escape MUST be blocked!
+        #[cfg(unix)]
+        {
+            let sym_dir = ssh_dir.join("escape_dir");
+            std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
+            let via_sym = sym_dir.join("new.conf");
+            assert!(matches!(
+                resolve_target_config_path_in(&ssh_dir, Some(via_sym.to_str().unwrap())),
+                Err(BastionError::SafetyBlocked(_))
+            ));
+
+            let sym_file = ssh_dir.join("sym.conf");
+            let real_outside = outside.join("target.conf");
+            fs::write(&real_outside, "").unwrap();
+            std::os::unix::fs::symlink(&real_outside, &sym_file).unwrap();
+            assert!(matches!(
+                resolve_target_config_path_in(&ssh_dir, Some(sym_file.to_str().unwrap())),
+                Err(BastionError::SafetyBlocked(_))
+            ));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,25 +1,68 @@
-use super::{ConnectHooks, ConnectRequest, HostKeyPolicy, TerminalExitEvent, TerminalOutputChunk};
+use super::tunnel::{ActiveConnGuard, CountingStream, TunnelCounters};
+use super::{
+    parse_host_port, ConnectHooks, ConnectRequest, HostKeyPolicy, TerminalExitEvent,
+    TerminalOutputChunk,
+};
 use crate::known_hosts::{
     default_known_hosts_path, fingerprint_sha256, trust_host_key_at, verify_host_key_at,
     HostKeyCheckResult,
 };
-use crate::ssh_config::parse_default_ssh_config;
+use crate::ssh_config::{is_private_key_encrypted_fast, parse_default_ssh_config};
 use crate::vault::{expand_tilde, load_vault};
 use crate::{BastionError, Result};
 use base64::Engine as _;
 use russh::client::{self, AuthResult, Config, Handle, Msg};
 use russh::keys::agent::client::AgentClient;
-use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{
+    load_public_key, load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey,
+    PublicKeyOrCertificate,
+};
 use russh::{Channel, ChannelMsg, Disconnect, MethodKind, MethodSet};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, RwLock};
 
-pub type RemoteForwardMap = Arc<RwLock<HashMap<(String, u16), (String, u16)>>>;
+const AUTH_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const AGENT_FWD_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const POST_EOF_GRACE: Duration = Duration::from_millis(500);
+const POST_EOF_EXIT_GRACE: Duration = Duration::from_millis(50);
+const SHELL_WRITE_COALESCE_MAX: usize = 32 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum RemoteShellKind {
+    Unknown = 0,
+    Posix = 1,
+    Windows = 2,
+    Unsupported = 3,
+}
+
+impl RemoteShellKind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Posix,
+            2 => Self::Windows,
+            3 => Self::Unsupported,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RemoteForwardEntry {
+    pub(crate) target_host: String,
+    pub(crate) target_port: u16,
+    pub(crate) counters: Arc<TunnelCounters>,
+    pub(crate) shutdown_rx: watch::Receiver<bool>,
+}
+
+pub(crate) type RemoteForwardMap = Arc<RwLock<HashMap<(String, u16), RemoteForwardEntry>>>;
 
 struct HostKeyDecisionSlot {
     error: Option<BastionError>,
@@ -29,10 +72,38 @@ pub struct BastionClientHandler {
     host: String,
     port: u16,
     policy: HostKeyPolicy,
+    expected_host_key_fingerprint: Option<String>,
     known_hosts_file: Option<PathBuf>,
     host_key_error: Arc<StdMutex<HostKeyDecisionSlot>>,
     remote_forwards: RemoteForwardMap,
     allow_agent_forward: bool,
+}
+
+fn lookup_remote_forward(
+    map: &HashMap<(String, u16), RemoteForwardEntry>,
+    connected_address: &str,
+    port: u16,
+) -> Option<RemoteForwardEntry> {
+    let lower = connected_address.trim().to_ascii_lowercase();
+    let candidates = [
+        connected_address,
+        lower.as_str(),
+        "127.0.0.1",
+        "localhost",
+        "::1",
+        "0.0.0.0",
+        "::",
+        "",
+    ];
+    for addr in candidates {
+        if let Some(entry) = map.get(&(addr.to_string(), port)) {
+            return Some(entry.clone());
+        }
+    }
+    // Also tolerate case differences on stored bind hosts such as "LOCALHOST".
+    map.iter()
+        .find(|((h, p), _)| *p == port && h.eq_ignore_ascii_case("localhost"))
+        .map(|(_, entry)| entry.clone())
 }
 
 impl client::Handler for BastionClientHandler {
@@ -47,13 +118,31 @@ impl client::Handler for BastionClientHandler {
             .known_hosts_file
             .clone()
             .or_else(default_known_hosts_path);
+        let host = self.host.clone();
+        let port = self.port;
 
-        let check = match kh_path.as_deref() {
-            Some(p) => verify_host_key_at(p, &self.host, self.port, &pubkey),
-            None => HostKeyCheckResult::Unknown {
+        let check_res: Result<HostKeyCheckResult> = match kh_path.clone() {
+            Some(p) => {
+                let pk = pubkey.clone();
+                let h = host.clone();
+                tokio::task::spawn_blocking(move || verify_host_key_at(&p, &h, port, &pk))
+                    .await
+                    .unwrap_or_else(|e| Err(BastionError::Ssh(format!("校验主机密钥任务异常: {e}"))))
+            }
+            None => Ok(HostKeyCheckResult::Unknown {
                 key_type: pubkey.algorithm().to_string(),
-                fingerprint: crate::known_hosts::fingerprint_sha256(&pubkey),
-            },
+                fingerprint: fingerprint_sha256(&pubkey),
+            }),
+        };
+
+        let check = match check_res {
+            Ok(c) => c,
+            Err(err) => {
+                if let Ok(mut slot) = self.host_key_error.lock() {
+                    slot.error = Some(err);
+                }
+                return Ok(false);
+            }
         };
 
         match check {
@@ -65,8 +154,8 @@ impl client::Handler for BastionClientHandler {
             } => {
                 if let Ok(mut slot) = self.host_key_error.lock() {
                     slot.error = Some(BastionError::HostKeyMismatch {
-                        host: self.host.clone(),
-                        port: self.port,
+                        host,
+                        port,
                         key_type,
                         expected_fingerprint,
                         actual_fingerprint,
@@ -78,23 +167,67 @@ impl client::Handler for BastionClientHandler {
                 key_type,
                 fingerprint,
             } => match self.policy {
-                HostKeyPolicy::AcceptOnce => Ok(true),
-                HostKeyPolicy::TrustAndSave => {
-                    if let Some(ref p) = kh_path {
-                        let _ = trust_host_key_at(p, &self.host, self.port, &pubkey);
-                    }
-                    Ok(true)
-                }
                 HostKeyPolicy::Strict => {
                     if let Ok(mut slot) = self.host_key_error.lock() {
                         slot.error = Some(BastionError::HostKeyUnknown {
-                            host: self.host.clone(),
-                            port: self.port,
+                            host,
+                            port,
                             key_type,
                             fingerprint,
                         });
                     }
                     Ok(false)
+                }
+                HostKeyPolicy::AcceptOnce | HostKeyPolicy::TrustAndSave => {
+                    if let Some(expected) = self
+                        .expected_host_key_fingerprint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if expected != fingerprint {
+                            if let Ok(mut slot) = self.host_key_error.lock() {
+                                slot.error = Some(BastionError::HostKeyMismatch {
+                                    host,
+                                    port,
+                                    key_type,
+                                    expected_fingerprint: expected.to_string(),
+                                    actual_fingerprint: fingerprint,
+                                });
+                            }
+                            return Ok(false);
+                        }
+                    }
+
+                    if self.policy == HostKeyPolicy::AcceptOnce {
+                        return Ok(true);
+                    }
+
+                    let Some(p) = kh_path else {
+                        if let Ok(mut slot) = self.host_key_error.lock() {
+                            slot.error = Some(BastionError::Ssh(
+                                "无法定位 known_hosts 路径，拒绝保存主机密钥".into(),
+                            ));
+                        }
+                        return Ok(false);
+                    };
+                    let pk = pubkey.clone();
+                    let h = host.clone();
+                    let save_res = tokio::task::spawn_blocking(move || {
+                        trust_host_key_at(&p, &h, port, &pk)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(BastionError::Ssh(format!("写入 known_hosts 任务异常: {e}"))));
+
+                    match save_res {
+                        Ok(()) => Ok(true),
+                        Err(err) => {
+                            if let Ok(mut slot) = self.host_key_error.lock() {
+                                slot.error = Some(err);
+                            }
+                            Ok(false)
+                        }
+                    }
                 }
             },
         }
@@ -111,25 +244,43 @@ impl client::Handler for BastionClientHandler {
         _session: &mut client::Session,
     ) -> std::result::Result<(), Self::Error> {
         let port_u16 = u16::try_from(connected_port).unwrap_or(0);
-        let map = self.remote_forwards.read().await;
-        let target = map
-            .get(&(connected_address.to_string(), port_u16))
-            .or_else(|| map.get(&("127.0.0.1".to_string(), port_u16)))
-            .or_else(|| map.get(&("0.0.0.0".to_string(), port_u16)))
-            .or_else(|| map.get(&("".to_string(), port_u16)))
-            .cloned();
-        drop(map);
+        let entry = {
+            let map = self.remote_forwards.read().await;
+            lookup_remote_forward(&map, connected_address, port_u16)
+        };
 
-        let Some((target_host, target_port)) = target else {
-            reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+        let Some(mut entry) = entry else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
             return Ok(());
         };
+        if *entry.shutdown_rx.borrow() {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         reply.accept().await;
 
         tokio::spawn(async move {
-            if let Ok(mut local_stream) = TcpStream::connect((target_host.as_str(), target_port)).await {
+            let _guard = ActiveConnGuard::enter(Arc::clone(&entry.counters));
+            let connect_res = tokio::select! {
+                _ = entry.shutdown_rx.changed() => return,
+                res = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    TcpStream::connect((entry.target_host.as_str(), entry.target_port)),
+                ) => res,
+            };
+            if let Ok(Ok(local_stream)) = connect_res {
+                let _ = local_stream.set_nodelay(true);
+                let mut counted_local =
+                    CountingStream::new(local_stream, Arc::clone(&entry.counters), false);
                 let mut ssh_stream = channel.into_stream();
-                let _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut local_stream).await;
+                tokio::select! {
+                    _ = entry.shutdown_rx.changed() => {}
+                    _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut counted_local) => {}
+                }
             }
         });
         Ok(())
@@ -156,28 +307,35 @@ impl client::Handler for BastionClientHandler {
                     .await;
                 return Ok(());
             };
-            let trimmed = sock_path.trim();
+            let trimmed = sock_path.trim().to_string();
             if trimmed.is_empty() {
                 reply
                     .reject(russh::ChannelOpenFailure::ConnectFailed)
                     .await;
                 return Ok(());
             }
-            match tokio::net::UnixStream::connect(trimmed).await {
-                Ok(mut agent_stream) => {
-                    reply.accept().await;
-                    tokio::spawn(async move {
+            // Spawn agent socket dial so a stalled local ssh-agent never blocks the multiplexed
+            // SSH event loop for other open channels.
+            tokio::spawn(async move {
+                match tokio::time::timeout(
+                    AGENT_FWD_CONNECT_TIMEOUT,
+                    tokio::net::UnixStream::connect(&trimmed),
+                )
+                .await
+                {
+                    Ok(Ok(mut agent_stream)) => {
+                        reply.accept().await;
                         let mut ssh_stream = channel.into_stream();
                         let _ =
                             tokio::io::copy_bidirectional(&mut ssh_stream, &mut agent_stream).await;
-                    });
+                    }
+                    _ => {
+                        reply
+                            .reject(russh::ChannelOpenFailure::ConnectFailed)
+                            .await;
+                    }
                 }
-                Err(_) => {
-                    reply
-                        .reject(russh::ChannelOpenFailure::ConnectFailed)
-                        .await;
-                }
-            }
+            });
             Ok(())
         }
 
@@ -222,13 +380,27 @@ impl SshShellSender {
 
 pub struct ConnectedSshSession {
     pub handle: Arc<Handle<BastionClientHandler>>,
-    pub remote_forwards: RemoteForwardMap,
+    pub(crate) remote_forwards: RemoteForwardMap,
     forward_agent: bool,
     _jump_guard: Option<Box<ConnectedSshSession>>,
     sftp_cache: Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
     raw_sftp_cache: Mutex<Option<Arc<russh_sftp::client::RawSftpSession>>>,
     pub(crate) prev_cpu_sample: StdMutex<Option<(u64, u64)>>,
-    pub(crate) is_windows_remote: std::sync::atomic::AtomicBool,
+    pub(crate) is_windows_remote: AtomicBool,
+    remote_shell_kind: AtomicU8,
+}
+
+impl ConnectedSshSession {
+    pub(crate) fn remote_shell_kind(&self) -> RemoteShellKind {
+        RemoteShellKind::from_u8(self.remote_shell_kind.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_remote_shell_kind(&self, kind: RemoteShellKind) {
+        self.remote_shell_kind.store(kind as u8, Ordering::Relaxed);
+        if kind == RemoteShellKind::Windows {
+            self.is_windows_remote.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// True RFC 8305 Happy-Eyeballs TCP dialer with explicit TCP_NODELAY:
@@ -269,17 +441,22 @@ pub(crate) async fn connect_tcp_fast(
     timeout_dur: Duration,
     hooks: &ConnectHooks,
 ) -> Result<TcpStream> {
-    let ordered: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+    let clean_host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| host.trim());
+    let ordered: Vec<SocketAddr> = if let Ok(ip) = clean_host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
     } else {
-        hooks.emit("resolving", Some(host.to_string()));
+        hooks.emit("resolving", Some(clean_host.to_string()));
         let addrs: Vec<SocketAddr> = tokio::time::timeout(
             timeout_dur,
-            tokio::net::lookup_host((host, port)),
+            tokio::net::lookup_host((clean_host, port)),
         )
         .await
-        .map_err(|_| BastionError::Ssh(format!("解析主机 {host} 超时")))?
-        .map_err(|e| BastionError::Ssh(format!("无法解析主机 {host}: {e}")))?
+        .map_err(|_| BastionError::Ssh(format!("解析主机 {clean_host} 超时")))?
+        .map_err(|e| BastionError::Ssh(format!("无法解析主机 {clean_host}: {e}")))?
         .collect();
 
         if addrs.is_empty() {
@@ -384,6 +561,8 @@ pub(crate) struct ResolvedJumpTarget {
     pub port: u16,
     pub username: String,
     pub identity_file: Option<String>,
+    pub identity_files: Vec<String>,
+    pub identities_only: bool,
     pub nested_proxy_jump: Option<String>,
     pub keychain_account: Option<String>,
 }
@@ -395,25 +574,31 @@ pub(crate) async fn resolve_jump_spec(spec: &str, default_user: &str) -> Resolve
         // Check Bastion vault hosts first, then ~/.ssh/config aliases
         for h in load_vault().hosts {
             if h.name.eq_ignore_ascii_case(&trimmed) {
+                let acct = crate::keychain::host_account_key(&h);
                 return ResolvedJumpTarget {
                     hostname: h.hostname,
                     port: h.port,
                     username: h.username,
                     identity_file: h.identity_file,
+                    identity_files: h.identity_files,
+                    identities_only: h.identities_only,
                     nested_proxy_jump: h.proxy_jump,
-                    keychain_account: Some(h.id),
+                    keychain_account: Some(acct),
                 };
             }
         }
         for h in parse_default_ssh_config() {
             if h.name.eq_ignore_ascii_case(&trimmed) {
+                let acct = crate::keychain::host_account_key(&h);
                 return ResolvedJumpTarget {
                     hostname: h.hostname,
                     port: h.port,
                     username: h.username,
                     identity_file: h.identity_file,
+                    identity_files: h.identity_files,
+                    identities_only: h.identities_only,
                     nested_proxy_jump: h.proxy_jump,
-                    keychain_account: Some(format!("sshcfg:{}", h.name)),
+                    keychain_account: Some(acct),
                 };
             }
         }
@@ -421,18 +606,14 @@ pub(crate) async fn resolve_jump_spec(spec: &str, default_user: &str) -> Resolve
             Some((u, r)) => (u.trim().to_string(), r.trim()),
             None => (fallback_user, trimmed.as_str()),
         };
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((h, p)) => match p.parse::<u16>() {
-                Ok(port_num) if port_num > 0 => (h.trim().to_string(), port_num),
-                _ => (rest.to_string(), 22),
-            },
-            None => (rest.to_string(), 22),
-        };
+        let (host, port) = parse_host_port(rest, 22);
         ResolvedJumpTarget {
             hostname: host,
             port,
             username: user,
             identity_file: None,
+            identity_files: Vec::new(),
+            identities_only: false,
             nested_proxy_jump: None,
             keychain_account: None,
         }
@@ -443,6 +624,8 @@ pub(crate) async fn resolve_jump_spec(spec: &str, default_user: &str) -> Resolve
         port: 22,
         username: default_user.to_string(),
         identity_file: None,
+        identity_files: Vec::new(),
+        identities_only: false,
         nested_proxy_jump: None,
         keychain_account: None,
     })
@@ -515,6 +698,31 @@ async fn load_secret_key_async(
     .map_err(|e| e.to_string())?
 }
 
+async fn read_companion_pubkey_fp(key_path: &std::path::Path) -> Option<String> {
+    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
+    tokio::task::spawn_blocking(move || {
+        if !pub_path.is_file() {
+            return None;
+        }
+        load_public_key(&pub_path)
+            .ok()
+            .map(|pk| fingerprint_sha256(&pk))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn is_key_file_encrypted(key_path: PathBuf) -> bool {
+    tokio::task::spawn_blocking(move || {
+        std::fs::read_to_string(&key_path)
+            .map(|raw| is_private_key_encrypted_fast(&raw))
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 async fn authenticate_handle(
     session: &mut Handle<BastionClientHandler>,
     req: &ConnectRequest,
@@ -527,77 +735,126 @@ async fn authenticate_handle(
     let mut tried_pubkeys: HashSet<String> = HashSet::new();
     let mut allowed_methods: Option<MethodSet> = None;
 
-    // 1. Explicit private key file first (1-RTT direct auth, no redundant unsigned probe RTT)
-    let explicit_key_path = req
-        .identity_file
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(expand_tilde);
+    // Collect all configured explicit identity files (preserving order, deduplicated).
+    let mut explicit_key_paths: Vec<PathBuf> = Vec::new();
+    if let Some(ref primary) = req.identity_file {
+        let t = primary.trim();
+        if !t.is_empty() {
+            explicit_key_paths.push(expand_tilde(t));
+        }
+    }
+    for extra in &req.identity_files {
+        let t = extra.trim();
+        if !t.is_empty() {
+            let p = expand_tilde(t);
+            if !explicit_key_paths.contains(&p) {
+                explicit_key_paths.push(p);
+            }
+        }
+    }
 
+    // Track companion `.pub` fingerprints for explicit keys so `IdentitiesOnly yes` and
+    // encrypted keys can still be signed via `ssh-agent`.
+    let mut explicit_pub_fps: HashSet<String> = HashSet::new();
+    let mut had_encrypted_explicit_without_passphrase = false;
+
+    // 1. Explicit private key files first (1-RTT direct auth, no redundant unsigned probe RTT)
     if matches!(auth_kind.as_str(), "auto" | "key") {
-        if let Some(ref key_path) = explicit_key_path {
+        for key_path in &explicit_key_paths {
+            if !method_allowed(&allowed_methods, MethodKind::PublicKey) {
+                break;
+            }
+            if let Some(fp) = read_companion_pubkey_fp(key_path).await {
+                explicit_pub_fps.insert(fp);
+            }
             if !key_path.is_file() {
                 attempts.push(format!("私钥不存在: {}", key_path.display()));
-            } else {
-                match load_secret_key_async(key_path.clone(), req.passphrase.clone()).await {
-                    Ok(key_pair) => {
-                        tried_pubkeys.insert(fingerprint_sha256(key_pair.public_key()));
-                        let hash_alg = if key_pair.algorithm().is_rsa() {
-                            resolve_rsa_hash(session, &mut rsa_hash_cache).await
-                        } else {
-                            None
-                        };
-                        let key_arc = Arc::new(key_pair);
-                        let direct_res = session
-                            .authenticate_publickey_direct(
-                                req.username.clone(),
-                                PrivateKeyWithHashAlg::new(Arc::clone(&key_arc), hash_alg),
+                continue;
+            }
+            if req.passphrase.is_none() && is_key_file_encrypted(key_path.clone()).await {
+                had_encrypted_explicit_without_passphrase = true;
+                continue;
+            }
+            match load_secret_key_async(key_path.clone(), req.passphrase.clone()).await {
+                Ok(key_pair) => {
+                    let fp = fingerprint_sha256(key_pair.public_key());
+                    explicit_pub_fps.insert(fp.clone());
+                    if !tried_pubkeys.insert(fp) {
+                        continue;
+                    }
+                    let hash_alg = if key_pair.algorithm().is_rsa() {
+                        resolve_rsa_hash(session, &mut rsa_hash_cache).await
+                    } else {
+                        None
+                    };
+                    let key_arc = Arc::new(key_pair);
+                    let direct_res = tokio::time::timeout(
+                        AUTH_RPC_TIMEOUT,
+                        session.authenticate_publickey_direct(
+                            req.username.clone(),
+                            PrivateKeyWithHashAlg::new(Arc::clone(&key_arc), hash_alg),
+                        ),
+                    )
+                    .await;
+                    match direct_res {
+                        Ok(Ok(AuthResult::Success)) => return Ok(()),
+                        Ok(Ok(res)) => {
+                            record_auth_failure(res, &mut allowed_methods);
+                            attempts.push(format!("私钥被拒绝: {}", key_path.display()));
+                        }
+                        Ok(Err(_)) => {
+                            // Fallback to 2-step probe+sign for strict legacy servers
+                            match tokio::time::timeout(
+                                AUTH_RPC_TIMEOUT,
+                                session.authenticate_publickey(
+                                    req.username.clone(),
+                                    PrivateKeyWithHashAlg::new(key_arc, hash_alg),
+                                ),
                             )
-                            .await;
-                        match direct_res {
-                            Ok(AuthResult::Success) => return Ok(()),
-                            Ok(res) => {
-                                record_auth_failure(res, &mut allowed_methods);
-                                attempts.push(format!("私钥被拒绝: {}", key_path.display()));
-                            }
-                            Err(_) => {
-                                // Fallback to 2-step probe+sign for strict legacy servers
-                                match session
-                                    .authenticate_publickey(
-                                        req.username.clone(),
-                                        PrivateKeyWithHashAlg::new(key_arc, hash_alg),
-                                    )
-                                    .await
-                                {
-                                    Ok(AuthResult::Success) => return Ok(()),
-                                    Ok(res) => {
-                                        record_auth_failure(res, &mut allowed_methods);
-                                        attempts.push(format!("私钥被拒绝: {}", key_path.display()));
-                                    }
-                                    Err(e) => attempts.push(format!("私钥认证异常: {e}")),
+                            .await
+                            {
+                                Ok(Ok(AuthResult::Success)) => return Ok(()),
+                                Ok(Ok(res)) => {
+                                    record_auth_failure(res, &mut allowed_methods);
+                                    attempts.push(format!("私钥被拒绝: {}", key_path.display()));
                                 }
+                                Ok(Err(e)) => attempts.push(format!("私钥认证异常: {e}")),
+                                Err(_) => attempts.push("私钥认证超时".into()),
                             }
                         }
+                        Err(_) => attempts.push("私钥认证超时".into()),
                     }
-                    Err(e) => {
-                        attempts.push(format!(
-                            "无法解密私钥 {}: {e}",
-                            key_path.file_name().and_then(|n| n.to_str()).unwrap_or("key")
-                        ));
-                    }
+                }
+                Err(e) => {
+                    attempts.push(format!(
+                        "无法解密私钥 {}: {e}",
+                        key_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("key")
+                    ));
                 }
             }
         }
     }
 
-    // 2. SSH Agent (when auth_kind is "agent" or "auto" and server still allows publickey)
-    if matches!(auth_kind.as_str(), "auto" | "agent")
+    // 2. SSH Agent (when auth_kind is "agent"/"auto", or when an explicit IdentityFile is
+    //    encrypted and may be unlocked in ssh-agent; honors `IdentitiesOnly yes`).
+    let allow_agent_for_encrypted_key = auth_kind == "key"
+        && had_encrypted_explicit_without_passphrase
+        && !explicit_pub_fps.is_empty();
+    if (matches!(auth_kind.as_str(), "auto" | "agent") || allow_agent_for_encrypted_key)
         && method_allowed(&allowed_methods, MethodKind::PublicKey)
     {
         #[cfg(unix)]
-        if let Ok(mut agent) = AgentClient::connect_env().await {
-            if let Ok(identities) = agent.request_identities().await {
+        if let Ok(Ok(mut agent)) =
+            tokio::time::timeout(AGENT_CONNECT_TIMEOUT, AgentClient::connect_env()).await
+        {
+            if let Ok(Ok(identities)) =
+                tokio::time::timeout(AGENT_CONNECT_TIMEOUT, agent.request_identities()).await
+            {
+                let restrict_to_explicit =
+                    (req.identities_only || allow_agent_for_encrypted_key) && !explicit_pub_fps.is_empty();
                 let mut tried_any_agent_key = false;
                 for ident in identities {
                     if !method_allowed(&allowed_methods, MethodKind::PublicKey) {
@@ -605,6 +862,9 @@ async fn authenticate_handle(
                     }
                     let pubkey = ident.public_key().into_owned();
                     let fp = fingerprint_sha256(&pubkey);
+                    if restrict_to_explicit && !explicit_pub_fps.contains(&fp) {
+                        continue;
+                    }
                     if !tried_pubkeys.insert(fp) {
                         continue;
                     }
@@ -614,14 +874,25 @@ async fn authenticate_handle(
                     } else {
                         None
                     };
-                    match session
-                        .authenticate_publickey_with(req.username.clone(), pubkey, alg, &mut agent)
-                        .await
+                    match tokio::time::timeout(
+                        AUTH_RPC_TIMEOUT,
+                        session.authenticate_publickey_with(
+                            req.username.clone(),
+                            pubkey,
+                            alg,
+                            &mut agent,
+                        ),
+                    )
+                    .await
                     {
-                        Ok(AuthResult::Success) => return Ok(()),
-                        Ok(res) => record_auth_failure(res, &mut allowed_methods),
-                        Err(e) => {
+                        Ok(Ok(AuthResult::Success)) => return Ok(()),
+                        Ok(Ok(res)) => record_auth_failure(res, &mut allowed_methods),
+                        Ok(Err(e)) => {
                             attempts.push(format!("ssh-agent: {e}"));
+                            break;
+                        }
+                        Err(_) => {
+                            attempts.push("ssh-agent 签名超时".into());
                             break;
                         }
                     }
@@ -633,9 +904,15 @@ async fn authenticate_handle(
         }
     }
 
-    // 3. Standard ~/.ssh default private key files (deduplicated against ssh-agent keys)
+    if had_encrypted_explicit_without_passphrase && attempts.is_empty() {
+        attempts.push("已配置加密私钥但未提供口令，且 ssh-agent 未解锁匹配密钥".into());
+    }
+
+    // 3. Standard ~/.ssh default private key files (deduplicated against ssh-agent keys via `.pub`
+    //    and skipping encrypted keys when no passphrase is provided to avoid wasted KDF work)
     if matches!(auth_kind.as_str(), "auto" | "key")
-        && explicit_key_path.is_none()
+        && explicit_key_paths.is_empty()
+        && !req.identities_only
         && method_allowed(&allowed_methods, MethodKind::PublicKey)
     {
         let mut candidate_keys: Vec<PathBuf> = Vec::new();
@@ -652,6 +929,14 @@ async fn authenticate_handle(
             if !method_allowed(&allowed_methods, MethodKind::PublicKey) {
                 break;
             }
+            if let Some(pub_fp) = read_companion_pubkey_fp(&key_path).await {
+                if tried_pubkeys.contains(&pub_fp) {
+                    continue;
+                }
+            }
+            if req.passphrase.is_none() && is_key_file_encrypted(key_path.clone()).await {
+                continue;
+            }
             match load_secret_key_async(key_path.clone(), req.passphrase.clone()).await {
                 Ok(key_pair) => {
                     let fp = fingerprint_sha256(key_pair.public_key());
@@ -663,25 +948,31 @@ async fn authenticate_handle(
                     } else {
                         None
                     };
-                    match session
-                        .authenticate_publickey(
+                    match tokio::time::timeout(
+                        AUTH_RPC_TIMEOUT,
+                        session.authenticate_publickey(
                             req.username.clone(),
                             PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash_alg),
-                        )
-                        .await
+                        ),
+                    )
+                    .await
                     {
-                        Ok(AuthResult::Success) => return Ok(()),
-                        Ok(res) => {
+                        Ok(Ok(AuthResult::Success)) => return Ok(()),
+                        Ok(Ok(res)) => {
                             record_auth_failure(res, &mut allowed_methods);
                             attempts.push(format!("私钥被拒绝: {}", key_path.display()));
                         }
-                        Err(e) => attempts.push(format!("私钥认证异常: {e}")),
+                        Ok(Err(e)) => attempts.push(format!("私钥认证异常: {e}")),
+                        Err(_) => attempts.push("私钥认证超时".into()),
                     }
                 }
                 Err(e) => {
                     attempts.push(format!(
                         "无法解密私钥 {}: {e}",
-                        key_path.file_name().and_then(|n| n.to_str()).unwrap_or("key")
+                        key_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("key")
                     ));
                 }
             }
@@ -706,51 +997,58 @@ async fn authenticate_handle(
 
         if let Some(pwd) = resolved_pwd {
             if method_allowed(&allowed_methods, MethodKind::Password) {
-                match session
-                    .authenticate_password(req.username.clone(), pwd.clone())
-                    .await
+                match tokio::time::timeout(
+                    AUTH_RPC_TIMEOUT,
+                    session.authenticate_password(req.username.clone(), pwd.clone()),
+                )
+                .await
                 {
-                    Ok(AuthResult::Success) => return Ok(()),
-                    Ok(res) => {
+                    Ok(Ok(AuthResult::Success)) => return Ok(()),
+                    Ok(Ok(res)) => {
                         record_auth_failure(res, &mut allowed_methods);
                         attempts.push("密码认证被拒绝".into());
                     }
-                    Err(e) => attempts.push(format!("密码认证异常: {e}")),
+                    Ok(Err(e)) => attempts.push(format!("密码认证异常: {e}")),
+                    Err(_) => attempts.push("密码认证超时".into()),
                 }
             }
 
             if method_allowed(&allowed_methods, MethodKind::KeyboardInteractive) {
-                let mut kb_res = session
-                    .authenticate_keyboard_interactive_start(req.username.clone(), None)
-                    .await;
+                let mut kb_res = tokio::time::timeout(
+                    AUTH_RPC_TIMEOUT,
+                    session.authenticate_keyboard_interactive_start(req.username.clone(), None),
+                )
+                .await;
                 for _round in 0..4 {
                     match kb_res {
-                        Ok(russh::client::KeyboardInteractiveAuthResponse::Success) => {
+                        Ok(Ok(russh::client::KeyboardInteractiveAuthResponse::Success)) => {
                             return Ok(());
                         }
-                        Ok(russh::client::KeyboardInteractiveAuthResponse::InfoRequest {
+                        Ok(Ok(russh::client::KeyboardInteractiveAuthResponse::InfoRequest {
                             prompts,
                             ..
-                        }) => {
+                        })) => {
                             let responses = if prompts.is_empty() {
                                 Vec::new()
                             } else {
                                 vec![pwd.clone(); prompts.len()]
                             };
-                            kb_res = session
-                                .authenticate_keyboard_interactive_respond(responses)
-                                .await;
+                            kb_res = tokio::time::timeout(
+                                AUTH_RPC_TIMEOUT,
+                                session.authenticate_keyboard_interactive_respond(responses),
+                            )
+                            .await;
                         }
-                        Ok(russh::client::KeyboardInteractiveAuthResponse::Failure {
+                        Ok(Ok(russh::client::KeyboardInteractiveAuthResponse::Failure {
                             remaining_methods,
                             ..
-                        }) => {
+                        })) => {
                             if !remaining_methods.is_empty() {
                                 allowed_methods = Some(remaining_methods);
                             }
                             break;
                         }
-                        Err(_) => break,
+                        Ok(Err(_)) | Err(_) => break,
                     }
                 }
             }
@@ -759,7 +1057,12 @@ async fn authenticate_handle(
 
     // 5. Try `none` auth only if the server hasn't already ruled it out
     if method_allowed(&allowed_methods, MethodKind::None) {
-        if let Ok(res) = session.authenticate_none(req.username.clone()).await {
+        if let Ok(Ok(res)) = tokio::time::timeout(
+            AUTH_RPC_TIMEOUT,
+            session.authenticate_none(req.username.clone()),
+        )
+        .await
+        {
             if res.success() {
                 return Ok(());
             }
@@ -801,6 +1104,36 @@ const STANDARD_PTY_MODES: &[(russh::Pty, u32)] = &[
     (russh::Pty::TTY_OP_ISPEED, 38_400),
     (russh::Pty::TTY_OP_OSPEED, 38_400),
 ];
+
+fn resolve_hop_host_key_policy(
+    req: &ConnectRequest,
+    hop_host: &str,
+    hop_port: u16,
+    is_jump_hop: bool,
+) -> (HostKeyPolicy, Option<String>) {
+    if req.host_key_policy == HostKeyPolicy::Strict {
+        return (HostKeyPolicy::Strict, None);
+    }
+    if let Some(target_host) = req
+        .expected_host_key_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let host_matches = target_host.eq_ignore_ascii_case(hop_host);
+        let port_matches = req.expected_host_key_port.is_none_or(|p| p == hop_port);
+        if host_matches && port_matches {
+            return (req.host_key_policy, req.expected_host_key_fingerprint.clone());
+        }
+        return (HostKeyPolicy::Strict, None);
+    }
+    // Without an explicit jump-hop host binding, NEVER inherit blanket `TrustAndSave` /
+    // `AcceptOnce` into intermediate ProxyJump hops.
+    if is_jump_hop {
+        return (HostKeyPolicy::Strict, None);
+    }
+    (req.host_key_policy, req.expected_host_key_fingerprint.clone())
+}
 
 impl ConnectedSshSession {
     pub fn connect(
@@ -850,12 +1183,15 @@ impl ConnectedSshSession {
                 ..Default::default()
             });
 
+            let (effective_policy, effective_expected_fp) =
+                resolve_hop_host_key_policy(req, host, port, depth > 0);
             let host_key_error = Arc::new(StdMutex::new(HostKeyDecisionSlot { error: None }));
             let remote_forwards: RemoteForwardMap = Arc::new(RwLock::new(HashMap::new()));
             let handler = BastionClientHandler {
                 host: host.to_string(),
                 port,
-                policy: req.host_key_policy,
+                policy: effective_policy,
+                expected_host_key_fingerprint: effective_expected_fp,
                 known_hosts_file: req.known_hosts_path.clone(),
                 host_key_error: Arc::clone(&host_key_error),
                 remote_forwards: Arc::clone(&remote_forwards),
@@ -889,19 +1225,43 @@ impl ConnectedSshSession {
                 hooks.emit("proxy_jump", Some(immediate_hop.to_string()));
                 let resolved = resolve_jump_spec(immediate_hop, &req.username).await;
                 let effective_jump = remaining_jumps.or(resolved.nested_proxy_jump);
+                let has_explicit_jump_target = req
+                    .expected_host_key_host
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
                 let jump_req = ConnectRequest {
                     hostname: resolved.hostname,
                     port: resolved.port,
                     username: resolved.username,
-                    auth_kind: if resolved.identity_file.is_some() {
-                        "key".into()
-                    } else {
-                        "auto".into()
-                    },
+                    // Use "auto" so jump hosts with IdentityFile can still use ssh-agent / Keychain.
+                    auth_kind: "auto".into(),
                     identity_file: resolved.identity_file,
+                    identity_files: resolved.identity_files,
+                    identities_only: resolved.identities_only,
                     proxy_jump: effective_jump,
                     keepalive_secs: keepalive,
-                    host_key_policy: req.host_key_policy,
+                    // Keep jump hops Strict unless the caller explicitly bound a jump host target.
+                    host_key_policy: if has_explicit_jump_target {
+                        req.host_key_policy
+                    } else {
+                        HostKeyPolicy::Strict
+                    },
+                    expected_host_key_fingerprint: if has_explicit_jump_target {
+                        req.expected_host_key_fingerprint.clone()
+                    } else {
+                        None
+                    },
+                    expected_host_key_host: if has_explicit_jump_target {
+                        req.expected_host_key_host.clone()
+                    } else {
+                        None
+                    },
+                    expected_host_key_port: if has_explicit_jump_target {
+                        req.expected_host_key_port
+                    } else {
+                        None
+                    },
                     known_hosts_path: req.known_hosts_path.clone(),
                     ..Default::default()
                 };
@@ -909,22 +1269,37 @@ impl ConnectedSshSession {
                 jump_hooks.resolve_password = lazy_keychain_resolver(resolved.keychain_account);
                 let jump = Self::connect_inner(&jump_req, depth + 1, visited, &jump_hooks).await?;
                 hooks.emit("tcp_connecting", Some(format!("{host}:{port}")));
-                let tcpip_ch = tokio::time::timeout(
+                let tcpip_ch = match tokio::time::timeout(
                     Duration::from_secs(15),
                     jump.handle
                         .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0),
                 )
                 .await
-                .map_err(|_| BastionError::Ssh("跳板机建立转发通道超时".into()))?
-                .map_err(|e| BastionError::Ssh(format!("通过跳板机转发失败: {e}")))?;
+                {
+                    Ok(Ok(ch)) => ch,
+                    Ok(Err(e)) => {
+                        let _ = jump.disconnect().await;
+                        return Err(BastionError::Ssh(format!("通过跳板机转发失败: {e}")));
+                    }
+                    Err(_) => {
+                        let _ = jump.disconnect().await;
+                        return Err(BastionError::Ssh("跳板机建立转发通道超时".into()));
+                    }
+                };
 
                 hooks.emit("handshake", Some(format!("{host}:{port}")));
-                let res = tokio::time::timeout(
+                let res = match tokio::time::timeout(
                     Duration::from_secs(15),
                     client::connect_stream(cfg, tcpip_ch.into_stream(), handler),
                 )
                 .await
-                .map_err(|_| BastionError::Ssh("连接目标主机超时".into()))?;
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let _ = jump.disconnect().await;
+                        return Err(BastionError::Ssh("连接目标主机超时".into()));
+                    }
+                };
                 (res, Some(Box::new(jump)))
             } else {
                 let tcp = connect_tcp_fast(host, port, Duration::from_secs(12), hooks).await?;
@@ -941,6 +1316,9 @@ impl ConnectedSshSession {
             let mut handle = match connect_res {
                 Ok(h) => h,
                 Err(e) => {
+                    if let Some(jump) = jump_guard {
+                        let _ = jump.disconnect().await;
+                    }
                     if let Ok(mut slot) = host_key_error.lock() {
                         if let Some(hk_err) = slot.error.take() {
                             return Err(hk_err);
@@ -950,7 +1328,17 @@ impl ConnectedSshSession {
                 }
             };
 
-            authenticate_handle(&mut handle, req, hooks).await?;
+            if let Err(auth_err) = authenticate_handle(&mut handle, req, hooks).await {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    handle.disconnect(Disconnect::ByApplication, "auth failed", "en"),
+                )
+                .await;
+                if let Some(jump) = jump_guard {
+                    let _ = jump.disconnect().await;
+                }
+                return Err(auth_err);
+            }
 
             Ok(Self {
                 handle: Arc::new(handle),
@@ -960,7 +1348,8 @@ impl ConnectedSshSession {
                 sftp_cache: Mutex::new(None),
                 raw_sftp_cache: Mutex::new(None),
                 prev_cpu_sample: StdMutex::new(None),
-                is_windows_remote: std::sync::atomic::AtomicBool::new(false),
+                is_windows_remote: AtomicBool::new(false),
+                remote_shell_kind: AtomicU8::new(RemoteShellKind::Unknown as u8),
             })
         })
     }
@@ -982,21 +1371,24 @@ impl ConnectedSshSession {
         .map_err(|_| BastionError::Ssh("打开 SSH 会话通道超时".into()))?
         .map_err(|e| BastionError::Ssh(format!("打开 SSH 会话通道失败: {e}")))?;
         // Pipeline pty-req (want_reply=false) and agent-forward with shell request to shave a full RTT
-        channel
-            .request_pty(false, "xterm-256color", cols, rows, 0, 0, STANDARD_PTY_MODES)
-            .await
-            .map_err(|e| BastionError::Ssh(format!("请求 PTY 失败: {e}")))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            channel.request_pty(false, "xterm-256color", cols, rows, 0, 0, STANDARD_PTY_MODES),
+        )
+        .await
+        .map_err(|_| BastionError::Ssh("请求 PTY 超时".into()))?
+        .map_err(|e| BastionError::Ssh(format!("请求 PTY 失败: {e}")))?;
         #[cfg(unix)]
         if self.forward_agent
             && std::env::var("SSH_AUTH_SOCK")
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
         {
-            let _ = channel.agent_forward(false).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), channel.agent_forward(false)).await;
         }
-        channel
-            .request_shell(true)
+        tokio::time::timeout(Duration::from_secs(10), channel.request_shell(true))
             .await
+            .map_err(|_| BastionError::Ssh("启动远端 Shell 超时".into()))?
             .map_err(|e| BastionError::Ssh(format!("启动远端 Shell 失败: {e}")))?;
 
         if let Some(cmd) = startup_command
@@ -1012,25 +1404,28 @@ impl ConnectedSshSession {
 
         tokio::spawn(async move {
             let mut reason = "连接已关闭".to_string();
+            let mut eof_deadline: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
                     biased;
                     maybe_cmd = cmd_rx.recv() => {
                         match maybe_cmd {
                             Some(ShellCommand::Write(mut bytes)) => {
-                                // Drain any already-queued keystrokes/backspace repeats into one SSH packet
+                                // Drain queued keystrokes into a bounded batch (<= 32KB) so
+                                // pastes cannot starve incoming channel reads under biased select.
                                 let mut pending_resize: Option<(u32, u32)> = None;
                                 let mut should_close = false;
-                                while let Ok(next_cmd) = cmd_rx.try_recv() {
-                                    match next_cmd {
-                                        ShellCommand::Write(more) => bytes.extend_from_slice(&more),
-                                        ShellCommand::Resize { cols, rows } => {
+                                while bytes.len() < SHELL_WRITE_COALESCE_MAX {
+                                    match cmd_rx.try_recv() {
+                                        Ok(ShellCommand::Write(more)) => bytes.extend_from_slice(&more),
+                                        Ok(ShellCommand::Resize { cols, rows }) => {
                                             pending_resize = Some((cols, rows));
                                         }
-                                        ShellCommand::Close => {
+                                        Ok(ShellCommand::Close) => {
                                             should_close = true;
                                             break;
                                         }
+                                        Err(_) => break,
                                     }
                                 }
                                 if channel.data(bytes.as_slice()).await.is_err() {
@@ -1058,6 +1453,14 @@ impl ConnectedSshSession {
                             }
                         }
                     }
+                    _ = async {
+                        if let Some(deadline) = eof_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if eof_deadline.is_some() => {
+                        let _ = channel.close().await;
+                        break;
+                    }
                     maybe_msg = channel.wait() => {
                         match maybe_msg {
                             Some(ChannelMsg::Data { data }) => {
@@ -1076,8 +1479,22 @@ impl ConnectedSshSession {
                             }
                             Some(ChannelMsg::ExitStatus { exit_status }) => {
                                 reason = format!("远端 Shell 退出 (code {exit_status})");
+                                if eof_deadline.is_some() {
+                                    eof_deadline = Some(tokio::time::Instant::now() + POST_EOF_EXIT_GRACE);
+                                }
                             }
-                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                            Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                                reason = format!("远端 Shell 收到信号 ({signal_name:?})");
+                                if eof_deadline.is_some() {
+                                    eof_deadline = Some(tokio::time::Instant::now() + POST_EOF_EXIT_GRACE);
+                                }
+                            }
+                            // Per RFC 4254 §6.10, OpenSSH normally sends EOF before exit-status and
+                            // close; keep draining briefly so ExitStatus & trailing stderr are captured.
+                            Some(ChannelMsg::Eof) => {
+                                eof_deadline.get_or_insert_with(|| tokio::time::Instant::now() + POST_EOF_GRACE);
+                            }
+                            Some(ChannelMsg::Close) | None => {
                                 break;
                             }
                             _ => {}
@@ -1104,24 +1521,31 @@ impl ConnectedSshSession {
         timeout_secs: u64,
     ) -> Result<(u32, String, String, u64)> {
         let dur = Duration::from_secs(timeout_secs.max(1));
+        let deadline = tokio::time::Instant::now() + dur;
         let open_started = std::time::Instant::now();
-        let mut channel = tokio::time::timeout(dur, self.handle.channel_open_session())
+        let mut channel = tokio::time::timeout_at(deadline, self.handle.channel_open_session())
             .await
             .map_err(|_| BastionError::Ssh("打开 exec 通道超时".into()))?
             .map_err(|e| BastionError::Ssh(format!("打开 exec 通道失败: {e}")))?;
         let rtt_ms = open_started.elapsed().as_millis() as u64;
-        channel
-            .exec(true, command)
+        tokio::time::timeout_at(deadline, channel.exec(true, command))
             .await
+            .map_err(|_| BastionError::Ssh("发送 exec 请求超时".into()))?
             .map_err(|e| BastionError::Ssh(format!("执行命令失败: {e}")))?;
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut code = 0u32;
+        let mut got_exit_status = false;
+        let mut eof_deadline: Option<tokio::time::Instant> = None;
 
-        let res = tokio::time::timeout(dur, async {
-            while let Some(msg) = channel.wait().await {
-                match msg {
+        let timed_out = loop {
+            let step_deadline = match eof_deadline {
+                Some(ed) => ed.min(deadline),
+                None => deadline,
+            };
+            match tokio::time::timeout_at(step_deadline, channel.wait()).await {
+                Ok(Some(msg)) => match msg {
                     ChannelMsg::Data { data } => {
                         if stdout.len() < 2 * 1024 * 1024 {
                             stdout.extend_from_slice(data.as_ref());
@@ -1134,16 +1558,48 @@ impl ConnectedSshSession {
                     }
                     ChannelMsg::ExitStatus { exit_status } => {
                         code = exit_status;
+                        got_exit_status = true;
+                        if eof_deadline.is_some() {
+                            eof_deadline = Some(tokio::time::Instant::now() + POST_EOF_EXIT_GRACE);
+                        }
                     }
-                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    ChannelMsg::ExitSignal { .. } => {
+                        if !got_exit_status {
+                            code = 128;
+                            got_exit_status = true;
+                        }
+                        if eof_deadline.is_some() {
+                            eof_deadline = Some(tokio::time::Instant::now() + POST_EOF_EXIT_GRACE);
+                        }
+                    }
+                    // Continue reading after EOF so RFC 4254 §6.10 post-EOF ExitStatus is captured.
+                    ChannelMsg::Eof => {
+                        let grace = if got_exit_status {
+                            POST_EOF_EXIT_GRACE
+                        } else {
+                            POST_EOF_GRACE
+                        };
+                        eof_deadline.get_or_insert_with(|| tokio::time::Instant::now() + grace);
+                    }
+                    ChannelMsg::Close => break false,
                     _ => {}
+                },
+                Ok(None) => break false,
+                Err(_) => {
+                    // If we already received EOF and only hit the post-EOF grace timeout, return
+                    // the captured output/status cleanly rather than failing with timeout error.
+                    if eof_deadline.is_some() && tokio::time::Instant::now() < deadline {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), channel.close())
+                            .await;
+                        break false;
+                    }
+                    break true;
                 }
             }
-        })
-        .await;
+        };
 
-        if res.is_err() {
-            let _ = channel.close().await;
+        if timed_out {
+            let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
             return Err(BastionError::Ssh("远端命令执行超时".into()));
         }
 
@@ -1172,10 +1628,13 @@ impl ConnectedSshSession {
         .await
         .map_err(|_| BastionError::Sftp("打开 SFTP 通道超时".into()))?
         .map_err(|e| BastionError::Sftp(format!("打开 SFTP 通道失败: {e}")))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| BastionError::Sftp(format!("请求 SFTP 子系统失败: {e}")))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            channel.request_subsystem(true, "sftp"),
+        )
+        .await
+        .map_err(|_| BastionError::Sftp("请求 SFTP 子系统超时".into()))?
+        .map_err(|e| BastionError::Sftp(format!("请求 SFTP 子系统失败: {e}")))?;
         let sftp = tokio::time::timeout(
             Duration::from_secs(10),
             russh_sftp::client::SftpSession::new(channel.into_stream()),
@@ -1200,10 +1659,13 @@ impl ConnectedSshSession {
         .await
         .map_err(|_| BastionError::Sftp("打开 SFTP 通道超时".into()))?
         .map_err(|e| BastionError::Sftp(format!("打开 SFTP 通道失败: {e}")))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| BastionError::Sftp(format!("请求 SFTP 子系统失败: {e}")))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            channel.request_subsystem(true, "sftp"),
+        )
+        .await
+        .map_err(|_| BastionError::Sftp("请求 SFTP 子系统超时".into()))?
+        .map_err(|e| BastionError::Sftp(format!("请求 SFTP 子系统失败: {e}")))?;
         let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
         raw.set_timeout(20);
         tokio::time::timeout(Duration::from_secs(10), raw.init())
@@ -1216,13 +1678,25 @@ impl ConnectedSshSession {
     }
 
     pub async fn disconnect(&self) -> Result<()> {
-        *self.sftp_cache.lock().await = None;
-        *self.raw_sftp_cache.lock().await = None;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.handle.disconnect(Disconnect::ByApplication, "bye", "en"),
-        )
-        .await;
+        let mut current: Option<&ConnectedSshSession> = Some(self);
+        while let Some(sess) = current {
+            if let Ok(mut guard) =
+                tokio::time::timeout(Duration::from_millis(200), sess.sftp_cache.lock()).await
+            {
+                *guard = None;
+            }
+            if let Ok(mut guard) =
+                tokio::time::timeout(Duration::from_millis(200), sess.raw_sftp_cache.lock()).await
+            {
+                *guard = None;
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                sess.handle.disconnect(Disconnect::ByApplication, "bye", "en"),
+            )
+            .await;
+            current = sess._jump_guard.as_deref();
+        }
         Ok(())
     }
 }

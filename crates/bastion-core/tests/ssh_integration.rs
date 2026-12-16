@@ -1028,3 +1028,335 @@ async fn sftp_large_directory_bounded_listing_search_and_direct_stat() {
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn exec_captures_post_eof_exit_status_and_registry_auto_cleans_exited_sessions() {
+    let tmp = make_temp_dir("eof-exit-cleanup");
+    let known_hosts = tmp.join("known_hosts");
+
+    let srv = start_test_server(
+        "127.0.0.1:0",
+        TestServerConfig {
+            username: "alice".into(),
+            password: Some("pw123".into()),
+            authorized_keys: vec![],
+            sftp_root: tmp.join("sftp"),
+            host_key: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. Corrupt known_hosts entry for this host:port must fail closed even with TrustAndSave!
+    let corrupt_kh = tmp.join("corrupt_known_hosts");
+    std::fs::write(
+        &corrupt_kh,
+        format!("[127.0.0.1]:{} ssh-ed25519 !!!CORRUPT!!!\n", srv.addr.port()),
+    )
+    .unwrap();
+    let corrupt_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: srv.addr.port(),
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: Some("pw123".into()),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        known_hosts_path: Some(corrupt_kh),
+        ..Default::default()
+    };
+    let corrupt_err = match ConnectedSshSession::connect(&corrupt_req).await {
+        Ok(_) => panic!("corrupt known_hosts MUST fail closed even with TrustAndSave"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(corrupt_err, BastionError::Ssh(_)),
+        "expected fail-closed Ssh error, got {corrupt_err:?}"
+    );
+
+    // 2. Wrong expected_host_key_fingerprint triggers HostKeyMismatch (blocks TOCTOU MITM swap)
+    let bad_fp_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: srv.addr.port(),
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: Some("pw123".into()),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        expected_host_key_fingerprint: Some("SHA256:definitely-not-the-real-key".into()),
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let bad_fp_err = match ConnectedSshSession::connect(&bad_fp_req).await {
+        Ok(_) => panic!("mismatched expected_host_key_fingerprint MUST fail"),
+        Err(e) => e,
+    };
+    assert!(matches!(bad_fp_err, BastionError::HostKeyMismatch { .. }));
+
+    // 3. Matching expected_host_key_fingerprint succeeds and saves to known_hosts
+    let pinned_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: srv.addr.port(),
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: Some("pw123".into()),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        expected_host_key_fingerprint: Some(srv.host_fingerprint.clone()),
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let session = Arc::new(ConnectedSshSession::connect(&pinned_req).await.unwrap());
+
+    // 4. Test server emits EOF BEFORE ExitStatus (RFC 4254 §6.10): exec_command MUST capture non-zero exit codes!
+    let (code_false, _, _) = session.exec_command("false", 5).await.unwrap();
+    assert_eq!(code_false, 1, "exec_command must capture exit status 1 after EOF");
+    let (code_42, _, _) = session.exec_command("exit-code 42", 5).await.unwrap();
+    assert_eq!(code_42, 42, "exec_command must capture exit status 42 after EOF");
+
+    // 5. Concurrent TunnelManager::start_tunnel with identical spec ID allows only 1 winner,
+    //    and live byte counters update while the TCP connection is STILL open.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = echo_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let tunnels = Arc::new(TunnelManager::new());
+    let spec = TunnelSpec {
+        id: "dup-tun-id".into(),
+        name: "Live Counter Tunnel".into(),
+        host_id: "h".into(),
+        kind: "local".into(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        target_host: "127.0.0.1".into(),
+        target_port: echo_port,
+        auto_start: false,
+    };
+    let (r1, r2) = tokio::join!(
+        tunnels.start_tunnel("s1".into(), Arc::clone(&session), spec.clone()),
+        tunnels.start_tunnel("s1".into(), Arc::clone(&session), spec),
+    );
+    let active = match (r1, r2) {
+        (Ok(a), Err(_)) | (Err(_), Ok(a)) => a,
+        other => panic!("expected exactly 1 winner for duplicate tunnel ID, got {other:?}"),
+    };
+
+    let mut live_sock = TcpStream::connect(("127.0.0.1", active.bind_port))
+        .await
+        .unwrap();
+    live_sock.write_all(b"live-bytes-12345").await.unwrap();
+    let mut back = [0u8; 16];
+    live_sock.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"live-bytes-12345");
+    // Check live counters WHILE `live_sock` is still open!
+    let stats = tunnels.list_active().await;
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].active_connections, 1);
+    assert!(stats[0].bytes_up >= 16, "bytes_up should update live, got {}", stats[0].bytes_up);
+    assert!(
+        stats[0].bytes_down >= 16,
+        "bytes_down should update live, got {}",
+        stats[0].bytes_down
+    );
+    drop(live_sock);
+    tunnels.stop_all().await;
+    session.disconnect().await.unwrap();
+
+    // 6. SshSessionRegistry auto-removes exited shell sessions and stops their tunnels
+    let registry = SshSessionRegistry::new();
+    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+    let reg_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: srv.addr.port(),
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: Some("pw123".into()),
+        host_key_policy: HostKeyPolicy::Strict,
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let summary = registry
+        .connect_with_shell(reg_req, out_tx, exit_tx)
+        .await
+        .unwrap();
+    let managed = registry.get(&summary.session_id).await.unwrap();
+    registry
+        .tunnels
+        .start_tunnel(
+            summary.session_id.clone(),
+            Arc::clone(&managed.session),
+            TunnelSpec {
+                id: "auto-clean-tun".into(),
+                name: "Auto Clean".into(),
+                host_id: "h".into(),
+                kind: "local".into(),
+                bind_host: "127.0.0.1".into(),
+                bind_port: 0,
+                target_host: "127.0.0.1".into(),
+                target_port: echo_port,
+                auto_start: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(registry.list().await.len(), 1);
+    assert_eq!(registry.tunnels.list_active().await.len(), 1);
+
+    registry.write(&summary.session_id, b"exit\r").await.unwrap();
+    let exit_evt = tokio::time::timeout(Duration::from_secs(3), exit_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        exit_evt.reason.contains("code 0"),
+        "expected post-EOF exit code 0 in reason, got {:?}",
+        exit_evt.reason
+    );
+    assert!(
+        registry.list().await.is_empty(),
+        "exited session must be auto-removed from SshSessionRegistry"
+    );
+    assert!(
+        registry.tunnels.list_active().await.is_empty(),
+        "tunnels for exited session must be auto-stopped"
+    );
+
+    echo_task.abort();
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn proxy_jump_never_blindly_trusts_unknown_jump_or_target_hops() {
+    let tmp = make_temp_dir("proxy-jump-trust");
+    let known_hosts = tmp.join("known_hosts");
+
+    let client_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let client_key_path = tmp.join("id_jump");
+    client_key
+        .write_openssh_file(&client_key_path, LineEnding::LF)
+        .unwrap();
+
+    let jump_srv = start_test_server(
+        "127.0.0.1:0",
+        TestServerConfig {
+            username: "ops".into(),
+            password: None,
+            authorized_keys: vec![client_key.public_key().clone()],
+            sftp_root: tmp.join("jump_sftp"),
+            host_key: None,
+        },
+    )
+    .await
+    .unwrap();
+    let target_srv = start_test_server(
+        "127.0.0.1:0",
+        TestServerConfig {
+            username: "ops".into(),
+            password: Some("target-pw".into()),
+            authorized_keys: vec![],
+            sftp_root: tmp.join("target_sftp"),
+            host_key: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. Blanket TrustAndSave on target MUST keep jump hop Strict and reject unknown jump key!
+    let blanket_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: target_srv.addr.port(),
+        username: "ops".into(),
+        auth_kind: "password".into(),
+        password: Some("target-pw".into()),
+        proxy_jump: Some(format!("ops@127.0.0.1:{}", jump_srv.addr.port())),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let jump_err = match ConnectedSshSession::connect(&blanket_req).await {
+        Ok(_) => panic!("blanket TrustAndSave MUST NOT blindly trust unknown ProxyJump hop"),
+        Err(e) => e,
+    };
+    match jump_err {
+        BastionError::HostKeyUnknown {
+            port, fingerprint, ..
+        } => {
+            assert_eq!(port, jump_srv.addr.port());
+            assert_eq!(fingerprint, jump_srv.host_fingerprint);
+        }
+        other => panic!("expected HostKeyUnknown for jump hop, got {other:?}"),
+    }
+
+    // 2. Explicitly approving ONLY the jump hop (via expected_host_key_host/port/fingerprint)
+    //    must trust the jump hop (note: auth will fail if key not in vault/agent, so pre-learn
+    //    via jump_srv key auth by trusting jump hop with identity via vault-free direct check):
+    //    Even simpler: start jump_srv accepting passwordless key in temp HOME? No, test_server
+    //    rejects auth AFTER host key check, so let's verify jump key WAS learned and target is
+    //    still rejected when jump succeeds! Let's use a password-less `none`? test_server doesn't
+    //    enable `none`, so let's connect directly to jump_srv first with pinned fingerprint to save
+    //    it, OR verify jump_srv's key is saved when explicitly approving jump hop.
+    let approve_jump_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: jump_srv.addr.port(),
+        username: "ops".into(),
+        auth_kind: "key".into(),
+        identity_file: Some(client_key_path.to_string_lossy().into_owned()),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        expected_host_key_fingerprint: Some(jump_srv.host_fingerprint.clone()),
+        expected_host_key_host: Some("127.0.0.1".into()),
+        expected_host_key_port: Some(jump_srv.addr.port()),
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let direct_jump = ConnectedSshSession::connect(&approve_jump_req)
+        .await
+        .unwrap();
+    direct_jump.disconnect().await.unwrap();
+
+    // 3. Even with jump hop explicitly bound in `expected_host_key_host`, target hop remains Strict
+    //    and MUST NOT be blindly trusted!
+    let target_check_req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: target_srv.addr.port(),
+        username: "ops".into(),
+        auth_kind: "password".into(),
+        password: Some("target-pw".into()),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        expected_host_key_fingerprint: Some(jump_srv.host_fingerprint.clone()),
+        expected_host_key_host: Some("127.0.0.1".into()),
+        expected_host_key_port: Some(jump_srv.addr.port()),
+        known_hosts_path: Some(known_hosts.clone()),
+        ..Default::default()
+    };
+    let target_err = match ConnectedSshSession::connect(&target_check_req).await {
+        Ok(_) => panic!("approval bound to jump port MUST NOT blindly trust target port"),
+        Err(e) => e,
+    };
+    match target_err {
+        BastionError::HostKeyUnknown {
+            port, fingerprint, ..
+        } => {
+            assert_eq!(port, target_srv.addr.port());
+            assert_eq!(fingerprint, target_srv.host_fingerprint);
+        }
+        other => panic!("expected HostKeyUnknown for target hop, got {other:?}"),
+    }
+
+    jump_srv.shutdown().await;
+    target_srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

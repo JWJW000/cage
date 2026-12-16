@@ -15,6 +15,53 @@ struct ManagedLocalPty {
     master: Mutex<Box<dyn MasterPty + Send>>,
     write_tx: std_mpsc::SyncSender<Vec<u8>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    child_pid: Option<u32>,
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn getpgid(pid: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGHUP: i32 = 1;
+    const SIGKILL: i32 = 9;
+    const SIGTERM: i32 = 15;
+
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return;
+    };
+    if pid_i32 <= 1 {
+        return;
+    }
+    unsafe {
+        let my_pgid = getpgid(0);
+        let child_pgid = getpgid(pid_i32);
+        if child_pgid > 1 && child_pgid != my_pgid {
+            let _ = kill(-child_pgid, SIGHUP);
+            let _ = kill(-child_pgid, SIGTERM);
+            let _ = kill(-child_pgid, SIGKILL);
+        }
+    }
+}
+
+fn terminate_pty_child(pid: Option<u32>, killer: &Mutex<Box<dyn ChildKiller + Send + Sync>>) {
+    #[cfg(unix)]
+    if let Some(p) = pid {
+        kill_process_group(p);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    if let Ok(mut k) = killer.lock() {
+        let _ = k.kill();
+    }
+}
+
+fn supports_login_flag(shell_name: &str) -> bool {
+    matches!(
+        shell_name.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "fish" | "ksh" | "mksh" | "dash" | "ash" | "csh" | "tcsh"
+    )
 }
 
 /// Manages real native local login shells (`$SHELL`) via `portable-pty` with non-blocking
@@ -58,7 +105,7 @@ impl LocalPtyRegistry {
             .map_err(|e| BastionError::Ssh(format!("创建本地 PTY 失败: {e}")))?;
 
         let mut cmd = CommandBuilder::new(&shell_path);
-        if cfg!(unix) {
+        if cfg!(unix) && supports_login_flag(&shell_name) {
             cmd.arg("-l");
         }
         cmd.env("TERM", "xterm-256color");
@@ -81,6 +128,7 @@ impl LocalPtyRegistry {
             .slave
             .spawn_command(cmd)
             .map_err(|e| BastionError::Ssh(format!("启动本地 Shell 失败 ({shell_path}): {e}")))?;
+        let child_pid = child.process_id();
         let killer = child.clone_killer();
         drop(pair.slave);
 
@@ -110,10 +158,12 @@ impl LocalPtyRegistry {
             desktop_height: None,
         };
 
+        let killer_mutex = Mutex::new(killer);
+
         // Dedicated bounded FIFO writer thread prevents blocking Tokio worker threads during paste bursts
         let (write_tx, write_rx) = std_mpsc::sync_channel::<Vec<u8>>(256);
         let short_id = &session_id[..12.min(session_id.len())];
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name(format!("bastion-pty-w-{short_id}"))
             .spawn(move || {
                 while let Ok(mut bytes) = write_rx.recv() {
@@ -126,19 +176,18 @@ impl LocalPtyRegistry {
                     }
                 }
             })
-            .map_err(BastionError::Io)?;
+        {
+            terminate_pty_child(child_pid, &killer_mutex);
+            return Err(BastionError::Io(err));
+        }
 
-        let entry = Arc::new(ManagedLocalPty {
-            summary: summary.clone(),
-            master: Mutex::new(pair.master),
-            write_tx,
-            killer: Mutex::new(killer),
-        });
-        self.sessions.write().await.insert(session_id.clone(), entry);
-
+        // Spawn reader thread BEFORE inserting into `self.sessions` so a spawn failure never
+        // leaves a dead entry in the registry; coordinate removal via `inserted_rx` so an
+        // instant exit cannot race ahead of the insert.
+        let (inserted_tx, inserted_rx) = std_mpsc::sync_channel::<()>(1);
         let sid_reader = session_id.clone();
         let sessions_weak = Arc::downgrade(&self.sessions);
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name(format!("bastion-pty-r-{short_id}"))
             .spawn(move || {
                 let mut buf = [0u8; 16 * 1024];
@@ -165,17 +214,31 @@ impl LocalPtyRegistry {
                     Ok(status) => format!("exit {}", status.exit_code()),
                     Err(_) => "closed".into(),
                 };
+                // Wait until registration completes, then unconditionally acquire the write lock
+                // on this dedicated OS thread so exited sessions never leak under lock contention.
+                let _ = inserted_rx.recv();
                 if let Some(map_arc) = sessions_weak.upgrade() {
-                    if let Ok(mut map) = map_arc.try_write() {
-                        map.remove(&sid_reader);
-                    }
+                    map_arc.blocking_write().remove(&sid_reader);
                 }
                 let _ = exit_tx.send(TerminalExitEvent {
                     session_id: sid_reader,
                     reason,
                 });
             })
-            .map_err(BastionError::Io)?;
+        {
+            terminate_pty_child(child_pid, &killer_mutex);
+            return Err(BastionError::Io(err));
+        }
+
+        let entry = Arc::new(ManagedLocalPty {
+            summary: summary.clone(),
+            master: Mutex::new(pair.master),
+            write_tx,
+            killer: killer_mutex,
+            child_pid,
+        });
+        self.sessions.write().await.insert(session_id, entry);
+        let _ = inserted_tx.send(());
 
         Ok(summary)
     }
@@ -242,9 +305,7 @@ impl LocalPtyRegistry {
 
     pub async fn close(&self, session_id: &str) -> Result<()> {
         if let Some(entry) = self.sessions.write().await.remove(session_id) {
-            if let Ok(mut killer) = entry.killer.lock() {
-                let _ = killer.kill();
-            }
+            terminate_pty_child(entry.child_pid, &entry.killer);
         }
         Ok(())
     }
@@ -253,21 +314,24 @@ impl LocalPtyRegistry {
         let entries: Vec<Arc<ManagedLocalPty>> =
             self.sessions.write().await.drain().map(|(_, v)| v).collect();
         for entry in entries {
-            if let Ok(mut killer) = entry.killer.lock() {
-                let _ = killer.kill();
-            }
+            terminate_pty_child(entry.child_pid, &entry.killer);
         }
     }
 }
 
 fn detect_default_shell() -> String {
+    let configured = crate::vault::load_vault().settings.default_shell;
+    let configured_trimmed = configured.trim();
+    if !configured_trimmed.is_empty() && PathBuf::from(configured_trimmed).is_file() {
+        return configured_trimmed.to_string();
+    }
     if let Ok(sh) = std::env::var("SHELL") {
-        if !sh.trim().is_empty() && PathBuf::from(&sh).exists() {
+        if !sh.trim().is_empty() && PathBuf::from(&sh).is_file() {
             return sh;
         }
     }
     for candidate in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
-        if PathBuf::from(candidate).exists() {
+        if PathBuf::from(candidate).is_file() {
             return candidate.to_string();
         }
     }

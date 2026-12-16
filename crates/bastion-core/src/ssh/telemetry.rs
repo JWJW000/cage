@@ -1,3 +1,4 @@
+use super::client::RemoteShellKind;
 use super::ConnectedSshSession;
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,11 @@ if [ "$OS" = "Linux" ]; then
   fi
 elif [ "$OS" = "Darwin" ]; then
   sysctl -n vm.loadavg 2>/dev/null | awk '{print "LOAD="$2}'
+  BOOT_SEC=$(sysctl -n kern.boottime 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="sec"){gsub(/,/,"",$(i+2)); print $(i+2); exit}}')
+  NOW_SEC=$(date +%s 2>/dev/null || echo 0)
+  if [ -n "$BOOT_SEC" ] && [ "$NOW_SEC" -gt "$BOOT_SEC" ] 2>/dev/null; then
+    echo "UPTIME_SECS=$((NOW_SEC - BOOT_SEC))"
+  fi
   MEM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
   if [ "$MEM_BYTES" -gt 0 ] 2>/dev/null; then
     echo "MEM_TOTAL_MB=$((MEM_BYTES / 1048576))"
@@ -70,7 +76,20 @@ const WINDOWS_PROBE_SCRIPT: &str =
 pub async fn poll_server_telemetry(session: &ConnectedSshSession) -> Result<ServerTelemetry> {
     use std::sync::atomic::Ordering;
 
+    match session.remote_shell_kind() {
+        RemoteShellKind::Windows => {
+            let (_code, stdout, _stderr, rtt_ms) =
+                session.exec_command_with_rtt(WINDOWS_PROBE_SCRIPT, 5).await?;
+            return Ok(parse_windows_probe_output(&stdout, rtt_ms));
+        }
+        RemoteShellKind::Unsupported => {
+            return Ok(ServerTelemetry::default());
+        }
+        RemoteShellKind::Unknown | RemoteShellKind::Posix => {}
+    }
+
     if session.is_windows_remote.load(Ordering::Relaxed) {
+        session.set_remote_shell_kind(RemoteShellKind::Windows);
         let (_code, stdout, _stderr, rtt_ms) =
             session.exec_command_with_rtt(WINDOWS_PROBE_SCRIPT, 5).await?;
         return Ok(parse_windows_probe_output(&stdout, rtt_ms));
@@ -87,18 +106,22 @@ pub async fn poll_server_telemetry(session: &ConnectedSshSession) -> Result<Serv
         telemetry
     };
 
-    if telemetry.os_name.is_empty() && !telemetry.available {
-        if let Ok((_wcode, wout, _werr, wrtt)) =
-            session.exec_command_with_rtt(WINDOWS_PROBE_SCRIPT, 5).await
-        {
-            let win = parse_windows_probe_output(&wout, wrtt);
-            if !win.os_name.is_empty() || win.desktop_protocol.is_some() {
-                session.is_windows_remote.store(true, Ordering::Relaxed);
-                return Ok(win);
-            }
+    if telemetry.available || !telemetry.os_name.is_empty() {
+        session.set_remote_shell_kind(RemoteShellKind::Posix);
+        return Ok(telemetry);
+    }
+
+    if let Ok((_wcode, wout, _werr, wrtt)) =
+        session.exec_command_with_rtt(WINDOWS_PROBE_SCRIPT, 5).await
+    {
+        let win = parse_windows_probe_output(&wout, wrtt);
+        if !win.os_name.is_empty() || win.desktop_protocol.is_some() {
+            session.set_remote_shell_kind(RemoteShellKind::Windows);
+            return Ok(win);
         }
     }
 
+    session.set_remote_shell_kind(RemoteShellKind::Unsupported);
     Ok(telemetry)
 }
 

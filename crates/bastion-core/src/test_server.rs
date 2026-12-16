@@ -63,6 +63,11 @@ pub async fn start_test_server(bind_addr: &str, cfg: TestServerConfig) -> Result
 
     let listener = TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?;
+    if !addr.ip().is_loopback() {
+        return Err(BastionError::SafetyBlocked(format!(
+            "test-server 仅允许监听回环地址 (loopback)，拒绝绑定 {addr}"
+        )));
+    }
 
     let mut srv = TestSshServer {
         state: Arc::new(SharedServerState {
@@ -217,8 +222,9 @@ impl Handler for TestSshConnection {
                     buf.clear();
                     if cmd == "exit" {
                         session.data(channel, b"\r\nbye\r\n".to_vec())?;
-                        session.exit_status_request(channel, 0)?;
+                        // Match RFC 4254 §6.10 OpenSSH order: EOF -> exit-status -> close.
                         session.eof(channel)?;
+                        session.exit_status_request(channel, 0)?;
                         session.close(channel)?;
                         shells.remove(&channel);
                         return Ok(());
@@ -265,14 +271,19 @@ impl Handler for TestSshConnection {
             (0, "bastion-test-node\n".to_string())
         } else if cmd == "false" {
             (1, String::new())
+        } else if let Some(code_str) = cmd.strip_prefix("exit-code ") {
+            let parsed = code_str.trim().parse::<u32>().unwrap_or(1);
+            (parsed, String::new())
         } else {
             (0, format!("exec:{cmd}\n"))
         };
         if !stdout.is_empty() {
             session.data(channel, stdout.into_bytes())?;
         }
-        session.exit_status_request(channel, code)?;
+        // Emit EOF before exit-status (per RFC 4254 §6.10 / real OpenSSH) so tests verify
+        // clients never drop remote ExitStatus on ChannelMsg::Eof.
         session.eof(channel)?;
+        session.exit_status_request(channel, code)?;
         session.close(channel)?;
         Ok(())
     }
@@ -294,7 +305,10 @@ impl Handler for TestSshConnection {
         };
         session.channel_success(channel_id)?;
         let sftp_handler = RootedSftpHandler::new(self.state.sftp_root.clone());
-        russh_sftp::server::run(channel.into_stream(), sftp_handler).await;
+        // Spawn SFTP server task so concurrent exec / direct-tcpip channels are never blocked.
+        tokio::spawn(async move {
+            russh_sftp::server::run(channel.into_stream(), sftp_handler).await;
+        });
         Ok(())
     }
 
@@ -383,7 +397,22 @@ impl RootedSftpHandler {
                 Component::Normal(p) => rel.push(p),
             }
         }
-        Ok(self.root.join(rel))
+        let joined = self.root.join(rel);
+        // Verify deepest existing ancestor stays inside `self.root` (blocks symlink escape).
+        let mut probe = joined.clone();
+        loop {
+            if probe.exists() {
+                let canon = probe.canonicalize().map_err(|_| StatusCode::PermissionDenied)?;
+                if !canon.starts_with(&self.root) {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                break;
+            }
+            if !probe.pop() {
+                break;
+            }
+        }
+        Ok(joined)
     }
 
     fn virtual_path(&self, abs: &Path) -> String {

@@ -1,10 +1,13 @@
+use super::client::RemoteShellKind;
 use super::ConnectedSshSession;
 use crate::{BastionError, Result};
+use base64::Engine as _;
 use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,9 +20,12 @@ const SFTP_DIR_NEXT_BATCH_TIMEOUT: Duration = Duration::from_secs(8);
 const SFTP_DIR_DEFAULT_BUDGET: Duration = Duration::from_secs(6);
 const SFTP_DIR_EXTENDED_BUDGET: Duration = Duration::from_secs(12);
 const SFTP_SEARCH_EXEC_TIMEOUT_SECS: u64 = 15;
+const SFTP_POSIX_PROBE_TIMEOUT_SECS: u64 = 5;
 const SFTP_SEARCH_FALLBACK_BUDGET: Duration = Duration::from_secs(12);
 const SFTP_SEARCH_FALLBACK_MAX_SCANNED: usize = 50_000;
 const SFTP_STAT_CONCURRENCY: usize = 16;
+const SFTP_POSIX_PROBE_SENTINEL: &str = "__BASTION_POSIX_OK__";
+const SFTP_POSIX_PROBE_CMD: &str = "/bin/sh -c 'echo __BASTION_POSIX_OK__'";
 const SFTP_SEARCH_SENTINEL: &str = "__BASTION_SFTP_SEARCH_V1__";
 const TRANSFER_CHUNK_BYTES: usize = 128 * 1024;
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(80);
@@ -125,23 +131,61 @@ fn entry_from_attrs(path: String, name: String, attrs: &FileAttributes, is_dir_o
 }
 
 fn sort_entries(entries: &mut [SftpEntry]) {
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 }
 
-fn posix_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+/// Returns true only for POSIX-style absolute paths without control characters, backslashes,
+/// or Windows drive prefixes (e.g. `/C:/Users`).
+fn is_posix_remote_path(cwd: &str) -> bool {
+    if cwd.is_empty() || !cwd.starts_with('/') || cwd.contains(['\0', '\r', '\n', '\\']) {
+        return false;
+    }
+    let bytes = cwd.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        return false;
+    }
+    true
 }
 
+/// Builds a remote POSIX `/bin/sh` search command passing `cwd` and `query` strictly as
+/// base64-encoded positional arguments (`[A-Za-z0-9+/=]`), eliminating shell metacharacter
+/// injection across `cmd.exe`, `fish`, `csh`/`tcsh`, and POSIX shells.
 fn build_remote_search_command(cwd: &str, query: &str, max_lines: usize) -> String {
-    let q_cwd = posix_single_quote(cwd);
-    let q_query = posix_single_quote(query);
+    let cwd_b64 = base64::engine::general_purpose::STANDARD.encode(cwd.as_bytes());
+    let query_b64 = base64::engine::general_purpose::STANDARD.encode(query.as_bytes());
     format!(
-        "if [ -d {q_cwd} ] && [ -r {q_cwd} ]; then printf '{SFTP_SEARCH_SENTINEL}\\n'; (LC_ALL=C ls -1 -f -- {q_cwd} 2>/dev/null || LC_ALL=C ls -1 -a -- {q_cwd} 2>/dev/null) | grep -F -i -- {q_query} | head -n {max_lines}; else exit 2; fi"
+        "/bin/sh -c 'D=$(printf %s \"$1\" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null || openssl base64 -d -A 2>/dev/null)); Q=$(printf %s \"$2\" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null || openssl base64 -d -A 2>/dev/null)); if [ -n \"$D\" ] && [ -n \"$Q\" ] && [ -d \"$D\" ] && [ -r \"$D\" ]; then echo {SFTP_SEARCH_SENTINEL}; (LC_ALL=C ls -1 -f -- \"$D\" 2>/dev/null || LC_ALL=C ls -1 -a -- \"$D\" 2>/dev/null) | grep -F -i -- \"$Q\" | head -n {max_lines}; else exit 2; fi' _ {cwd_b64} {query_b64}"
     )
+}
+
+async fn ensure_posix_shell_capable(session: &ConnectedSshSession) -> bool {
+    if session.is_windows_remote.load(Ordering::Relaxed) {
+        session.set_remote_shell_kind(RemoteShellKind::Windows);
+        return false;
+    }
+    match session.remote_shell_kind() {
+        RemoteShellKind::Posix => return true,
+        RemoteShellKind::Windows | RemoteShellKind::Unsupported => return false,
+        RemoteShellKind::Unknown => {}
+    }
+    // Probe `/bin/sh` with zero user-supplied input before ever attempting the shell fast-path.
+    match session
+        .exec_command(SFTP_POSIX_PROBE_CMD, SFTP_POSIX_PROBE_TIMEOUT_SECS)
+        .await
+    {
+        Ok((0, stdout, _stderr)) if stdout.trim() == SFTP_POSIX_PROBE_SENTINEL => {
+            session.set_remote_shell_kind(RemoteShellKind::Posix);
+            true
+        }
+        _ => {
+            session.set_remote_shell_kind(RemoteShellKind::Unsupported);
+            false
+        }
+    }
 }
 
 fn parse_remote_search_output(stdout: &str, limit: usize) -> Option<(Vec<String>, bool)> {
@@ -502,9 +546,10 @@ async fn search_dir_once(
     let raw = session.get_or_open_raw_sftp().await?;
     let cwd = resolve_remote_path(&raw, path).await?;
 
-    // Fast path: POSIX shell unsorted directory scan (`ls -1 -f` avoids per-file lstat on huge HDD dirs)
-    // followed by pipelined SFTP lstat only for the matched filenames.
-    if !cwd.contains(['\0', '\r', '\n']) {
+    // Fast path: verified POSIX `/bin/sh` unsorted directory scan (`ls -1 -f` avoids per-file
+    // lstat on huge HDD dirs), passing `cwd` and `query` base64-encoded so Windows cmd.exe /
+    // non-POSIX shells can never interpret user metacharacters.
+    if is_posix_remote_path(&cwd) && ensure_posix_shell_capable(session).await {
         // +3 absorbs "." / ".." plus 1 extra line to detect truncation accurately.
         let cmd = build_remote_search_command(&cwd, clean_query, effective_limit + 3);
         if let Ok((code, stdout, _stderr)) =
@@ -545,7 +590,7 @@ pub async fn search_dir(
     }
 }
 
-pub async fn read_text_file(
+async fn read_text_file_once(
     session: &ConnectedSshSession,
     remote_path: &str,
     max_bytes: usize,
@@ -586,7 +631,22 @@ pub async fn read_text_file(
         .map_err(|_| BastionError::InvalidInput("该文件为二进制内容，无法文本编辑".into()))
 }
 
-pub async fn write_text_file(
+pub async fn read_text_file(
+    session: &ConnectedSshSession,
+    remote_path: &str,
+    max_bytes: usize,
+) -> Result<String> {
+    match read_text_file_once(session, remote_path, max_bytes).await {
+        Ok(text) => Ok(text),
+        Err(err) if is_transport_reset_error(&err.to_string()) => {
+            session.invalidate_sftp().await;
+            read_text_file_once(session, remote_path, max_bytes).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn write_text_file_once(
     session: &ConnectedSshSession,
     remote_path: &str,
     content: &str,
@@ -610,8 +670,23 @@ pub async fn write_text_file(
         .await
         .map_err(|_| BastionError::Sftp("刷新远端文件超时".into()))?
         .map_err(|e| BastionError::Sftp(format!("刷新远端文件失败: {e}")))?;
-    let _ = file.shutdown().await;
+    let _ = tokio::time::timeout(SFTP_OP_TIMEOUT, file.shutdown()).await;
     Ok(())
+}
+
+pub async fn write_text_file(
+    session: &ConnectedSshSession,
+    remote_path: &str,
+    content: &str,
+) -> Result<()> {
+    match write_text_file_once(session, remote_path, content).await {
+        Ok(()) => Ok(()),
+        Err(err) if is_transport_reset_error(&err.to_string()) => {
+            session.invalidate_sftp().await;
+            write_text_file_once(session, remote_path, content).await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub async fn upload_file<F>(
@@ -646,19 +721,25 @@ where
 
     let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
     let mut transferred = 0u64;
-    let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
+    let mut last_emit: Option<Instant> = None;
     loop {
         let n = local.read(&mut buf).await?;
         if n == 0 {
             break;
         }
-        tokio::time::timeout(SFTP_OP_TIMEOUT, remote.write_all(&buf[..n]))
+        if let Err(err) = tokio::time::timeout(SFTP_OP_TIMEOUT, remote.write_all(&buf[..n]))
             .await
-            .map_err(|_| BastionError::Sftp("上传数据超时".into()))?
-            .map_err(|e| BastionError::Sftp(format!("上传数据失败: {e}")))?;
+            .map_err(|_| BastionError::Sftp("上传数据超时".into()))
+            .and_then(|r| r.map_err(|e| BastionError::Sftp(format!("上传数据失败: {e}"))))
+        {
+            if is_transport_reset_error(&err.to_string()) {
+                session.invalidate_sftp().await;
+            }
+            return Err(err);
+        }
         transferred += n as u64;
-        if last_emit.elapsed() >= PROGRESS_THROTTLE {
-            last_emit = Instant::now();
+        if last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_THROTTLE) {
+            last_emit = Some(Instant::now());
             on_progress(SftpTransferProgress {
                 transfer_id: transfer_id.clone(),
                 direction: "upload".into(),
@@ -669,11 +750,11 @@ where
             });
         }
     }
-    remote
-        .flush()
+    tokio::time::timeout(SFTP_OP_TIMEOUT, remote.flush())
         .await
+        .map_err(|_| BastionError::Sftp("完成上传超时".into()))?
         .map_err(|e| BastionError::Sftp(format!("完成上传失败: {e}")))?;
-    let _ = remote.shutdown().await;
+    let _ = tokio::time::timeout(SFTP_OP_TIMEOUT, remote.shutdown()).await;
     on_progress(SftpTransferProgress {
         transfer_id,
         direction: "upload".into(),
@@ -715,19 +796,28 @@ where
 
     let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
     let mut transferred = 0u64;
-    let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
+    let mut last_emit: Option<Instant> = None;
     loop {
-        let n = tokio::time::timeout(SFTP_OP_TIMEOUT, remote.read(&mut buf))
+        let n = match tokio::time::timeout(SFTP_OP_TIMEOUT, remote.read(&mut buf))
             .await
-            .map_err(|_| BastionError::Sftp("下载数据超时".into()))?
-            .map_err(|e| BastionError::Sftp(format!("下载数据失败: {e}")))?;
+            .map_err(|_| BastionError::Sftp("下载数据超时".into()))
+            .and_then(|r| r.map_err(|e| BastionError::Sftp(format!("下载数据失败: {e}"))))
+        {
+            Ok(n) => n,
+            Err(err) => {
+                if is_transport_reset_error(&err.to_string()) {
+                    session.invalidate_sftp().await;
+                }
+                return Err(err);
+            }
+        };
         if n == 0 {
             break;
         }
         local.write_all(&buf[..n]).await?;
         transferred += n as u64;
-        if last_emit.elapsed() >= PROGRESS_THROTTLE {
-            last_emit = Instant::now();
+        if last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_THROTTLE) {
+            last_emit = Some(Instant::now());
             on_progress(SftpTransferProgress {
                 transfer_id: transfer_id.clone(),
                 direction: "download".into(),
@@ -750,7 +840,7 @@ where
     Ok(transferred)
 }
 
-pub async fn mkdir(session: &ConnectedSshSession, remote_path: &str) -> Result<()> {
+async fn mkdir_once(session: &ConnectedSshSession, remote_path: &str) -> Result<()> {
     let sftp = session.get_or_open_sftp().await?;
     tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.create_dir(remote_path))
         .await
@@ -758,7 +848,18 @@ pub async fn mkdir(session: &ConnectedSshSession, remote_path: &str) -> Result<(
         .map_err(|e| BastionError::Sftp(format!("创建目录失败: {e}")))
 }
 
-pub async fn rename(session: &ConnectedSshSession, old_path: &str, new_path: &str) -> Result<()> {
+pub async fn mkdir(session: &ConnectedSshSession, remote_path: &str) -> Result<()> {
+    match mkdir_once(session, remote_path).await {
+        Ok(()) => Ok(()),
+        Err(err) if is_transport_reset_error(&err.to_string()) => {
+            session.invalidate_sftp().await;
+            mkdir_once(session, remote_path).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn rename_once(session: &ConnectedSshSession, old_path: &str, new_path: &str) -> Result<()> {
     let sftp = session.get_or_open_sftp().await?;
     tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.rename(old_path, new_path))
         .await
@@ -766,7 +867,18 @@ pub async fn rename(session: &ConnectedSshSession, old_path: &str, new_path: &st
         .map_err(|e| BastionError::Sftp(format!("重命名失败: {e}")))
 }
 
-pub async fn remove_entry(
+pub async fn rename(session: &ConnectedSshSession, old_path: &str, new_path: &str) -> Result<()> {
+    match rename_once(session, old_path, new_path).await {
+        Ok(()) => Ok(()),
+        Err(err) if is_transport_reset_error(&err.to_string()) => {
+            session.invalidate_sftp().await;
+            rename_once(session, old_path, new_path).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn remove_entry_once(
     session: &ConnectedSshSession,
     remote_path: &str,
     is_dir: bool,
@@ -785,7 +897,22 @@ pub async fn remove_entry(
     }
 }
 
-pub async fn chmod(session: &ConnectedSshSession, remote_path: &str, mode: u32) -> Result<()> {
+pub async fn remove_entry(
+    session: &ConnectedSshSession,
+    remote_path: &str,
+    is_dir: bool,
+) -> Result<()> {
+    match remove_entry_once(session, remote_path, is_dir).await {
+        Ok(()) => Ok(()),
+        Err(err) if is_transport_reset_error(&err.to_string()) => {
+            session.invalidate_sftp().await;
+            remove_entry_once(session, remote_path, is_dir).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn chmod_once(session: &ConnectedSshSession, remote_path: &str, mode: u32) -> Result<()> {
     let sftp = session.get_or_open_sftp().await?;
     let attrs = FileAttributes {
         permissions: Some(mode & 0o7777),
@@ -797,17 +924,31 @@ pub async fn chmod(session: &ConnectedSshSession, remote_path: &str, mode: u32) 
         .map_err(|e| BastionError::Sftp(format!("修改权限失败: {e}")))
 }
 
+pub async fn chmod(session: &ConnectedSshSession, remote_path: &str, mode: u32) -> Result<()> {
+    match chmod_once(session, remote_path, mode).await {
+        Ok(()) => Ok(()),
+        Err(err) if is_transport_reset_error(&err.to_string()) => {
+            session.invalidate_sftp().await;
+            chmod_once(session, remote_path, mode).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn posix_single_quote_escapes_shell_metacharacters() {
-        assert_eq!(posix_single_quote("/data/hdd16t/ready_pdfs"), "'/data/hdd16t/ready_pdfs'");
-        assert_eq!(
-            posix_single_quote("it's $(rm -rf /) `id`; &&"),
-            "'it'\\''s $(rm -rf /) `id`; &&'"
-        );
+    fn posix_remote_path_guard_blocks_windows_and_control_paths() {
+        assert!(is_posix_remote_path("/data/hdd16t/ready_pdfs"));
+        assert!(is_posix_remote_path("/"));
+        assert!(!is_posix_remote_path(""));
+        assert!(!is_posix_remote_path("relative/path"));
+        assert!(!is_posix_remote_path("C:\\Users\\admin"));
+        assert!(!is_posix_remote_path("/C:/Users/admin"));
+        assert!(!is_posix_remote_path("/data/foo\\bar"));
+        assert!(!is_posix_remote_path("/data/foo\nbar"));
     }
 
     #[test]
@@ -824,10 +965,61 @@ mod tests {
     }
 
     #[test]
-    fn build_remote_search_command_quotes_args_safely() {
-        let cmd = build_remote_search_command("/data/a'b", "-foo.pdf", 303);
-        assert!(cmd.contains("'/data/a'\\''b'"));
-        assert!(cmd.contains("grep -F -i -- '-foo.pdf'"));
+    fn build_remote_search_command_uses_base64_only_for_user_inputs() {
+        let evil_cwd = "/data/a'b & calc.exe | $(id) `uname` ! %PATH% \\";
+        let evil_query = "-foo' & whoami | echo PWNED \\";
+        let cmd = build_remote_search_command(evil_cwd, evil_query, 303);
+
+        // Raw user payloads MUST NOT appear anywhere in the command string.
+        assert!(!cmd.contains("calc.exe"));
+        assert!(!cmd.contains("PWNED"));
+        assert!(!cmd.contains("whoami"));
+        assert!(!cmd.contains("%PATH%"));
+        assert!(!cmd.contains("$(id)"));
+
+        let cwd_b64 = base64::engine::general_purpose::STANDARD.encode(evil_cwd.as_bytes());
+        let query_b64 = base64::engine::general_purpose::STANDARD.encode(evil_query.as_bytes());
+        assert!(cmd.ends_with(&format!(" _ {cwd_b64} {query_b64}")));
         assert!(cmd.contains("head -n 303"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_remote_search_command_executes_safely_in_posix_sh_with_metacharacters() {
+        let base = std::env::temp_dir().join(format!("bastion-sftp-cmd-{}", uuid::Uuid::new_v4()));
+        let dir = base.join("dir with 'quote' & spaces");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("-flag'&|test.pdf"), b"ok").unwrap();
+        std::fs::write(dir.join("other.txt"), b"no").unwrap();
+
+        let pwn_marker = base.join("pwned");
+        let query = "-flag'&|test";
+        let cmd = build_remote_search_command(dir.to_str().unwrap(), query, 10);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let (names, truncated) = parse_remote_search_output(&stdout, 10).unwrap();
+        assert_eq!(names, vec!["-flag'&|test.pdf"]);
+        assert!(!truncated);
+
+        // Even an explicit command-injection query must not create `pwn_marker`.
+        let inject_q = format!("x' && touch {} && echo '", pwn_marker.display());
+        let inject_cmd = build_remote_search_command(dir.to_str().unwrap(), &inject_q, 10);
+        let _ = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&inject_cmd)
+            .output()
+            .unwrap();
+        assert!(!pwn_marker.exists(), "command injection marker must NOT be created");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

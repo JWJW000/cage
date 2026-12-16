@@ -115,6 +115,24 @@ pub struct WorkspaceBootstrap {
     pub default_user: String,
 }
 
+pub fn ssh_agent_available() -> bool {
+    let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") else {
+        return false;
+    };
+    let path = std::path::PathBuf::from(sock);
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(&path).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        path.exists()
+    }
+}
+
 pub fn load_workspace_bootstrap() -> WorkspaceBootstrap {
     let mut vault_data = vault::load_vault();
     let mut ssh_config_hosts =
@@ -122,23 +140,21 @@ pub fn load_workspace_bootstrap() -> WorkspaceBootstrap {
 
     let mut keychain_keys = Vec::with_capacity(vault_data.hosts.len() + ssh_config_hosts.len());
     for h in &vault_data.hosts {
-        keychain_keys.push(h.id.clone());
+        keychain_keys.push(keychain::host_account_key(h));
     }
     for h in &ssh_config_hosts {
-        keychain_keys.push(format!("ssh-config::{}", h.name));
+        keychain_keys.push(keychain::host_account_key(h));
     }
     let saved_accounts = keychain::existing_password_accounts(&keychain_keys);
     for h in &mut vault_data.hosts {
-        h.has_saved_password = saved_accounts.contains(&h.id);
+        h.has_saved_password = saved_accounts.contains(&keychain::host_account_key(h));
     }
     for h in &mut ssh_config_hosts {
-        h.has_saved_password = saved_accounts.contains(&format!("ssh-config::{}", h.name));
+        h.has_saved_password = saved_accounts.contains(&keychain::host_account_key(h));
     }
 
     let local_keys = ssh_config::scan_local_ssh_keys();
-    let ssh_agent_available = std::env::var_os("SSH_AUTH_SOCK")
-        .map(std::path::PathBuf::from)
-        .is_some_and(|p| p.exists());
+    let ssh_agent_available = ssh_agent_available();
     let default_user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "root".into());

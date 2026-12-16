@@ -2,7 +2,9 @@ use base64::Engine as _;
 use bastion_core::keychain;
 use bastion_core::ssh::sftp;
 use bastion_core::ssh::tunnel::TunnelManager;
-use bastion_core::ssh::{ConnectRequest, ConnectedSshSession, HostKeyPolicy, SshSessionRegistry};
+use bastion_core::ssh::{
+    parse_host_port, ConnectRequest, ConnectedSshSession, HostKeyPolicy, SshSessionRegistry,
+};
 use bastion_core::ssh_config::{
     deduplicate_ssh_config_hosts, parse_default_ssh_config, scan_local_ssh_keys,
 };
@@ -11,7 +13,7 @@ use bastion_core::vault::{self, HostProfile, TunnelSpec};
 use bastion_core::{BastionError, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use std::io::Write;
 use std::path::PathBuf;
@@ -301,10 +303,22 @@ async fn run(cli: Cli) -> Result<i32> {
 
 fn cmd_hosts(json: bool) -> Result<i32> {
     let mut vault_data = vault::load_vault();
-    for h in &mut vault_data.hosts {
-        h.has_saved_password = keychain::has_host_password(&h.id);
+    let mut ssh_cfg = deduplicate_ssh_config_hosts(parse_default_ssh_config());
+
+    let mut accounts = Vec::with_capacity(vault_data.hosts.len() + ssh_cfg.len());
+    for h in &vault_data.hosts {
+        accounts.push(keychain::host_account_key(h));
     }
-    let ssh_cfg = deduplicate_ssh_config_hosts(parse_default_ssh_config());
+    for h in &ssh_cfg {
+        accounts.push(keychain::host_account_key(h));
+    }
+    let saved = keychain::existing_password_accounts(&accounts);
+    for h in &mut vault_data.hosts {
+        h.has_saved_password = saved.contains(&keychain::host_account_key(h));
+    }
+    for h in &mut ssh_cfg {
+        h.has_saved_password = saved.contains(&keychain::host_account_key(h));
+    }
 
     if json {
         let out = serde_json::json!({
@@ -392,7 +406,6 @@ fn cmd_remove(id_or_name: &str) -> Result<i32> {
         .map(|h| h.id.clone())
         .ok_or_else(|| BastionError::NotFound(format!("未找到主机: {id_or_name}")))?;
     vault::delete_host(&target_id)?;
-    let _ = keychain::delete_host_password(&target_id);
     println!("{} {}", "已移除".yellow().bold(), id_or_name);
     Ok(0)
 }
@@ -429,7 +442,7 @@ fn resolve_connect_request(
     }
     if let Some(k) = key_override {
         req.identity_file = Some(k);
-        req.auth_kind = "key".into();
+        req.auth_kind = "auto".into();
     }
     if let Some(j) = jump_override {
         req.proxy_jump = Some(j);
@@ -501,6 +514,13 @@ async fn cmd_ssh(
                                     }
                                 }
                             }
+                            Event::Paste(text) => {
+                                if !text.is_empty()
+                                    && input_tx.send(InputMsg::Bytes(text.into_bytes())).is_err()
+                                {
+                                    break;
+                                }
+                            }
                             Event::Resize(c, r)
                                 if input_tx.send(InputMsg::Resize(c, r)).is_err() =>
                             {
@@ -552,29 +572,71 @@ enum InputMsg {
 }
 
 fn key_event_to_bytes(ke: KeyEvent) -> Option<Vec<u8>> {
-    if ke.modifiers.contains(KeyModifiers::CONTROL) {
+    if ke.kind == KeyEventKind::Release {
+        return None;
+    }
+    let has_ctrl = ke.modifiers.contains(KeyModifiers::CONTROL);
+    let has_alt = ke.modifiers.contains(KeyModifiers::ALT);
+
+    if has_ctrl {
         if let KeyCode::Char(c) = ke.code {
-            let low = c.to_ascii_lowercase() as u8;
-            if low.is_ascii_lowercase() {
-                return Some(vec![low - b'a' + 1]);
+            let ctrl_byte = match c {
+                'a'..='z' => Some((c as u8) - b'a' + 1),
+                'A'..='Z' => Some((c as u8) - b'A' + 1),
+                ' ' | '@' => Some(0x00),
+                '[' => Some(0x1b),
+                '\\' => Some(0x1c),
+                ']' => Some(0x1d),
+                '^' => Some(0x1e),
+                '_' => Some(0x1f),
+                _ => None,
+            };
+            if let Some(b) = ctrl_byte {
+                return if has_alt {
+                    Some(vec![0x1b, b])
+                } else {
+                    Some(vec![b])
+                };
             }
         }
     }
-    match ke.code {
-        KeyCode::Char(c) => Some(c.to_string().into_bytes()),
-        KeyCode::Enter => Some(vec![b'\r']),
-        KeyCode::Backspace => Some(vec![0x7f]),
-        KeyCode::Tab => Some(vec![b'\t']),
-        KeyCode::Esc => Some(vec![0x1b]),
-        KeyCode::Up => Some(b"\x1b[A".to_vec()),
-        KeyCode::Down => Some(b"\x1b[B".to_vec()),
-        KeyCode::Right => Some(b"\x1b[C".to_vec()),
-        KeyCode::Left => Some(b"\x1b[D".to_vec()),
-        KeyCode::Home => Some(b"\x1b[H".to_vec()),
-        KeyCode::End => Some(b"\x1b[F".to_vec()),
-        KeyCode::Delete => Some(b"\x1b[3~".to_vec()),
-        _ => None,
+
+    let mut out = match ke.code {
+        KeyCode::Char(c) => c.to_string().into_bytes(),
+        KeyCode::Enter => vec![b'\r'],
+        KeyCode::Backspace => vec![0x7f],
+        KeyCode::Tab => vec![b'\t'],
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Esc => vec![0x1b],
+        KeyCode::Up => b"\x1b[A".to_vec(),
+        KeyCode::Down => b"\x1b[B".to_vec(),
+        KeyCode::Right => b"\x1b[C".to_vec(),
+        KeyCode::Left => b"\x1b[D".to_vec(),
+        KeyCode::Home => b"\x1b[H".to_vec(),
+        KeyCode::End => b"\x1b[F".to_vec(),
+        KeyCode::Insert => b"\x1b[2~".to_vec(),
+        KeyCode::Delete => b"\x1b[3~".to_vec(),
+        KeyCode::PageUp => b"\x1b[5~".to_vec(),
+        KeyCode::PageDown => b"\x1b[6~".to_vec(),
+        KeyCode::F(1) => b"\x1bOP".to_vec(),
+        KeyCode::F(2) => b"\x1bOQ".to_vec(),
+        KeyCode::F(3) => b"\x1bOR".to_vec(),
+        KeyCode::F(4) => b"\x1bOS".to_vec(),
+        KeyCode::F(5) => b"\x1b[15~".to_vec(),
+        KeyCode::F(6) => b"\x1b[17~".to_vec(),
+        KeyCode::F(7) => b"\x1b[18~".to_vec(),
+        KeyCode::F(8) => b"\x1b[19~".to_vec(),
+        KeyCode::F(9) => b"\x1b[20~".to_vec(),
+        KeyCode::F(10) => b"\x1b[21~".to_vec(),
+        KeyCode::F(11) => b"\x1b[23~".to_vec(),
+        KeyCode::F(12) => b"\x1b[24~".to_vec(),
+        _ => return None,
+    };
+
+    if has_alt && !out.starts_with(&[0x1b]) {
+        out.insert(0, 0x1b);
     }
+    Some(out)
 }
 
 async fn cmd_exec(
@@ -645,11 +707,9 @@ async fn cmd_sftp(action: SftpAction) -> Result<i32> {
             } else {
                 println!("{}", listing.cwd.bold());
                 for e in &listing.entries {
-                    let kind = if e.is_dir { "d" } else { "-" };
                     println!(
-                        "  {} {:>9}  {:>10}  {}",
-                        kind,
-                        e.permissions,
+                        "  {:>10}  {:>10}  {}",
+                        e.permissions_text,
                         e.size,
                         if e.is_dir {
                             e.name.cyan().bold().to_string()
@@ -794,19 +854,46 @@ async fn cmd_tunnel(
         );
     }
 
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|e| BastionError::Ssh(format!("信号等待失败: {e}")))?;
+    wait_for_tunnel_shutdown(&session).await?;
     manager.stop_for_session("cli").await;
     let _ = session.disconnect().await;
     Ok(0)
 }
 
+async fn wait_for_tunnel_shutdown(session: &ConnectedSshSession) -> Result<()> {
+    let wait_closed = async {
+        while !session.handle.is_closed() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|e| BastionError::Ssh(format!("注册 SIGTERM 失败: {e}")))?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.map_err(|e| BastionError::Ssh(format!("信号等待失败: {e}")))?;
+            }
+            _ = sigterm.recv() => {}
+            _ = wait_closed => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.map_err(|e| BastionError::Ssh(format!("信号等待失败: {e}")))?;
+            }
+            _ = wait_closed => {}
+        }
+    }
+    Ok(())
+}
+
 fn cmd_keys(json: bool) -> Result<i32> {
     let keys = scan_local_ssh_keys();
-    let agent = std::env::var_os("SSH_AUTH_SOCK")
-        .map(PathBuf::from)
-        .is_some_and(|p| p.exists());
+    let agent = bastion_core::ssh_agent_available();
     if json {
         println!(
             "{}",
@@ -891,24 +978,41 @@ fn parse_target_spec(spec: &str) -> Result<(String, String, u16)> {
         Some((u, rest)) if !u.trim().is_empty() => (u.trim().to_string(), rest.trim()),
         _ => (default_user, trimmed),
     };
-    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
-        if let Ok(port_num) = p.parse::<u16>() {
-            (h.trim().to_string(), port_num)
-        } else {
-            (host_port.to_string(), 22)
-        }
-    } else {
-        (host_port.to_string(), 22)
-    };
+    let (host, port) = parse_host_port(host_port, 22);
     if host.is_empty() {
         return Err(BastionError::InvalidInput(format!("无效主机地址: {spec}")));
     }
     Ok((user, host, port))
 }
 
+/// Splits a colon-delimited OpenSSH `-L`/`-R` spec while keeping bracketed IPv6 literals
+/// like `[::1]` intact as a single token.
+fn split_forward_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_brackets = false;
+    for ch in raw.trim().chars() {
+        match ch {
+            '[' if !in_brackets && cur.is_empty() => {
+                in_brackets = true;
+            }
+            ']' if in_brackets => {
+                in_brackets = false;
+            }
+            ':' if !in_brackets => {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    tokens.push(cur);
+    tokens
+}
+
 fn parse_forward_spec(raw: &str, kind: &str) -> Result<TunnelSpec> {
-    let parts: Vec<&str> = raw.split(':').collect();
-    let (bind_host, bind_port, target_host, target_port) = match parts.as_slice() {
+    let parts = split_forward_tokens(raw);
+    let slices: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let (bind_host, bind_port, target_host, target_port) = match slices.as_slice() {
         [bp, th, tp] => (
             "127.0.0.1".to_string(),
             bp.parse::<u16>()
@@ -918,7 +1022,11 @@ fn parse_forward_spec(raw: &str, kind: &str) -> Result<TunnelSpec> {
                 .map_err(|_| BastionError::InvalidInput(format!("无效目标端口: {tp}")))?,
         ),
         [bh, bp, th, tp] => (
-            (*bh).to_string(),
+            if bh.trim().is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                (*bh).to_string()
+            },
             bp.parse::<u16>()
                 .map_err(|_| BastionError::InvalidInput(format!("无效端口: {bp}")))?,
             (*th).to_string(),
@@ -945,17 +1053,25 @@ fn parse_forward_spec(raw: &str, kind: &str) -> Result<TunnelSpec> {
 }
 
 fn parse_dynamic_spec(raw: &str) -> Result<TunnelSpec> {
-    let (bind_host, bind_port) = match raw.rsplit_once(':') {
-        Some((h, p)) => (
-            h.to_string(),
-            p.parse::<u16>()
-                .map_err(|_| BastionError::InvalidInput(format!("无效端口: {p}")))?,
-        ),
-        None => (
-            "127.0.0.1".to_string(),
-            raw.parse::<u16>()
-                .map_err(|_| BastionError::InvalidInput(format!("无效端口: {raw}")))?,
-        ),
+    let trimmed = raw.trim();
+    let (bind_host, bind_port) = if let Ok(port_only) = trimmed.parse::<u16>() {
+        ("127.0.0.1".to_string(), port_only)
+    } else {
+        let tokens = split_forward_tokens(trimmed);
+        match tokens.as_slice() {
+            [h, p] => (
+                if h.trim().is_empty() {
+                    "127.0.0.1".to_string()
+                } else {
+                    h.clone()
+                },
+                p.parse::<u16>()
+                    .map_err(|_| BastionError::InvalidInput(format!("无效端口: {p}")))?,
+            ),
+            _ => {
+                return Err(BastionError::InvalidInput(format!("无效 SOCKS5 监听地址: {raw}")));
+            }
+        }
     };
     Ok(TunnelSpec {
         id: format!("cli-socks-{}", uuid::Uuid::new_v4().simple()),
@@ -1068,5 +1184,45 @@ async fn cmd_relay(
             println!("{}", "Bastion Relay stopped.".dimmed());
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipv6_targets_and_forward_specs() {
+        let (u1, h1, p1) = parse_target_spec("ops@[::1]:2222").unwrap();
+        assert_eq!((u1.as_str(), h1.as_str(), p1), ("ops", "::1", 2222));
+
+        let (u2, h2, p2) = parse_target_spec("ops@2001:db8::1").unwrap();
+        assert_eq!((u2.as_str(), h2.as_str(), p2), ("ops", "2001:db8::1", 22));
+
+        let fwd = parse_forward_spec("[::1]:8080:[2001:db8::2]:443", "local").unwrap();
+        assert_eq!(fwd.bind_host, "::1");
+        assert_eq!(fwd.bind_port, 8080);
+        assert_eq!(fwd.target_host, "2001:db8::2");
+        assert_eq!(fwd.target_port, 443);
+
+        let dyn_v6 = parse_dynamic_spec("[::1]:1080").unwrap();
+        assert_eq!(dyn_v6.bind_host, "::1");
+        assert_eq!(dyn_v6.bind_port, 1080);
+    }
+
+    #[test]
+    fn key_event_filters_release_and_handles_extended_keys() {
+        let mut rel = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        rel.kind = KeyEventKind::Release;
+        assert_eq!(key_event_to_bytes(rel), None);
+
+        let alt_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT);
+        assert_eq!(key_event_to_bytes(alt_b), Some(vec![0x1b, b'b']));
+
+        let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(key_event_to_bytes(shift_tab), Some(b"\x1b[Z".to_vec()));
+
+        let ctrl_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+        assert_eq!(key_event_to_bytes(ctrl_space), Some(vec![0x00]));
     }
 }

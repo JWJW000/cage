@@ -1,11 +1,15 @@
+#[cfg(feature = "desktop")]
 pub mod client;
 pub mod discovery;
+#[cfg(feature = "desktop")]
 pub mod host;
 pub mod identity;
 pub mod protocol;
 pub mod relay;
 
+#[cfg(feature = "desktop")]
 pub use client::{connect_peer_and_spawn, PeerConnectRequest};
+#[cfg(feature = "desktop")]
 pub use host::{
     check_local_stream_permissions, ensure_local_macos_stream_app,
     request_local_stream_permissions, setup_local_macos_signer, ActiveIncomingPeerSession,

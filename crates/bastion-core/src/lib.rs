@@ -1,3 +1,4 @@
+#[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod keychain;
 pub mod known_hosts;

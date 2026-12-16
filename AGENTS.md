@@ -18,7 +18,7 @@
 - `crates/bastion-core/src/` — Pure-Rust engine:
   - Core & storage: `lib.rs`, `vault.rs`, `ssh_config.rs`, `keychain.rs`, `known_hosts.rs`, `local_pty.rs`, `test_server.rs`.
   - SSH subsystem: `ssh/{mod,client,sftp,tunnel,telemetry}.rs`.
-  - Remote Desktop subsystem: `desktop/{mod,stream,rdp,vnc,transport,certs,keymap,ws_bridge}.rs`.
+  - Remote Desktop subsystem (optional `desktop` feature enabled by `bastion-desktop`, excluded from lean `bastion-cli`): `desktop/{mod,stream,rdp,vnc,transport,certs,keymap,ws_bridge}.rs`.
   - Peer-to-Peer & Relay subsystem: `peer/{mod,client,discovery,host,identity,protocol,relay}.rs`.
 - `crates/bastion-cli/src/main.rs` — Companion CLI (`hosts`, `add`, `remove`, `ssh`, `exec`, `sftp`, `tunnel`, `keys`, `snippets`, `relay`, hidden `test-server`).
 - `agents/bastion-stream-macos/main.swift` — Native macOS `ScreenCaptureKit` + `VideoToolbox` H.264/HEVC streaming agent compiled into `apps/desktop/src-tauri/binaries/bastion-stream-*` by `apps/desktop/src-tauri/build.rs`.
@@ -43,9 +43,10 @@
 ## Standard Verification Commands
 
 ```bash
-# Rust core & CLI (isolated HOME, direct-first)
+# Rust core & CLI (lean CLI + full desktop feature; isolated HOME, direct-first)
 CARGO_INCREMENTAL=0 cargo clippy --locked --workspace --all-targets -- -D warnings
-CARGO_INCREMENTAL=0 cargo test --locked --workspace
+CARGO_INCREMENTAL=0 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+CARGO_INCREMENTAL=0 cargo test --locked --workspace --all-features
 CARGO_INCREMENTAL=0 cargo build --locked -p bastion-cli
 
 # macOS Swift BastionStream agent typecheck (macOS)

@@ -153,7 +153,8 @@ jobs:
       - name: Run Clippy & workspace tests
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
       - uses: pnpm/action-setup@v4
         with:
           version: 12

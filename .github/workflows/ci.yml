@@ -77,10 +77,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run workspace unit & SSH integration tests
-        run: cargo test --locked --workspace
-      - name: Run Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run workspace unit, SSH & desktop integration tests
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked --workspace --all-features
+      - name: Run Clippy (lean CLI & full desktop features)
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Build release binary
         run: cargo build --locked --release -p bastion-cli
       - name: Run Tier 1 opaque-box E2E (CLI + SSH/SFTP/Tunnel)
@@ -151,8 +155,9 @@ jobs:
           fi
       - name: Run macOS workspace tests & Clippy
         run: |
-          cargo test --locked --workspace
+          cargo test --locked --workspace --all-features
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           cargo build --locked -p bastion-cli
       - name: Run Desktop Tauri Clippy & Tests
         env:

@@ -2,11 +2,11 @@ use crate::vault::{config_dir, write_private_atomic};
 use crate::{BastionError, Result};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use ring::digest::{self, Context as Sha256Context, SHA256};
 use ring::pbkdf2::{self, PBKDF2_HMAC_SHA256};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair as _, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -163,8 +163,8 @@ pub fn pubkey_fingerprint(pubkey_b64: &str) -> String {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(pubkey_b64.trim())
         .unwrap_or_else(|_| pubkey_b64.as_bytes().to_vec());
-    let digest = Sha256::digest(&bytes);
-    hex_encode(&digest[..8])
+    let digest = digest::digest(&SHA256, &bytes);
+    hex_encode(&digest.as_ref()[..8])
 }
 
 pub fn hash_access_password(plain: &str) -> Result<String> {
@@ -347,23 +347,23 @@ pub(crate) fn sign_account_device_cert(
 /// Computes an opaque 16-hex discovery tag from `account_trust_pub_b64` so devices logged into
 /// the same account recognize each other on LAN/Tailscale without leaking plaintext usernames.
 pub fn compute_account_tag(trust_pub_b64: &str) -> String {
-    let mut h = Sha256::new();
+    let mut h = Sha256Context::new(&SHA256);
     h.update(b"bastion-account-tag-v1|");
     h.update(trust_pub_b64.trim().as_bytes());
-    let digest = h.finalize();
-    hex_encode(&digest[..8])
+    let digest = h.finish();
+    hex_encode(&digest.as_ref()[..8])
 }
 
 /// Computes an opaque 16-hex discovery tag scoped to an immutable `account_id` (e.g. `gh:<id>`),
 /// ensuring distinct GitHub users sharing the same relay signing key never collide on LAN.
 pub(crate) fn compute_scoped_account_tag(trust_pub_b64: &str, account_id: &str) -> String {
-    let mut h = Sha256::new();
+    let mut h = Sha256Context::new(&SHA256);
     h.update(b"bastion-account-tag-v2|");
     h.update(trust_pub_b64.trim().as_bytes());
     h.update(b"|");
     h.update(account_id.trim().to_ascii_lowercase().as_bytes());
-    let digest = h.finalize();
-    hex_encode(&digest[..8])
+    let digest = h.finish();
+    hex_encode(&digest.as_ref()[..8])
 }
 
 impl PeerIdentityFile {
@@ -680,6 +680,7 @@ pub(crate) fn verify_or_pin_relay_pubkey(relay_addr: &str, relay_pubkey_b64: &st
     verify_or_pin_relay_pubkey_at(&path, relay_addr, relay_pubkey_b64)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn save_identity_preserving_pins(identity: &mut PeerIdentityFile) -> Result<()> {
     let path = peer_identity_path()?;
     let _guard = IDENTITY_FILE_LOCK

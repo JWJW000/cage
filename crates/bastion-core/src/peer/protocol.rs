@@ -7,10 +7,10 @@ use crate::{BastionError, Result};
 use base64::Engine as _;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::agreement::{self, EphemeralPrivateKey, X25519};
+use ring::digest::{self, Context as Sha256Context, SHA256};
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::future::Future;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -312,12 +312,12 @@ fn server_hello_sig_input_v1(
     host_x25519_pub_b64: &str,
     host_nonce_b64: &str,
 ) -> Vec<u8> {
-    let mut h = Sha256::new();
+    let mut h = Sha256Context::new(&SHA256);
     h.update(b"bastion-peer-server-hello-v1");
     h.update(client_hello_raw);
     h.update(host_x25519_pub_b64.as_bytes());
     h.update(host_nonce_b64.as_bytes());
-    h.finalize().to_vec()
+    h.finish().as_ref().to_vec()
 }
 
 fn server_hello_sig_input_v2(client_hello_raw: &[u8], hello: &ServerHello) -> Vec<u8> {
@@ -350,7 +350,7 @@ fn server_hello_sig_input_v2(client_hello_raw: &[u8], hello: &ServerHello) -> Ve
             append_lp_bytes(&mut canonical, &[0]);
         }
     }
-    Sha256::digest(&canonical).to_vec()
+    digest::digest(&SHA256, &canonical).as_ref().to_vec()
 }
 
 fn verify_server_hello_signature(client_hello_raw: &[u8], hello: &ServerHello) -> Result<()> {
@@ -372,13 +372,13 @@ fn derive_keys(
         .decode(peer_x25519_pub_b64.trim())
         .map_err(|_| BastionError::AuthFailed("无效的 X25519 公钥".into()))?;
 
-    let mut t_hasher = Sha256::new();
+    let mut t_hasher = Sha256Context::new(&SHA256);
     t_hasher.update(b"bastion-peer-v1");
     t_hasher.update(client_hello_raw);
     t_hasher.update(server_hello_raw);
-    let transcript_vec = t_hasher.finalize();
+    let transcript_digest = t_hasher.finish();
     let mut transcript = [0u8; 32];
-    transcript.copy_from_slice(&transcript_vec);
+    transcript.copy_from_slice(transcript_digest.as_ref());
 
     let code_num =
         u32::from_be_bytes([transcript[0], transcript[1], transcript[2], transcript[3]])

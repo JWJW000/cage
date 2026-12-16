@@ -679,6 +679,7 @@ where
 
 /// Managed Host -> Relay control session supporting mid-session `RegisterHost` updates
 /// (e.g., refreshed `lan_addrs`) and graceful `watch::Receiver<bool>` shutdown.
+#[cfg(any(feature = "desktop", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_relay_host_session_managed<F, S>(
     relay_addr: &str,

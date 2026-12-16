@@ -48,7 +48,10 @@ pub use client::{
     relay_list_peers, relay_login_account, relay_logout_account, relay_open_peer_stream,
     relay_open_peer_stream_timed, relay_register_account, run_relay_host_session,
 };
-pub(crate) use client::{relay_github_device_poll_verified, run_relay_host_session_managed};
+#[cfg(feature = "desktop")]
+pub(crate) use client::relay_github_device_poll_verified;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) use client::run_relay_host_session_managed;
 #[cfg(test)]
 pub(crate) use client::estimate_relay_steady_rtt;
 pub use server::{

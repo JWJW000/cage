@@ -3,11 +3,11 @@ use crate::{BastionError, Result};
 use base64::Engine as _;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::agreement::{self, EphemeralPrivateKey, X25519};
+use ring::digest::{self, SHA256};
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
 use ring::hmac::{self, HMAC_SHA256};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 struct RelayKeyLen(usize);
 impl KeyType for RelayKeyLen {
@@ -37,9 +37,9 @@ pub(super) fn account_auth_transcript(
     append_lp_str(&mut canonical, client_x25519_pub_b64);
     append_lp_str(&mut canonical, server_x25519_pub_b64);
     append_lp_str(&mut canonical, relay_pubkey_b64);
-    let digest = Sha256::digest(&canonical);
+    let digest = digest::digest(&SHA256, &canonical);
     let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
+    out.copy_from_slice(digest.as_ref());
     out
 }
 

@@ -11,7 +11,17 @@ authors = ["bastion contributors"]
 repository = "https://github.com/JWJW000/cage"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "io-util",
+  "sync",
+  "time",
+  "process",
+  "signal",
+  "fs",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

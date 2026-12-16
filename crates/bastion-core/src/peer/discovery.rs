@@ -885,6 +885,7 @@ pub fn probe_lan_peers_for_target(
     probe_lan_peers_to_dests(my_device_id, timeout, target_device_id, None, None)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn probe_lan_peers_matching(
     my_device_id: &str,
     timeout: Duration,

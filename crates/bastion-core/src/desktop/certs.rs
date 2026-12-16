@@ -2,7 +2,7 @@ use crate::known_hosts::HostKeyCheckResult;
 use crate::vault::{config_dir, write_private_atomic};
 use crate::{BastionError, Result};
 use base64::Engine as _;
-use sha2::{Digest, Sha256};
+use ring::digest::{digest, SHA256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -20,8 +20,8 @@ pub fn default_known_rdp_certs_path() -> Option<PathBuf> {
 }
 
 pub fn cert_fingerprint_sha256(cert_der: &[u8]) -> String {
-    let digest = Sha256::digest(cert_der);
-    let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest);
+    let digest = digest(&SHA256, cert_der);
+    let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest.as_ref());
     format!("SHA256:{b64}")
 }
 

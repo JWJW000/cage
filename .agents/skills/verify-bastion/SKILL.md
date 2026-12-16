@@ -94,7 +94,11 @@ env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u AL
 
 env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
   NO_PROXY='*' HOME="$ISOLATED_HOME" RUSTUP_HOME="${REAL_HOME}/.rustup" CARGO_HOME="${REAL_HOME}/.cargo" \
-  CARGO_INCREMENTAL=0 cargo test --locked --workspace
+  CARGO_INCREMENTAL=0 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+  NO_PROXY='*' HOME="$ISOLATED_HOME" RUSTUP_HOME="${REAL_HOME}/.rustup" CARGO_HOME="${REAL_HOME}/.cargo" \
+  CARGO_INCREMENTAL=0 cargo test --locked --workspace --all-features
 ```
 
 ### B. Isolated CLI runtime drive

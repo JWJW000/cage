@@ -148,13 +148,16 @@ pub(crate) async fn resolve_desktop_jump_spec(
     tokio::task::spawn_blocking(move || {
         for h in parse_ssh_config_file(&cfg_path) {
             if h.name.eq_ignore_ascii_case(&trimmed) {
+                let acct = crate::keychain::host_account_key(&h);
                 return ResolvedJumpTarget {
                     hostname: h.hostname,
                     port: h.port,
                     username: h.username,
                     identity_file: h.identity_file,
+                    identity_files: h.identity_files,
+                    identities_only: h.identities_only,
                     nested_proxy_jump: h.proxy_jump,
-                    keychain_account: Some(format!("sshcfg:{}", h.name)),
+                    keychain_account: Some(acct),
                 };
             }
         }
@@ -174,6 +177,8 @@ pub(crate) async fn resolve_desktop_jump_spec(
             port,
             username: user,
             identity_file: None,
+            identity_files: Vec::new(),
+            identities_only: false,
             nested_proxy_jump: None,
             keychain_account: None,
         }
@@ -184,6 +189,8 @@ pub(crate) async fn resolve_desktop_jump_spec(
         port: 22,
         username: default_user.to_string(),
         identity_file: None,
+        identity_files: Vec::new(),
+        identities_only: false,
         nested_proxy_jump: None,
         keychain_account: None,
     })
@@ -236,12 +243,10 @@ pub(crate) async fn connect_desktop_transport(
             hostname: resolved.hostname,
             port: resolved.port,
             username: resolved.username,
-            auth_kind: if resolved.identity_file.is_some() {
-                "key".into()
-            } else {
-                "auto".into()
-            },
+            auth_kind: "auto".into(),
             identity_file: resolved.identity_file,
+            identity_files: resolved.identity_files,
+            identities_only: resolved.identities_only,
             proxy_jump: effective_jump,
             keepalive_secs: 20,
             host_key_policy,

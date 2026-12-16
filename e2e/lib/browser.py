@@ -3,8 +3,10 @@
 import glob
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
 import urllib.request
 
@@ -32,6 +34,7 @@ class PreviewBrowserSession:
     def __init__(self):
         self.port = find_free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
+        self._demo_dist_dir = None
         self._proc = None
         self._pw = None
         self._browser = None
@@ -50,54 +53,96 @@ class PreviewBrowserSession:
         env["NO_PROXY"] = "*"
         env["no_proxy"] = "*"
 
-        self._proc = subprocess.Popen(
-            [
-                "pnpm",
-                "--dir",
-                str(desktop_dir),
-                "preview",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.port),
-                "--strictPort",
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-
-        # Wait for preview server readiness using ProxyHandler({}) (direct-first.md)
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        deadline = time.monotonic() + 15.0
-        last_err = None
-        while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                stderr = self._proc.stderr.read().decode("utf-8", errors="replace") if self._proc.stderr else ""
-                raise RuntimeError(f"vite preview exited prematurely ({self._proc.returncode}): {stderr}")
-            try:
-                with opener.open(f"{self.base_url}/", timeout=1.0) as resp:
-                    if resp.status == 200:
-                        break
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-                time.sleep(0.15)
-        else:
-            raise RuntimeError(f"vite preview failed to start on {self.base_url}: {last_err}")
-
-        from playwright.sync_api import sync_playwright
-
-        self._pw = sync_playwright().start()
-        launch_kwargs = {"headless": True}
+        # Build an isolated VITE_DEMO_MODE=1 preview bundle in a temp directory so
+        # production apps/desktop/dist remains 100% demo-free while Tier 2 exercises ?demo=1.
+        tmp_parent = os.environ.get("E2E_TMP_ROOT") or None
+        self._demo_dist_dir = tempfile.mkdtemp(prefix="bastion-demo-dist-", dir=tmp_parent)
+        build_env = env.copy()
+        build_env["VITE_DEMO_MODE"] = "1"
         try:
-            self._browser = self._pw.chromium.launch(**launch_kwargs)
+            build_res = subprocess.run(
+                [
+                    "pnpm",
+                    "--dir",
+                    str(desktop_dir),
+                    "exec",
+                    "vite",
+                    "build",
+                    "--outDir",
+                    self._demo_dist_dir,
+                    "--emptyOutDir",
+                ],
+                env=build_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if build_res.returncode != 0:
+                raise RuntimeError(
+                    f"demo vite build failed ({build_res.returncode}): {build_res.stderr or build_res.stdout}"
+                )
+
+            self._proc = subprocess.Popen(
+                [
+                    "pnpm",
+                    "--dir",
+                    str(desktop_dir),
+                    "preview",
+                    "--outDir",
+                    self._demo_dist_dir,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self.port),
+                    "--strictPort",
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+
+            # Wait for preview server readiness using ProxyHandler({}) (direct-first.md)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            deadline = time.monotonic() + 15.0
+            last_err = None
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    stderr = (
+                        self._proc.stderr.read().decode("utf-8", errors="replace")
+                        if self._proc.stderr
+                        else ""
+                    )
+                    raise RuntimeError(
+                        f"vite preview exited prematurely ({self._proc.returncode}): {stderr}"
+                    )
+                try:
+                    with opener.open(f"{self.base_url}/", timeout=1.0) as resp:
+                        if resp.status == 200:
+                            break
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    time.sleep(0.15)
+            else:
+                raise RuntimeError(f"vite preview failed to start on {self.base_url}: {last_err}")
+
+            from playwright.sync_api import sync_playwright
+
+            self._pw = sync_playwright().start()
+            launch_kwargs = {"headless": True}
+            try:
+                self._browser = self._pw.chromium.launch(**launch_kwargs)
+            except Exception:
+                exe = _find_cached_chromium_executable()
+                if not exe:
+                    raise
+                self._browser = self._pw.chromium.launch(executable_path=exe, **launch_kwargs)
+            return self
         except Exception:
-            exe = _find_cached_chromium_executable()
-            if not exe:
-                raise
-            self._browser = self._pw.chromium.launch(executable_path=exe, **launch_kwargs)
-        return self
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, exc_type, exc, tb):
         if self._browser:
@@ -105,11 +150,13 @@ class PreviewBrowserSession:
                 self._browser.close()
             except Exception:
                 pass
+            self._browser = None
         if self._pw:
             try:
                 self._pw.stop()
             except Exception:
                 pass
+            self._pw = None
         if self._proc and self._proc.poll() is None:
             try:
                 os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
@@ -119,6 +166,10 @@ class PreviewBrowserSession:
                     os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
                 except Exception:
                     pass
+        self._proc = None
+        if self._demo_dist_dir:
+            shutil.rmtree(self._demo_dist_dir, ignore_errors=True)
+            self._demo_dist_dir = None
 
     def open_page(self, query: str = "?demo=1", viewport: dict = None, accept_downloads: bool = True):
         vp = viewport or {"width": 1280, "height": 800}

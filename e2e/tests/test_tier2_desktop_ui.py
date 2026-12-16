@@ -515,7 +515,7 @@ class TestBastionDesktopUi(unittest.TestCase):
             page.get_by_test_id("peer-github-user-code").wait_for(state="visible", timeout=3000)
             self.assertEqual(page.get_by_test_id("peer-github-user-code").inner_text().strip(), "BSTN-2026")
             page.get_by_test_id("peer-account-modal").wait_for(state="detached", timeout=5000)
-            self.assertIn("@jwjw000", page.get_by_test_id("sidebar-account-btn").inner_text())
+            self.assertIn("@octocat", page.get_by_test_id("sidebar-account-btn").inner_text())
             self.assertIn("同账号", page.get_by_test_id("peer-row-739204815").inner_text())
             self._snap(page, "10_peer_devices_dark")
 

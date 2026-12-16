@@ -391,13 +391,11 @@ async fn resolve_ssh_control_session(
         hostname: resolved.hostname,
         port: effective_port,
         username: effective_user,
-        auth_kind: if resolved.identity_file.is_some() {
-            "key".into()
-        } else {
-            "auto".into()
-        },
+        auth_kind: "auto".into(),
         password: req.password.clone(),
         identity_file: resolved.identity_file,
+        identity_files: resolved.identity_files,
+        identities_only: resolved.identities_only,
         proxy_jump: resolved.nested_proxy_jump,
         keepalive_secs: 20,
         host_key_policy: req.host_key_policy,

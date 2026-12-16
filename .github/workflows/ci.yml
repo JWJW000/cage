@@ -71,7 +71,7 @@ jobs:
           print(f"All 6 manifests synchronized at v{next(iter(unique))}")
           PY
           sh -n packaging/install.sh
-          sh -n e2e/run_e2e.sh
+          bash -n e2e/run_e2e.sh
           python3 -m py_compile e2e/lib/env.py
       - uses: dtolnay/rust-toolchain@stable
         with:

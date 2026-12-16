@@ -76,7 +76,7 @@ bash e2e/run_e2e.sh --tier all --strict-local --verbose
 ruby -c packaging/homebrew/bastion.rb
 ruby -c packaging/homebrew/Casks/bastion.rb
 sh -n packaging/install.sh
-sh -n e2e/run_e2e.sh
+bash -n e2e/run_e2e.sh
 python3 -m py_compile e2e/lib/env.py
 python3 -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml')); yaml.safe_load(open('.github/workflows/release.yml')); print('YAML OK')"
 ```

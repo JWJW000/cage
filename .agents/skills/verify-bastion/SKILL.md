@@ -179,7 +179,7 @@ BASTION_SCREENSHOT_DIR="${PROOF_DIR}/screenshots" \
 ruby -c "${REPO_ROOT}/packaging/homebrew/bastion.rb"
 ruby -c "${REPO_ROOT}/packaging/homebrew/Casks/bastion.rb"
 sh -n "${REPO_ROOT}/packaging/install.sh"
-sh -n "${REPO_ROOT}/e2e/run_e2e.sh"
+bash -n "${REPO_ROOT}/e2e/run_e2e.sh"
 python3 -m py_compile "${REPO_ROOT}/e2e/lib/env.py"
 python3 -c "import yaml; yaml.safe_load(open('${REPO_ROOT}/.github/workflows/ci.yml')); yaml.safe_load(open('${REPO_ROOT}/.github/workflows/release.yml')); print('YAML OK')"
 ```

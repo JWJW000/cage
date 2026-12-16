@@ -144,7 +144,7 @@ jobs:
           ruby -c packaging/homebrew/bastion.rb
           ruby -c packaging/homebrew/Casks/bastion.rb
           sh -n packaging/install.sh
-          sh -n e2e/run_e2e.sh
+          bash -n e2e/run_e2e.sh
           python3 -m py_compile e2e/lib/env.py
       - uses: dtolnay/rust-toolchain@stable
         with:

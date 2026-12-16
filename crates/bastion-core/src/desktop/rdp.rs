@@ -1,9 +1,11 @@
-use super::certs::{default_known_rdp_certs_path, trust_rdp_cert_at, verify_rdp_cert_at};
+use super::certs::{
+    default_known_rdp_certs_path, trust_rdp_cert_at_scoped, verify_rdp_cert_at_scoped,
+};
 use super::keymap::dom_code_to_scancode;
 use super::transport::connect_desktop_transport;
 use super::{
-    encode_clipboard_frame, encode_resize_frame, encode_rgba_rect_frame, DesktopConnectRequest,
-    DesktopFrameSender, DesktopInputEvent,
+    encode_clipboard_frame, encode_resize_frame, DesktopConnectRequest, DesktopFrameSender,
+    DesktopInputEvent, FRAME_TYPE_RGBA_RECT,
 };
 use crate::known_hosts::HostKeyCheckResult;
 use crate::ssh::{ConnectHooks, ConnectedSshSession, HostKeyPolicy, TerminalExitEvent};
@@ -38,7 +40,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const RDP_FRAME_PACING: Duration = Duration::from_millis(16);
-const MAX_CLIPBOARD_BYTES: usize = 512 * 1024;
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const MAX_DIRTY_RECTS: usize = 16;
+const DIRTY_MERGE_PAD: u16 = 8;
+const DIRTY_MAX_WASTE_PIXELS: u64 = 4096;
+const DEACTIVATE_ALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 enum CliprdrEvent {
@@ -164,19 +170,138 @@ fn decode_ansi_clipboard(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).replace("\r\n", "\n")
 }
 
-fn union_rect(
-    acc: Option<InclusiveRectangle>,
-    next: InclusiveRectangle,
-) -> Option<InclusiveRectangle> {
-    Some(match acc {
-        Some(a) => InclusiveRectangle {
-            left: a.left.min(next.left),
-            top: a.top.min(next.top),
-            right: a.right.max(next.right),
-            bottom: a.bottom.max(next.bottom),
-        },
-        None => next,
-    })
+fn rect_area(r: &InclusiveRectangle) -> u64 {
+    if r.right < r.left || r.bottom < r.top {
+        return 0;
+    }
+    (u64::from(r.right - r.left) + 1) * (u64::from(r.bottom - r.top) + 1)
+}
+
+fn rect_union(a: &InclusiveRectangle, b: &InclusiveRectangle) -> InclusiveRectangle {
+    InclusiveRectangle {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+fn rects_overlap_or_near(a: &InclusiveRectangle, b: &InclusiveRectangle, pad: u16) -> bool {
+    a.left <= b.right.saturating_add(pad)
+        && b.left <= a.right.saturating_add(pad)
+        && a.top <= b.bottom.saturating_add(pad)
+        && b.top <= a.bottom.saturating_add(pad)
+}
+
+fn rect_merge_waste(a: &InclusiveRectangle, b: &InclusiveRectangle) -> u64 {
+    let u = rect_union(a, b);
+    let union_area = rect_area(&u);
+    let sum_area = rect_area(a) + rect_area(b);
+    union_area.saturating_sub(sum_area)
+}
+
+/// Bounded collection of disjoint dirty rectangles.
+/// Prevents opposite-corner updates (e.g. cursor + taskbar clock) from collapsing into a single
+/// full-screen AABB (~13 MB uncompressed RGBA), merging only overlapping/low-waste rects.
+#[derive(Debug, Default)]
+struct DirtyRectTracker {
+    rects: Vec<InclusiveRectangle>,
+}
+
+impl DirtyRectTracker {
+    fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.rects.clear();
+    }
+
+    fn drain(&mut self) -> std::vec::Drain<'_, InclusiveRectangle> {
+        self.rects.drain(..)
+    }
+
+    fn push(&mut self, mut next: InclusiveRectangle) {
+        if next.right < next.left || next.bottom < next.top {
+            return;
+        }
+        // Iteratively merge `next` with any overlapping, adjacent, or minimal-waste rect
+        loop {
+            let mut merged_idx = None;
+            for (idx, existing) in self.rects.iter().enumerate() {
+                if rects_overlap_or_near(existing, &next, DIRTY_MERGE_PAD)
+                    || rect_merge_waste(existing, &next) <= DIRTY_MAX_WASTE_PIXELS
+                {
+                    merged_idx = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = merged_idx {
+                let existing = self.rects.swap_remove(idx);
+                next = rect_union(&existing, &next);
+            } else {
+                break;
+            }
+        }
+
+        self.rects.push(next);
+
+        // Enforce hard cap by merging only the minimum-waste pair
+        while self.rects.len() > MAX_DIRTY_RECTS {
+            let mut best_pair = (0usize, 1usize);
+            let mut best_waste = u64::MAX;
+            for i in 0..self.rects.len() {
+                for j in (i + 1)..self.rects.len() {
+                    let waste = rect_merge_waste(&self.rects[i], &self.rects[j]);
+                    if waste < best_waste {
+                        best_waste = waste;
+                        best_pair = (i, j);
+                    }
+                }
+            }
+            let (i, j) = best_pair;
+            let b = self.rects.swap_remove(j);
+            self.rects[i] = rect_union(&self.rects[i], &b);
+        }
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn resolve_rdp_cert_scope(req: &DesktopConnectRequest, has_existing_tunnel: bool) -> Option<String> {
+    if let Some(jump) = req.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("jump:{jump}"));
+    }
+    let host_trim = req.hostname.trim();
+    let is_loopback = host_trim == "127.0.0.1"
+        || host_trim == "::1"
+        || host_trim.eq_ignore_ascii_case("localhost");
+    if has_existing_tunnel || req.tunnel_session_id.is_some() || is_loopback {
+        if let Some(hid) = req.host_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(format!("host:{hid}"));
+        }
+        if let Some(name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(format!("tunnel:{name}"));
+        }
+        if let Some(tid) = req
+            .tunnel_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!("tunnel:{tid}"));
+        }
+    }
+    None
 }
 
 static RUSTLS_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
@@ -188,7 +313,7 @@ fn ensure_rustls_ring_provider() {
     });
 }
 
-fn extract_packed_rgba_rect(image: &DecodedImage, rect: &InclusiveRectangle) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
+fn extract_rgba_rect_frame(image: &DecodedImage, rect: &InclusiveRectangle) -> Option<Vec<u8>> {
     let img_w = image.width();
     let img_h = image.height();
     if img_w == 0 || img_h == 0 {
@@ -207,15 +332,21 @@ fn extract_packed_rgba_rect(image: &DecodedImage, rect: &InclusiveRectangle) -> 
     let stride = image.stride();
     let data = image.data();
     let row_len = usize::from(w) * bpp;
-    let mut packed = Vec::with_capacity(row_len * usize::from(h));
+    // Write the 9-byte FRAME_TYPE_RGBA_RECT header directly to eliminate a second full-frame copy
+    let mut out = Vec::with_capacity(9 + row_len * usize::from(h));
+    out.push(FRAME_TYPE_RGBA_RECT);
+    out.extend_from_slice(&left.to_le_bytes());
+    out.extend_from_slice(&top.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
     for row in top..=bottom {
         let row_start = usize::from(row) * stride + usize::from(left) * bpp;
         let row_end = row_start + row_len;
         if row_end <= data.len() {
-            packed.extend_from_slice(&data[row_start..row_end]);
+            out.extend_from_slice(&data[row_start..row_end]);
         }
     }
-    Some((left, top, w, h, packed))
+    Some(out)
 }
 
 fn build_rdp_config(req: &DesktopConnectRequest) -> connector::Config {
@@ -298,6 +429,7 @@ pub async fn connect_and_spawn(
     ensure_rustls_ring_provider();
 
     let default_ssh_user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+    let has_existing_tunnel = existing_tunnel.is_some();
     let (stream, local_addr) = connect_desktop_transport(
         &req.hostname,
         req.port,
@@ -306,6 +438,7 @@ pub async fn connect_and_spawn(
         &default_ssh_user,
         req.host_key_policy,
         req.known_hosts_path.clone(),
+        req.ssh_config_path.as_deref(),
         hooks,
     )
     .await?;
@@ -343,24 +476,31 @@ pub async fn connect_and_spawn(
         .or_else(default_known_rdp_certs_path);
     let host_for_cb = req.hostname.trim().to_string();
     let port_for_cb = req.port;
+    let cert_scope = resolve_rdp_cert_scope(req, has_existing_tunnel);
     let policy = req.host_key_policy;
 
     let validation_cb: ironrdp_tls::CertificateValidationCallback = Arc::new(
         move |cert_der: &[u8], _endpoint: &str, _err_desc: &str| {
             let check = match certs_path.as_deref() {
-                Some(p) => verify_rdp_cert_at(p, &host_for_cb, port_for_cb, cert_der),
-                None => HostKeyCheckResult::Unknown {
+                Some(p) => verify_rdp_cert_at_scoped(
+                    p,
+                    cert_scope.as_deref(),
+                    &host_for_cb,
+                    port_for_cb,
+                    cert_der,
+                ),
+                None => Ok(HostKeyCheckResult::Unknown {
                     key_type: "TLS-X509".into(),
                     fingerprint: super::certs::cert_fingerprint_sha256(cert_der),
-                },
+                }),
             };
             match check {
-                HostKeyCheckResult::Verified { .. } => true,
-                HostKeyCheckResult::Mismatch {
+                Ok(HostKeyCheckResult::Verified { .. }) => true,
+                Ok(HostKeyCheckResult::Mismatch {
                     key_type,
                     expected_fingerprint,
                     actual_fingerprint,
-                } => {
+                }) => {
                     if let Ok(mut slot) = cert_error_cb.lock() {
                         *slot = Some(BastionError::HostKeyMismatch {
                             host: host_for_cb.clone(),
@@ -372,14 +512,25 @@ pub async fn connect_and_spawn(
                     }
                     false
                 }
-                HostKeyCheckResult::Unknown {
+                Ok(HostKeyCheckResult::Unknown {
                     key_type,
                     fingerprint,
-                } => match policy {
+                }) => match policy {
                     HostKeyPolicy::AcceptOnce => true,
                     HostKeyPolicy::TrustAndSave => {
                         if let Some(ref p) = certs_path {
-                            let _ = trust_rdp_cert_at(p, &host_for_cb, port_for_cb, cert_der);
+                            if let Err(err) = trust_rdp_cert_at_scoped(
+                                p,
+                                cert_scope.as_deref(),
+                                &host_for_cb,
+                                port_for_cb,
+                                cert_der,
+                            ) {
+                                if let Ok(mut slot) = cert_error_cb.lock() {
+                                    *slot = Some(err);
+                                }
+                                return false;
+                            }
                         }
                         true
                     }
@@ -395,6 +546,21 @@ pub async fn connect_and_spawn(
                         false
                     }
                 },
+                #[allow(unreachable_patterns)]
+                Ok(other) => {
+                    if let Ok(mut slot) = cert_error_cb.lock() {
+                        *slot = Some(BastionError::SafetyBlocked(format!(
+                            "校验 RDP 证书状态异常: {other:?}"
+                        )));
+                    }
+                    false
+                }
+                Err(err) => {
+                    if let Ok(mut slot) = cert_error_cb.lock() {
+                        *slot = Some(err);
+                    }
+                    false
+                }
             }
         },
     );
@@ -481,7 +647,7 @@ pub async fn connect_and_spawn(
         let mut reason = "远程桌面连接已关闭".to_string();
         let mut cliprdr_ready = false;
         let mut local_clipboard = String::new();
-        let mut pending_dirty: Option<InclusiveRectangle> = None;
+        let mut pending_dirty = DirtyRectTracker::default();
         let mut last_frame_flush = Instant::now() - RDP_FRAME_PACING;
         let mut frame_ticker = tokio::time::interval(RDP_FRAME_PACING);
         frame_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -630,15 +796,15 @@ pub async fn connect_and_spawn(
                                 }
                             }
                             DesktopInputEvent::Refresh => {
-                                pending_dirty = None;
+                                pending_dirty.clear();
                                 let full = InclusiveRectangle {
                                     left: 0,
                                     top: 0,
                                     right: image.width().saturating_sub(1),
                                     bottom: image.height().saturating_sub(1),
                                 };
-                                if let Some((x, y, w, h, rgba)) = extract_packed_rgba_rect(&image, &full) {
-                                    if !(frame_tx)(encode_rgba_rect_frame(x, y, w, h, &rgba)) {
+                                if let Some(frame) = extract_rgba_rect_frame(&image, &full) {
+                                    if !(frame_tx)(frame) {
                                         reason = "用户主动断开".into();
                                         break 'session;
                                     }
@@ -646,8 +812,9 @@ pub async fn connect_and_spawn(
                                 }
                             }
                             DesktopInputEvent::ClipboardText { text } => {
+                                let capped = truncate_utf8_bytes(&text, MAX_CLIPBOARD_BYTES).to_string();
                                 if cliprdr_ready {
-                                    local_clipboard = text;
+                                    local_clipboard = capped;
                                     let formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
                                     if let Some(msgs) = active_stage
                                         .get_svc_processor::<CliprdrClient>()
@@ -685,8 +852,8 @@ pub async fn connect_and_spawn(
                                     }
                                 } else {
                                     // Fallback: type clipboard text as RDP Unicode events when CLIPRDR is inactive
-                                    let mut ops = Vec::with_capacity(text.chars().count() * 2);
-                                    for ch in text.chars().take(2048) {
+                                    let mut ops = Vec::with_capacity(capped.chars().count().min(2048) * 2);
+                                    for ch in capped.chars().take(2048) {
                                         ops.push(Operation::UnicodeKeyPressed(ch));
                                         ops.push(Operation::UnicodeKeyReleased(ch));
                                     }
@@ -724,16 +891,16 @@ pub async fn connect_and_spawn(
                         }
                     }
                 }
-                _ = frame_ticker.tick(), if pending_dirty.is_some() => {
-                    if let Some(rect) = pending_dirty.take() {
-                        if let Some((x, y, w, h, rgba)) = extract_packed_rgba_rect(&image, &rect) {
-                            if !(frame_tx)(encode_rgba_rect_frame(x, y, w, h, &rgba)) {
+                _ = frame_ticker.tick(), if !pending_dirty.is_empty() => {
+                    for rect in pending_dirty.drain() {
+                        if let Some(frame) = extract_rgba_rect_frame(&image, &rect) {
+                            if !(frame_tx)(frame) {
                                 reason = "用户主动断开".into();
                                 break 'session;
                             }
-                            last_frame_flush = Instant::now();
                         }
                     }
+                    last_frame_flush = Instant::now();
                 }
                 pdu_res = tls_framed.read_pdu() => {
                     let (action, payload) = match pdu_res {
@@ -759,24 +926,41 @@ pub async fn connect_and_spawn(
                                 }
                             }
                             ActiveStageOutput::GraphicsUpdate(rect) => {
-                                pending_dirty = union_rect(pending_dirty, rect);
+                                pending_dirty.push(rect);
                             }
                             ActiveStageOutput::Terminate(graceful) => {
                                 reason = format!("远端断开连接 ({})", graceful.description());
                                 break 'session;
                             }
                             ActiveStageOutput::DeactivateAll(mut cas) => {
-                                pending_dirty = None;
+                                pending_dirty.clear();
                                 // Handle Windows / xrdp resolution change & reactivation sequence
+                                // with a 15s hard deadline and cancellation support on `input_rx`.
                                 let mut buf = WriteBuf::new();
+                                let deadline = tokio::time::Instant::now() + DEACTIVATE_ALL_TIMEOUT;
                                 loop {
-                                    let written = match single_sequence_step_read(
-                                        &mut tls_framed,
-                                        &mut *cas,
-                                        &mut buf,
-                                    )
-                                    .await
-                                    {
+                                    let step_res = tokio::select! {
+                                        biased;
+                                        _ = tokio::time::sleep_until(deadline) => {
+                                            reason = "RDP 重协商超时".into();
+                                            break 'session;
+                                        }
+                                        maybe_in = input_rx.recv() => {
+                                            match maybe_in {
+                                                None | Some(DesktopInputEvent::Close) => {
+                                                    reason = "用户主动断开".into();
+                                                    break 'session;
+                                                }
+                                                Some(_) => continue,
+                                            }
+                                        }
+                                        res = single_sequence_step_read(
+                                            &mut tls_framed,
+                                            &mut *cas,
+                                            &mut buf,
+                                        ) => res,
+                                    };
+                                    let written = match step_res {
                                         Ok(w) => w,
                                         Err(e) => {
                                             reason = format!("RDP 重协商失败: {e}");
@@ -827,16 +1011,16 @@ pub async fn connect_and_spawn(
                         }
                     }
                     // Zero-latency flush for first interactive update after idle
-                    if pending_dirty.is_some() && last_frame_flush.elapsed() >= RDP_FRAME_PACING {
-                        if let Some(rect) = pending_dirty.take() {
-                            if let Some((x, y, w, h, rgba)) = extract_packed_rgba_rect(&image, &rect) {
-                                if !(frame_tx)(encode_rgba_rect_frame(x, y, w, h, &rgba)) {
+                    if !pending_dirty.is_empty() && last_frame_flush.elapsed() >= RDP_FRAME_PACING {
+                        for rect in pending_dirty.drain() {
+                            if let Some(frame) = extract_rgba_rect_frame(&image, &rect) {
+                                if !(frame_tx)(frame) {
                                     reason = "用户主动断开".into();
                                     break 'session;
                                 }
-                                last_frame_flush = Instant::now();
                             }
                         }
+                        last_frame_flush = Instant::now();
                     }
                 }
             }
@@ -851,7 +1035,7 @@ pub async fn connect_and_spawn(
 async fn handle_active_outputs<S>(
     outputs: Vec<ActiveStageOutput>,
     framed: &mut TokioFramed<S>,
-    pending_dirty: &mut Option<InclusiveRectangle>,
+    pending_dirty: &mut DirtyRectTracker,
 ) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync,
@@ -864,7 +1048,7 @@ where
                 }
             }
             ActiveStageOutput::GraphicsUpdate(rect) => {
-                *pending_dirty = union_rect(pending_dirty.take(), rect);
+                pending_dirty.push(rect);
             }
             _ => {}
         }
@@ -984,23 +1168,55 @@ mod tests {
     }
 
     #[test]
-    fn dirty_rect_union_coalesces_bounds() {
-        let a = InclusiveRectangle {
-            left: 100,
-            top: 50,
-            right: 200,
-            bottom: 120,
-        };
-        let b = InclusiveRectangle {
-            left: 80,
-            top: 90,
-            right: 320,
-            bottom: 240,
-        };
-        let merged = union_rect(union_rect(None, a), b).unwrap();
-        assert_eq!(merged.left, 80);
-        assert_eq!(merged.top, 50);
-        assert_eq!(merged.right, 320);
-        assert_eq!(merged.bottom, 240);
+    fn dirty_rect_tracker_keeps_opposite_corners_disjoint_and_merges_overlaps() {
+        let mut tracker = DirtyRectTracker::default();
+        // Top-left cursor update (32x32) + bottom-right taskbar clock (100x30)
+        tracker.push(InclusiveRectangle {
+            left: 10,
+            top: 10,
+            right: 41,
+            bottom: 41,
+        });
+        tracker.push(InclusiveRectangle {
+            left: 2400,
+            top: 1360,
+            right: 2499,
+            bottom: 1389,
+        });
+        assert_eq!(
+            tracker.rects.len(),
+            2,
+            "opposite-corner updates must NOT collapse into full-screen AABB"
+        );
+        let total_px: u64 = tracker.rects.iter().map(rect_area).sum();
+        assert_eq!(total_px, 32 * 32 + 100 * 30);
+
+        // Overlapping rect near top-left merges cleanly with the top-left rect only
+        tracker.push(InclusiveRectangle {
+            left: 35,
+            top: 20,
+            right: 80,
+            bottom: 60,
+        });
+        assert_eq!(tracker.rects.len(), 2);
+        let top_left = tracker.rects.iter().find(|r| r.left == 10).unwrap();
+        assert_eq!((top_left.left, top_left.top, top_left.right, top_left.bottom), (10, 10, 80, 60));
+    }
+
+    #[test]
+    fn dirty_rect_tracker_respects_hard_cap() {
+        let mut tracker = DirtyRectTracker::default();
+        for i in 0..30u16 {
+            let x = i * 100;
+            let y = (i % 5) * 200;
+            tracker.push(InclusiveRectangle {
+                left: x,
+                top: y,
+                right: x + 20,
+                bottom: y + 20,
+            });
+        }
+        assert!(tracker.rects.len() <= MAX_DIRTY_RECTS);
+        assert!(!tracker.is_empty());
     }
 }

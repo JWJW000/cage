@@ -1,8 +1,9 @@
-use crate::ssh::client::{connect_tcp_fast, lazy_keychain_resolver, resolve_jump_spec};
+use crate::ssh::client::{connect_tcp_fast, lazy_keychain_resolver, resolve_jump_spec, ResolvedJumpTarget};
 use crate::ssh::{ConnectHooks, ConnectRequest, ConnectedSshSession, HostKeyPolicy};
+use crate::ssh_config::parse_ssh_config_file;
 use crate::{BastionError, Result};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -113,7 +114,13 @@ pub(crate) async fn open_tunneled_stream(
     let (client_end, mut bridge_end) = tokio::io::duplex(256 * 1024);
     let mut ssh_stream = tcpip_ch.into_stream();
     let pump_task = tokio::spawn(async move {
-        let _ = tokio::io::copy_bidirectional(&mut bridge_end, &mut ssh_stream).await;
+        let _ = tokio::io::copy_bidirectional_with_sizes(
+            &mut bridge_end,
+            &mut ssh_stream,
+            64 * 1024,
+            64 * 1024,
+        )
+        .await;
     });
 
     let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -127,6 +134,61 @@ pub(crate) async fn open_tunneled_stream(
     ))
 }
 
+pub(crate) async fn resolve_desktop_jump_spec(
+    spec: &str,
+    default_user: &str,
+    ssh_config_path: Option<&Path>,
+) -> ResolvedJumpTarget {
+    let Some(cfg_path) = ssh_config_path else {
+        return resolve_jump_spec(spec, default_user).await;
+    };
+    let trimmed = spec.trim().to_string();
+    let fallback_user = default_user.to_string();
+    let cfg_path = cfg_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        for h in parse_ssh_config_file(&cfg_path) {
+            if h.name.eq_ignore_ascii_case(&trimmed) {
+                return ResolvedJumpTarget {
+                    hostname: h.hostname,
+                    port: h.port,
+                    username: h.username,
+                    identity_file: h.identity_file,
+                    nested_proxy_jump: h.proxy_jump,
+                    keychain_account: Some(format!("sshcfg:{}", h.name)),
+                };
+            }
+        }
+        let (user, rest) = match trimmed.split_once('@') {
+            Some((u, r)) => (u.trim().to_string(), r.trim()),
+            None => (fallback_user, trimmed.as_str()),
+        };
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(port_num) if port_num > 0 => (h.trim().to_string(), port_num),
+                _ => (rest.to_string(), 22),
+            },
+            None => (rest.to_string(), 22),
+        };
+        ResolvedJumpTarget {
+            hostname: host,
+            port,
+            username: user,
+            identity_file: None,
+            nested_proxy_jump: None,
+            keychain_account: None,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| ResolvedJumpTarget {
+        hostname: spec.trim().to_string(),
+        port: 22,
+        username: default_user.to_string(),
+        identity_file: None,
+        nested_proxy_jump: None,
+        keychain_account: None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect_desktop_transport(
     host: &str,
@@ -136,6 +198,7 @@ pub(crate) async fn connect_desktop_transport(
     default_ssh_user: &str,
     host_key_policy: HostKeyPolicy,
     known_hosts_path: Option<PathBuf>,
+    ssh_config_path: Option<&Path>,
     hooks: &ConnectHooks,
 ) -> Result<(DesktopStream, SocketAddr)> {
     let clean_host = host.trim();
@@ -166,7 +229,8 @@ pub(crate) async fn connect_desktop_transport(
         };
 
         hooks.emit("proxy_jump", Some(immediate_hop.to_string()));
-        let resolved = resolve_jump_spec(immediate_hop, default_ssh_user).await;
+        let resolved =
+            resolve_desktop_jump_spec(immediate_hop, default_ssh_user, ssh_config_path).await;
         let effective_jump = remaining_jumps.or(resolved.nested_proxy_jump);
         let jump_req = ConnectRequest {
             hostname: resolved.hostname,

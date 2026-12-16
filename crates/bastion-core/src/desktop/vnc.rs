@@ -9,8 +9,8 @@ use crate::{BastionError, Result};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 use vnc::{
     ClientKeyEvent, ClientMouseEvent, PixelFormat, VncConnector, VncEncoding, VncError, VncEvent,
@@ -18,18 +18,30 @@ use vnc::{
 };
 
 const APPLE_RFB_BANNER: &[u8; 12] = b"RFB 003.889\n";
+const MAX_VNC_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 struct PrefixedStream<S> {
-    prefix: [u8; 12],
+    prefix: Vec<u8>,
     pos: usize,
+    swallow_write_bytes: usize,
     inner: S,
 }
 
 impl<S> PrefixedStream<S> {
     fn new(prefix: [u8; 12], inner: S) -> Self {
         Self {
+            prefix: prefix.to_vec(),
+            pos: 0,
+            swallow_write_bytes: 0,
+            inner,
+        }
+    }
+
+    fn with_handshake_replay(prefix: Vec<u8>, swallow_write_bytes: usize, inner: S) -> Self {
+        Self {
             prefix,
             pos: 0,
+            swallow_write_bytes,
             inner,
         }
     }
@@ -59,7 +71,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        if this.swallow_write_bytes > 0 {
+            let swallowed = this.swallow_write_bytes.min(buf.len());
+            this.swallow_write_bytes -= swallowed;
+            return Poll::Ready(Ok(swallowed));
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -69,6 +87,77 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
+}
+
+/// Refuses `SecurityType::None (1)` downgrade when the caller configured a VNC password.
+/// Performs the RFB version echo + security-type list inspection upfront and returns a replay
+/// `PrefixedStream` with `SecurityType::None` stripped so `vnc-rs` cannot silently downgrade.
+async fn guard_vnc_security_negotiation<S>(
+    mut stream: S,
+    banner: [u8; 12],
+    has_password: bool,
+) -> Result<PrefixedStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !has_password {
+        return Ok(PrefixedStream::new(banner, stream));
+    }
+
+    let (client_version, is_rfb33): (&[u8; 12], bool) = match &banner {
+        b"RFB 003.003\n" => (b"RFB 003.003\n", true),
+        b"RFB 003.007\n" => (b"RFB 003.007\n", false),
+        _ => (b"RFB 003.008\n", false),
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), stream.write_all(client_version))
+        .await
+        .map_err(|_| BastionError::Desktop("发送 VNC 握手版本超时".into()))?
+        .map_err(|e| BastionError::Desktop(format!("发送 VNC 握手版本失败: {e}")))?;
+
+    let mut replay = Vec::with_capacity(24);
+    replay.extend_from_slice(&banner);
+
+    if is_rfb33 {
+        let mut sec_bytes = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut sec_bytes))
+            .await
+            .map_err(|_| BastionError::Desktop("读取 VNC 认证方式超时".into()))?
+            .map_err(|e| BastionError::Desktop(format!("读取 VNC 认证方式失败: {e}")))?;
+        let sec_type = u32::from_be_bytes(sec_bytes);
+        if sec_type == 1 {
+            return Err(BastionError::AuthFailed(
+                "VNC 服务端尝试降级为无认证模式，已拒绝连接".into(),
+            ));
+        }
+        replay.extend_from_slice(&sec_bytes);
+    } else {
+        let mut count_buf = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut count_buf))
+            .await
+            .map_err(|_| BastionError::Desktop("读取 VNC 认证方式列表超时".into()))?
+            .map_err(|e| BastionError::Desktop(format!("读取 VNC 认证方式列表失败: {e}")))?;
+        let count = usize::from(count_buf[0]);
+        if count == 0 {
+            replay.push(0);
+        } else {
+            let mut sec_types = vec![0u8; count];
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut sec_types))
+                .await
+                .map_err(|_| BastionError::Desktop("读取 VNC 认证方式详情超时".into()))?
+                .map_err(|e| BastionError::Desktop(format!("读取 VNC 认证方式详情失败: {e}")))?;
+            let filtered: Vec<u8> = sec_types.into_iter().filter(|&t| t != 1).collect();
+            if filtered.is_empty() {
+                return Err(BastionError::AuthFailed(
+                    "VNC 服务端尝试降级为无认证模式，已拒绝连接".into(),
+                ));
+            }
+            replay.push(filtered.len() as u8);
+            replay.extend_from_slice(&filtered);
+        }
+    }
+
+    Ok(PrefixedStream::with_handshake_replay(replay, 12, stream))
 }
 
 fn vnc_button_bit(button: u8) -> u8 {
@@ -99,6 +188,7 @@ pub async fn connect_and_spawn(
         &default_user,
         req.host_key_policy,
         req.known_hosts_path.clone(),
+        req.ssh_config_path.as_deref(),
         hooks,
     )
     .await?;
@@ -122,7 +212,7 @@ pub async fn connect_and_spawn(
         ));
     }
 
-    let prefixed = PrefixedStream::new(banner, stream);
+    let prefixed = guard_vnc_security_negotiation(stream, banner, has_password).await?;
 
     let mut connector = VncConnector::new(prefixed)
         .set_version(VncVersion::RFB38)
@@ -160,7 +250,7 @@ pub async fn connect_and_spawn(
         .map_err(|_| BastionError::Desktop("VNC 握手认证超时".into()))?
         .map_err(|e| map_vnc_error(e, is_apple_ard))?;
 
-    let client = started.finish().map_err(|e| map_vnc_error(e, is_apple_ard))?;
+    let client = Arc::new(started.finish().map_err(|e| map_vnc_error(e, is_apple_ard))?);
 
     hooks.emit("opening_shell", None);
 
@@ -207,73 +297,75 @@ pub async fn connect_and_spawn(
             return;
         }
 
+        let mut refresh_in_flight = true;
+        let mut last_refresh_at = Instant::now();
+
         for ev in initial_events {
+            if is_vnc_framebuffer_update(&ev) {
+                refresh_in_flight = false;
+            }
             if !forward_vnc_event(ev, &frame_tx) {
                 let _ = client.close().await;
                 return;
             }
         }
 
+        // Serialized off-loop resize worker: `resize_desktop` awaits server confirmation while
+        // `recv_event()` must keep draining `output_ch` (2-slot buffer), avoiding the 5s deadlock.
+        let (resize_tx, mut resize_rx) = tokio::sync::watch::channel::<Option<(u16, u16)>>(None);
+        let resize_client = Arc::clone(&client);
+        let resize_task = tokio::spawn(async move {
+            while resize_rx.changed().await.is_ok() {
+                let target = *resize_rx.borrow_and_update();
+                if let Some((w, h)) = target {
+                    let _ = resize_client.resize_desktop(w, h).await;
+                }
+            }
+        });
+
         let mut refresh_ticker = tokio::time::interval(Duration::from_millis(33));
         refresh_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        loop {
+        'session: loop {
             tokio::select! {
                 biased;
                 maybe_in = input_rx.recv() => {
-                    let Some(ev) = maybe_in else {
+                    let Some(first_ev) = maybe_in else {
                         reason = "用户主动断开".into();
-                        break;
+                        break 'session;
                     };
-                    match ev {
-                        DesktopInputEvent::Close => {
-                            reason = "用户主动断开".into();
-                            break;
-                        }
-                        DesktopInputEvent::MouseMove { x, y } => {
-                            let _ = client
-                                .input(X11Event::PointerEvent(ClientMouseEvent {
-                                    position_x: x,
-                                    position_y: y,
-                                    bottons: button_mask,
-                                }))
-                                .await;
-                        }
-                        DesktopInputEvent::MouseButton { x, y, button, pressed } => {
-                            let bit = vnc_button_bit(button);
-                            if pressed {
-                                button_mask |= bit;
-                            } else {
-                                button_mask &= !bit;
+
+                    // Coalesce bursts of consecutive MouseMove events to the latest coordinate
+                    let mut events = Vec::with_capacity(4);
+                    if let DesktopInputEvent::MouseMove { mut x, mut y } = first_ev {
+                        let mut trailing: Option<DesktopInputEvent> = None;
+                        while let Ok(next_ev) = input_rx.try_recv() {
+                            match next_ev {
+                                DesktopInputEvent::MouseMove { x: nx, y: ny } => {
+                                    x = nx;
+                                    y = ny;
+                                }
+                                other => {
+                                    trailing = Some(other);
+                                    break;
+                                }
                             }
-                            let _ = client
-                                .input(X11Event::PointerEvent(ClientMouseEvent {
-                                    position_x: x,
-                                    position_y: y,
-                                    bottons: button_mask,
-                                }))
-                                .await;
                         }
-                        DesktopInputEvent::MouseWheel { x, y, delta_x, delta_y } => {
-                            let wheel_bit = if delta_y < 0 {
-                                1u8 << 3 // RFB button 4: scroll up
-                            } else if delta_y > 0 {
-                                1u8 << 4 // RFB button 5: scroll down
-                            } else if delta_x < 0 {
-                                1u8 << 5 // RFB button 6: scroll left
-                            } else if delta_x > 0 {
-                                1u8 << 6 // RFB button 7: scroll right
-                            } else {
-                                0
-                            };
-                            if wheel_bit != 0 {
-                                let _ = client
-                                    .input(X11Event::PointerEvent(ClientMouseEvent {
-                                        position_x: x,
-                                        position_y: y,
-                                        bottons: button_mask | wheel_bit,
-                                    }))
-                                    .await;
+                        events.push(DesktopInputEvent::MouseMove { x, y });
+                        if let Some(other) = trailing {
+                            events.push(other);
+                        }
+                    } else {
+                        events.push(first_ev);
+                    }
+
+                    for ev in events {
+                        match ev {
+                            DesktopInputEvent::Close => {
+                                reason = "用户主动断开".into();
+                                break 'session;
+                            }
+                            DesktopInputEvent::MouseMove { x, y } => {
                                 let _ = client
                                     .input(X11Event::PointerEvent(ClientMouseEvent {
                                         position_x: x,
@@ -282,26 +374,118 @@ pub async fn connect_and_spawn(
                                     }))
                                     .await;
                             }
-                        }
-                        DesktopInputEvent::Key { code, key, pressed } => {
-                            if let Some(ks) = dom_key_to_x11_keysym(&code, &key) {
+                            DesktopInputEvent::MouseButton { x, y, button, pressed } => {
+                                let bit = vnc_button_bit(button);
+                                if pressed {
+                                    button_mask |= bit;
+                                } else {
+                                    button_mask &= !bit;
+                                }
                                 let _ = client
-                                    .input(X11Event::KeyEvent(ClientKeyEvent {
-                                        keycode: ks,
-                                        down: pressed,
+                                    .input(X11Event::PointerEvent(ClientMouseEvent {
+                                        position_x: x,
+                                        position_y: y,
+                                        bottons: button_mask,
                                     }))
                                     .await;
                             }
-                        }
-                        DesktopInputEvent::UnicodeText { text } => {
-                            for ch in text.chars() {
-                                if let Some(ks) = char_to_x11_keysym(ch) {
+                            DesktopInputEvent::MouseWheel { x, y, delta_x, delta_y } => {
+                                if delta_y != 0 {
+                                    let bit = if delta_y < 0 { 1u8 << 3 } else { 1u8 << 4 };
+                                    let notches = (delta_y.unsigned_abs() / 36).clamp(1, 6);
+                                    for _ in 0..notches {
+                                        let _ = client
+                                            .input(X11Event::PointerEvent(ClientMouseEvent {
+                                                position_x: x,
+                                                position_y: y,
+                                                bottons: button_mask | bit,
+                                            }))
+                                            .await;
+                                        let _ = client
+                                            .input(X11Event::PointerEvent(ClientMouseEvent {
+                                                position_x: x,
+                                                position_y: y,
+                                                bottons: button_mask,
+                                            }))
+                                            .await;
+                                    }
+                                }
+                                if delta_x != 0 {
+                                    let bit = if delta_x < 0 { 1u8 << 5 } else { 1u8 << 6 };
+                                    let notches = (delta_x.unsigned_abs() / 36).clamp(1, 6);
+                                    for _ in 0..notches {
+                                        let _ = client
+                                            .input(X11Event::PointerEvent(ClientMouseEvent {
+                                                position_x: x,
+                                                position_y: y,
+                                                bottons: button_mask | bit,
+                                            }))
+                                            .await;
+                                        let _ = client
+                                            .input(X11Event::PointerEvent(ClientMouseEvent {
+                                                position_x: x,
+                                                position_y: y,
+                                                bottons: button_mask,
+                                            }))
+                                            .await;
+                                    }
+                                }
+                            }
+                            DesktopInputEvent::Key { code, key, pressed } => {
+                                if let Some(ks) = dom_key_to_x11_keysym(&code, &key) {
+                                    let _ = client
+                                        .input(X11Event::KeyEvent(ClientKeyEvent {
+                                            keycode: ks,
+                                            down: pressed,
+                                        }))
+                                        .await;
+                                }
+                            }
+                            DesktopInputEvent::UnicodeText { text } => {
+                                for ch in text.chars() {
+                                    if let Some(ks) = char_to_x11_keysym(ch) {
+                                        let _ = client
+                                            .input(X11Event::KeyEvent(ClientKeyEvent {
+                                                keycode: ks,
+                                                down: true,
+                                            }))
+                                            .await;
+                                        let _ = client
+                                            .input(X11Event::KeyEvent(ClientKeyEvent {
+                                                keycode: ks,
+                                                down: false,
+                                            }))
+                                            .await;
+                                    }
+                                }
+                            }
+                            DesktopInputEvent::ClipboardText { text } => {
+                                let capped = if text.len() > MAX_VNC_CLIPBOARD_BYTES {
+                                    let mut end = MAX_VNC_CLIPBOARD_BYTES;
+                                    while end > 0 && !text.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    text[..end].to_string()
+                                } else {
+                                    text
+                                };
+                                let _ = client.input(X11Event::CopyText(capped)).await;
+                            }
+                            DesktopInputEvent::Resize { width: w, height: h } => {
+                                let w = (w.clamp(640, 3840) / 2) * 2;
+                                let h = (h.clamp(480, 2160) / 2) * 2;
+                                let _ = resize_tx.send(Some((w, h)));
+                            }
+                            DesktopInputEvent::SendCtrlAltDel => {
+                                for ks in [0xFFE3u32, 0xFFE9, 0xFFFF] {
                                     let _ = client
                                         .input(X11Event::KeyEvent(ClientKeyEvent {
                                             keycode: ks,
                                             down: true,
                                         }))
                                         .await;
+                                }
+                                for ks in [0xFFFFu32, 0xFFE9, 0xFFE3] {
                                     let _ = client
                                         .input(X11Event::KeyEvent(ClientKeyEvent {
                                             keycode: ks,
@@ -310,35 +494,11 @@ pub async fn connect_and_spawn(
                                         .await;
                                 }
                             }
-                        }
-                        DesktopInputEvent::ClipboardText { text } => {
-                            let _ = client.input(X11Event::CopyText(text)).await;
-                        }
-                        DesktopInputEvent::Resize { width: w, height: h } => {
-                            let w = (w.clamp(640, 3840) / 2) * 2;
-                            let h = (h.clamp(480, 2160) / 2) * 2;
-                            let _ = client.resize_desktop(w, h).await;
-                        }
-                        DesktopInputEvent::SendCtrlAltDel => {
-                            for ks in [0xFFE3u32, 0xFFE9, 0xFFFF] {
-                                let _ = client
-                                    .input(X11Event::KeyEvent(ClientKeyEvent {
-                                        keycode: ks,
-                                        down: true,
-                                    }))
-                                    .await;
+                            DesktopInputEvent::Refresh => {
+                                refresh_in_flight = true;
+                                last_refresh_at = Instant::now();
+                                let _ = client.input(X11Event::FullRefresh).await;
                             }
-                            for ks in [0xFFFFu32, 0xFFE9, 0xFFE3] {
-                                let _ = client
-                                    .input(X11Event::KeyEvent(ClientKeyEvent {
-                                        keycode: ks,
-                                        down: false,
-                                    }))
-                                    .await;
-                            }
-                        }
-                        DesktopInputEvent::Refresh => {
-                            let _ = client.input(X11Event::FullRefresh).await;
                         }
                     }
                 }
@@ -346,32 +506,52 @@ pub async fn connect_and_spawn(
                     match ev_res {
                         Ok(VncEvent::Error(msg)) => {
                             reason = format!("VNC 错误: {msg}");
-                            break;
+                            break 'session;
                         }
                         Ok(ev) => {
+                            if is_vnc_framebuffer_update(&ev) {
+                                refresh_in_flight = false;
+                            }
                             if !forward_vnc_event(ev, &frame_tx) {
                                 reason = "用户主动断开".into();
-                                break;
+                                break 'session;
                             }
                         }
-                        Err(VncError::ClientNotRunning) => break,
+                        Err(VncError::ClientNotRunning) => break 'session,
                         Err(e) => {
                             reason = format!("VNC 连接中断: {e}");
-                            break;
+                            break 'session;
                         }
                     }
                 }
                 _ = refresh_ticker.tick() => {
-                    let _ = client.input(X11Event::Refresh).await;
+                    // Pace incremental Refresh by previous update completion (with 3s safety watchdog)
+                    if !refresh_in_flight || last_refresh_at.elapsed() >= Duration::from_secs(3) {
+                        refresh_in_flight = true;
+                        last_refresh_at = Instant::now();
+                        let _ = client.input(X11Event::Refresh).await;
+                    }
                 }
             }
         }
 
+        resize_task.abort();
         let _ = client.close().await;
         let _ = exit_tx.send(TerminalExitEvent { session_id, reason });
     });
 
     Ok((width, height, task.abort_handle()))
+}
+
+fn is_vnc_framebuffer_update(ev: &VncEvent) -> bool {
+    matches!(
+        ev,
+        VncEvent::RawImage(_, _)
+            | VncEvent::JpegImage(_, _)
+            | VncEvent::Copy(_, _)
+            | VncEvent::SetResolution(_)
+            | VncEvent::DesktopUpdate(_)
+    )
 }
 
 fn forward_vnc_event(ev: VncEvent, frame_tx: &DesktopFrameSender) -> bool {
@@ -493,5 +673,53 @@ mod tests {
             map_vnc_error(VncError::ConnectError, false),
             BastionError::Desktop(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn guard_vnc_security_refuses_none_downgrade_and_strips_none_when_password_set() {
+        // Case 1: Server offers ONLY SecurityType::None (1) while password was provided -> reject!
+        let (mut srv1, mut cli1) = tokio::io::duplex(128);
+        tokio::spawn(async move {
+            srv1.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            srv1.read_exact(&mut cver).await.unwrap();
+            assert_eq!(&cver, b"RFB 003.008\n");
+            srv1.write_all(&[1u8, 1u8]).await.unwrap(); // Only None
+        });
+        let mut banner = [0u8; 12];
+        cli1.read_exact(&mut banner).await.unwrap();
+        let err = guard_vnc_security_negotiation(cli1, banner, true)
+            .await
+            .err()
+            .expect("expected AuthFailed when server offers only SecurityType::None");
+        assert!(matches!(err, BastionError::AuthFailed(_)), "{err:?}");
+
+        // Case 2: Server offers [None(1), VncAuth(2)] while password provided -> strip None(1)!
+        let (mut srv2, mut cli2) = tokio::io::duplex(128);
+        tokio::spawn(async move {
+            srv2.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            srv2.read_exact(&mut cver).await.unwrap();
+            srv2.write_all(&[2u8, 1u8, 2u8]).await.unwrap(); // None + VncAuth
+            let mut chosen = [0u8; 1];
+            srv2.read_exact(&mut chosen).await.unwrap();
+            assert_eq!(chosen, [2u8]); // Must select VncAuth
+        });
+        let mut banner2 = [0u8; 12];
+        cli2.read_exact(&mut banner2).await.unwrap();
+        let mut guarded = guard_vnc_security_negotiation(cli2, banner2, true)
+            .await
+            .unwrap();
+        let mut replayed_banner = [0u8; 12];
+        guarded.read_exact(&mut replayed_banner).await.unwrap();
+        assert_eq!(&replayed_banner, b"RFB 003.008\n");
+        // Writing the 12-byte client version is swallowed (already sent to server)
+        guarded.write_all(b"RFB 003.008\n").await.unwrap();
+        // Next read yields filtered security list: [count=1, VncAuth=2]
+        let mut sec = [0u8; 2];
+        guarded.read_exact(&mut sec).await.unwrap();
+        assert_eq!(sec, [1u8, 2u8]);
+        // Subsequent writes pass through directly to server
+        guarded.write_all(&[2u8]).await.unwrap();
     }
 }

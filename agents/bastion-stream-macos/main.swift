@@ -102,17 +102,32 @@ func parseHexKey(_ hex: String) -> SymmetricKey? {
     return SymmetricKey(data: out)
 }
 
-func configureSocket(_ fd: Int32) {
+func setSocketTimeout(_ fd: Int32, option: Int32, seconds: Int) {
+    var tv = timeval(tv_sec: seconds, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, option, &tv, socklen_t(MemoryLayout<timeval>.size))
+}
+
+func configureSocket(_ fd: Int32, rcvTimeoutSec: Int) {
     var one: Int32 = 1
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    // Enable TCP keepalive so half-open peer drops terminate cleanly instead of leaking SCStream/power assertions
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
+    var keepIdle: Int32 = 10
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keepIdle, socklen_t(MemoryLayout<Int32>.size))
+    var keepIntvl: Int32 = 5
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepIntvl, socklen_t(MemoryLayout<Int32>.size))
+    var keepCnt: Int32 = 3
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepCnt, socklen_t(MemoryLayout<Int32>.size))
     // Keep socket buffers tight (64 KB) so backpressure propagates immediately without multi-second bufferbloat
     var bufSize: Int32 = 64 * 1024
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+    setSocketTimeout(fd, option: SO_RCVTIMEO, seconds: rcvTimeoutSec)
+    setSocketTimeout(fd, option: SO_SNDTIMEO, seconds: 10)
 }
 
-func createListenerSocket() -> (Int32, UInt16)? {
+func createListenerSocket(bindHost: String) -> (Int32, UInt16)? {
     let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { return nil }
     var one: Int32 = 1
@@ -123,7 +138,20 @@ func createListenerSocket() -> (Int32, UInt16)? {
     addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     addr.sin_family = sa_family_t(AF_INET)
     addr.sin_port = 0
-    addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+
+    let trimmed = bindHost.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || trimmed == "0.0.0.0" {
+        addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+    } else if trimmed == "localhost" || trimmed == "127.0.0.1" {
+        addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+    } else {
+        var parsed = in_addr()
+        if Darwin.inet_pton(AF_INET, trimmed, &parsed) == 1 {
+            addr.sin_addr = parsed
+        } else {
+            addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+        }
+    }
 
     let bindRes = withUnsafePointer(to: &addr) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -134,7 +162,7 @@ func createListenerSocket() -> (Int32, UInt16)? {
         Darwin.close(fd)
         return nil
     }
-    guard Darwin.listen(fd, 1) == 0 else {
+    guard Darwin.listen(fd, 8) == 0 else {
         Darwin.close(fd)
         return nil
     }
@@ -154,6 +182,7 @@ func createListenerSocket() -> (Int32, UInt16)? {
 }
 
 func acceptWithTimeout(listenFd: Int32, timeoutMs: Int32) -> Int32 {
+    if timeoutMs <= 0 { return -1 }
     var pfd = pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0)
     let ready = Darwin.poll(&pfd, 1, timeoutMs)
     guard ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 else { return -1 }
@@ -166,7 +195,7 @@ func acceptWithTimeout(listenFd: Int32, timeoutMs: Int32) -> Int32 {
     }
 }
 
-// MARK: - Encrypted Frame Channel (zero-lag video queue)
+// MARK: - Encrypted Frame Channel (FD-safe lifecycle & zero-lag video queue)
 
 final class EncryptedChannel: @unchecked Sendable {
     private let fd: Int32
@@ -176,13 +205,24 @@ final class EncryptedChannel: @unchecked Sendable {
     private var sendSeq: UInt64 = 0
     private var recvSeq: UInt64 = 0
     private var pendingVideoFrames: Int = 0
+    private var activeIoOps: Int = 0
     private var closed: Bool = false
+    private var fdClosed: Bool = false
     var onNeedsKeyframe: (() -> Void)?
     var onDisconnect: (() -> Void)?
 
     init(fd: Int32, key: SymmetricKey) {
         self.fd = fd
         self.key = key
+    }
+
+    deinit {
+        stateLock.lock()
+        if !fdClosed {
+            fdClosed = true
+            Darwin.close(fd)
+        }
+        stateLock.unlock()
     }
 
     var isClosed: Bool {
@@ -197,14 +237,39 @@ final class EncryptedChannel: @unchecked Sendable {
         return pendingVideoFrames
     }
 
-    func close() {
+    private func beginIo() -> Bool {
         stateLock.lock()
-        let wasClosed = closed
-        closed = true
-        stateLock.unlock()
-        if !wasClosed {
-            Darwin.shutdown(fd, SHUT_RDWR)
+        defer { stateLock.unlock() }
+        guard !closed && !fdClosed else { return false }
+        activeIoOps += 1
+        return true
+    }
+
+    private func endIo() {
+        stateLock.lock()
+        activeIoOps = max(0, activeIoOps - 1)
+        if closed && activeIoOps == 0 && !fdClosed {
+            fdClosed = true
             Darwin.close(fd)
+        }
+        stateLock.unlock()
+    }
+
+    func close() {
+        var shouldNotify = false
+        stateLock.lock()
+        if !closed {
+            closed = true
+            shouldNotify = true
+            // Wake blocked recv/send immediately; only close fd once active I/O refcount hits 0
+            Darwin.shutdown(fd, SHUT_RDWR)
+            if activeIoOps == 0 && !fdClosed {
+                fdClosed = true
+                Darwin.close(fd)
+            }
+        }
+        stateLock.unlock()
+        if shouldNotify {
             onDisconnect?()
         }
     }
@@ -223,7 +288,7 @@ final class EncryptedChannel: @unchecked Sendable {
             stateLock.unlock()
             return
         }
-        // Never drop an already-encoded H.264 frame (which breaks the P-frame chain and triggers keyframe storms).
+        // Never drop an already-encoded H.264/HEVC frame (which breaks the P-frame chain).
         // Backpressure is enforced BEFORE VideoToolbox encoding via pendingVideoCount + E2E TAG_FRAME_ACK.
         pendingVideoFrames += 1
         stateLock.unlock()
@@ -240,7 +305,8 @@ final class EncryptedChannel: @unchecked Sendable {
     }
 
     private func sendSync(_ plaintext: Data) {
-        if isClosed { return }
+        guard beginIo() else { return }
+        defer { endIo() }
         let seq = sendSeq
         sendSeq += 1
         let nonce = makeNonce(direction: DIR_SERVER_TO_CLIENT, seq: seq)
@@ -260,6 +326,8 @@ final class EncryptedChannel: @unchecked Sendable {
     }
 
     func readFrame(maxBytes: Int = 4 * 1024 * 1024) -> Data? {
+        guard beginIo() else { return nil }
+        defer { endIo() }
         guard let lenData = readExact(fd: fd, count: 4) else { return nil }
         let bodyLen = Int(
             (UInt32(lenData[0]) << 24) |
@@ -283,17 +351,34 @@ final class EncryptedChannel: @unchecked Sendable {
     }
 }
 
+// MARK: - Main-thread helper for AppKit NSPasteboard
+
+private func onMainSync<T>(_ work: () -> T) -> T {
+    if Thread.isMainThread {
+        return work()
+    }
+    return DispatchQueue.main.sync(execute: work)
+}
+
 // MARK: - Input Injection (CGEvent) & Clipboard Sync
 
 final class InputInjector: @unchecked Sendable {
+    private static let trackedModifierMask: CGEventFlags = [
+        .maskCommand, .maskShift, .maskAlternate, .maskControl,
+    ]
+    private static let modifierKeycodes: Set<UInt16> = [54, 55, 56, 58, 59, 60, 61, 62]
+
     private let displayOriginX: CGFloat
     private let displayOriginY: CGFloat
     private let displayWidth: CGFloat
     private let displayHeight: CGFloat
     private let encWidth: CGFloat
     private let encHeight: CGFloat
+    private let inputLock = NSLock()
     private var pressedButtons: UInt8 = 0
-    private var activeFlags: CGEventFlags = []
+    private var pressedModifiers: Set<UInt16> = []
+    private var pressedKeys: Set<UInt16> = []
+    private var lastCursorPos: CGPoint = .zero
     private var lastClickTime: TimeInterval = 0
     private var lastClickPos: CGPoint = .zero
     private var lastClickButton: UInt8 = 255
@@ -308,27 +393,53 @@ final class InputInjector: @unchecked Sendable {
         self.displayHeight = max(1, displayBounds.size.height)
         self.encWidth = max(1, CGFloat(encWidth))
         self.encHeight = max(1, CGFloat(encHeight))
-        self.lastClipboardChangeCount = NSPasteboard.general.changeCount
+        self.lastCursorPos = CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+        self.lastClipboardChangeCount = onMainSync { NSPasteboard.general.changeCount }
     }
 
     private func mapPoint(x: UInt16, y: UInt16) -> CGPoint {
-        let px = displayOriginX + (CGFloat(x) / encWidth) * displayWidth
-        let py = displayOriginY + (CGFloat(y) / encHeight) * displayHeight
+        let normX = min(1.0, max(0.0, CGFloat(x) / max(1.0, encWidth - 1.0)))
+        let normY = min(1.0, max(0.0, CGFloat(y) / max(1.0, encHeight - 1.0)))
+        let px = displayOriginX + normX * max(0.0, displayWidth - 1.0)
+        let py = displayOriginY + normY * max(0.0, displayHeight - 1.0)
         return CGPoint(x: px, y: py)
+    }
+
+    private func currentModifierFlagsLocked() -> CGEventFlags {
+        var flags: CGEventFlags = []
+        if pressedModifiers.contains(55) || pressedModifiers.contains(54) {
+            flags.insert(.maskCommand)
+        }
+        if pressedModifiers.contains(56) || pressedModifiers.contains(60) {
+            flags.insert(.maskShift)
+        }
+        if pressedModifiers.contains(58) || pressedModifiers.contains(61) {
+            flags.insert(.maskAlternate)
+        }
+        if pressedModifiers.contains(59) || pressedModifiers.contains(62) {
+            flags.insert(.maskControl)
+        }
+        return flags
     }
 
     func handleMouseMove(x: UInt16, y: UInt16) {
         guard AXIsProcessTrusted() else { return }
         let pt = mapPoint(x: x, y: y)
+        inputLock.lock()
+        lastCursorPos = pt
+        let buttons = pressedButtons
+        let modFlags = currentModifierFlagsLocked()
+        inputLock.unlock()
+
         let evType: CGEventType
         let btn: CGMouseButton
-        if (pressedButtons & (1 << 0)) != 0 {
+        if (buttons & (1 << 0)) != 0 {
             evType = .leftMouseDragged
             btn = .left
-        } else if (pressedButtons & (1 << 2)) != 0 {
+        } else if (buttons & (1 << 2)) != 0 {
             evType = .rightMouseDragged
             btn = .right
-        } else if (pressedButtons & (1 << 1)) != 0 {
+        } else if (buttons & (1 << 1)) != 0 {
             evType = .otherMouseDragged
             btn = .center
         } else {
@@ -336,7 +447,7 @@ final class InputInjector: @unchecked Sendable {
             btn = .left
         }
         if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: btn) {
-            ev.flags = activeFlags
+            ev.flags = ev.flags.subtracting(Self.trackedModifierMask).union(modFlags)
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -345,18 +456,13 @@ final class InputInjector: @unchecked Sendable {
         guard AXIsProcessTrusted() else { return }
         let pt = mapPoint(x: x, y: y)
         let bit: UInt8 = (button < 3) ? (1 << button) : 0
+        inputLock.lock()
+        lastCursorPos = pt
         if pressed {
             pressedButtons |= bit
         } else {
             pressedButtons &= ~bit
         }
-        let (evType, cgBtn): (CGEventType, CGMouseButton) = {
-            switch button {
-            case 0: return (pressed ? .leftMouseDown : .leftMouseUp, .left)
-            case 2: return (pressed ? .rightMouseDown : .rightMouseUp, .right)
-            default: return (pressed ? .otherMouseDown : .otherMouseUp, .center)
-            }
-        }()
         if pressed {
             let now = Date().timeIntervalSinceReferenceDate
             let dist = hypot(pt.x - lastClickPos.x, pt.y - lastClickPos.y)
@@ -369,9 +475,20 @@ final class InputInjector: @unchecked Sendable {
             lastClickPos = pt
             lastClickButton = button
         }
+        let currentClickState = clickState
+        let modFlags = currentModifierFlagsLocked()
+        inputLock.unlock()
+
+        let (evType, cgBtn): (CGEventType, CGMouseButton) = {
+            switch button {
+            case 0: return (pressed ? .leftMouseDown : .leftMouseUp, .left)
+            case 2: return (pressed ? .rightMouseDown : .rightMouseUp, .right)
+            default: return (pressed ? .otherMouseDown : .otherMouseUp, .center)
+            }
+        }()
         if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: cgBtn) {
-            ev.setIntegerValueField(.mouseEventClickState, value: clickState)
-            ev.flags = activeFlags
+            ev.setIntegerValueField(.mouseEventClickState, value: currentClickState)
+            ev.flags = ev.flags.subtracting(Self.trackedModifierMask).union(modFlags)
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -379,6 +496,11 @@ final class InputInjector: @unchecked Sendable {
     func handleMouseWheel(x: UInt16, y: UInt16, dx: Int16, dy: Int16) {
         guard AXIsProcessTrusted() else { return }
         let pt = mapPoint(x: x, y: y)
+        inputLock.lock()
+        lastCursorPos = pt
+        let modFlags = currentModifierFlagsLocked()
+        inputLock.unlock()
+
         if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             move.post(tap: .cghidEventTap)
         }
@@ -393,28 +515,71 @@ final class InputInjector: @unchecked Sendable {
             wheel2: wheelX,
             wheel3: 0
         ) {
-            ev.flags = activeFlags
+            ev.flags = ev.flags.subtracting(Self.trackedModifierMask).union(modFlags)
             ev.post(tap: .cghidEventTap)
         }
     }
 
     func handleKey(macKeycode: UInt16, pressed: Bool) {
         guard AXIsProcessTrusted() else { return }
-        switch macKeycode {
-        case 55, 54: // Command Left / Right
-            if pressed { activeFlags.insert(.maskCommand) } else { activeFlags.remove(.maskCommand) }
-        case 56, 60: // Shift Left / Right
-            if pressed { activeFlags.insert(.maskShift) } else { activeFlags.remove(.maskShift) }
-        case 58, 61: // Option Left / Right
-            if pressed { activeFlags.insert(.maskAlternate) } else { activeFlags.remove(.maskAlternate) }
-        case 59, 62: // Control Left / Right
-            if pressed { activeFlags.insert(.maskControl) } else { activeFlags.remove(.maskControl) }
-        default:
-            break
+        inputLock.lock()
+        if Self.modifierKeycodes.contains(macKeycode) {
+            if pressed {
+                pressedModifiers.insert(macKeycode)
+            } else {
+                pressedModifiers.remove(macKeycode)
+            }
+        } else {
+            if pressed {
+                pressedKeys.insert(macKeycode)
+            } else {
+                pressedKeys.remove(macKeycode)
+            }
         }
+        let modFlags = currentModifierFlagsLocked()
+        inputLock.unlock()
+
         if let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(macKeycode), keyDown: pressed) {
-            ev.flags = activeFlags
+            // Preserve base CGEvent flags (e.g. .maskNumericPad / .maskSecondaryFn on arrow & F-keys)
+            ev.flags = ev.flags.subtracting(Self.trackedModifierMask).union(modFlags)
             ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    func releaseAllInputs() {
+        guard AXIsProcessTrusted() else { return }
+        inputLock.lock()
+        let buttons = pressedButtons
+        let keys = Array(pressedKeys)
+        let mods = Array(pressedModifiers)
+        let pt = lastCursorPos
+        pressedButtons = 0
+        pressedKeys.removeAll()
+        pressedModifiers.removeAll()
+        inputLock.unlock()
+
+        for kc in keys {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kc), keyDown: false) {
+                ev.flags = ev.flags.subtracting(Self.trackedModifierMask)
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        for kc in mods {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kc), keyDown: false) {
+                ev.flags = ev.flags.subtracting(Self.trackedModifierMask)
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        let buttonDefs: [(UInt8, CGEventType, CGMouseButton)] = [
+            (1 << 0, .leftMouseUp, .left),
+            (1 << 1, .otherMouseUp, .center),
+            (1 << 2, .rightMouseUp, .right),
+        ]
+        for (bit, evType, cgBtn) in buttonDefs where (buttons & bit) != 0 {
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                ev.flags = ev.flags.subtracting(Self.trackedModifierMask)
+                ev.post(tap: .cghidEventTap)
+            }
         }
     }
 
@@ -436,25 +601,32 @@ final class InputInjector: @unchecked Sendable {
     func setRemoteClipboard(_ text: String) {
         clipLock.lock()
         defer { clipLock.unlock() }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        lastClipboardChangeCount = pb.changeCount
+        let nextCount: Int = onMainSync {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            return pb.changeCount
+        }
+        lastClipboardChangeCount = nextCount
     }
 
     func pollRemoteClipboardChange() -> String? {
         clipLock.lock()
         defer { clipLock.unlock() }
-        let pb = NSPasteboard.general
-        let current = pb.changeCount
-        if current == lastClipboardChangeCount {
-            return nil
+        let prev = lastClipboardChangeCount
+        let result: (Int, String?) = onMainSync {
+            let pb = NSPasteboard.general
+            let current = pb.changeCount
+            if current == prev {
+                return (current, nil)
+            }
+            guard let text = pb.string(forType: .string), !text.isEmpty, text.utf8.count <= 256 * 1024 else {
+                return (current, nil)
+            }
+            return (current, text)
         }
-        lastClipboardChangeCount = current
-        guard let text = pb.string(forType: .string), !text.isEmpty, text.utf8.count <= 256 * 1024 else {
-            return nil
-        }
-        return text
+        lastClipboardChangeCount = result.0
+        return result.1
     }
 }
 
@@ -498,6 +670,13 @@ final class DisplayPowerGuard {
     }
 }
 
+func isRemoteScreenLocked() -> Bool {
+    guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+        return false
+    }
+    return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+}
+
 // MARK: - VideoToolbox Hardware HEVC / H.264 Encoder + ScreenCaptureKit Stream
 
 enum StreamVideoCodec {
@@ -506,24 +685,29 @@ enum StreamVideoCodec {
 }
 
 final class VideoEncoder: @unchecked Sendable {
+    private static let minRttWindowUs: UInt64 = 15_000_000
+
     private var session: VTCompressionSession?
+    private var invalidated: Bool = false
+    private var activeEncodes: Int = 0
     private let width: Int32
     private let height: Int32
     private var codec: StreamVideoCodec = .h264
     private var isLowLatencyRateControl: Bool = false
     private let channel: EncryptedChannel
-    private let configLock = NSLock()
+    private let configCond = NSCondition()
     private var lastConfigAtom: Data?
     private var forceNextKeyframe: Bool = true
     private var currentBitrate: Int
-    private var appliedSettleBitrate: Bool = false
-    private let minBitrate: Int
+    private var currentMaxQp: Int = 36
+    private let minBitrate: Int = 600_000
     private let maxBitrate: Int
     private var inFlight: [(tsUs: UInt64, bytes: Int)] = []
     private var inFlightBytes: Int = 0
     private var hasReceivedAck: Bool = false
     private var ewmaRttMs: Double = 40.0
     private var minRttMs: Double = 10_000.0
+    private var rttWindow: [(tsUs: UInt64, rttMs: Double)] = []
     private var lastEncodeUs: UInt64 = 0
     private var lastAdaptUs: UInt64 = 0
     private var skippedInWindow: Int = 0
@@ -537,9 +721,8 @@ final class VideoEncoder: @unchecked Sendable {
         self.width = Int32(width)
         self.height = Int32(height)
         self.channel = channel
-        self.currentBitrate = bitrate
-        self.minBitrate = max(600_000, bitrate / 3)
-        self.maxBitrate = min(14_000_000, max(bitrate * 2, 6_000_000))
+        self.currentBitrate = max(600_000, min(40_000_000, bitrate))
+        self.maxBitrate = min(40_000_000, max(self.currentBitrate, 14_000_000))
         self.lastAdaptUs = VideoEncoder.nowMonotonicUs()
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
@@ -614,18 +797,20 @@ final class VideoEncoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
         if #available(macOS 12.0, *) {
-            // Bound worst-case quantization so fine code/UI text never smears into macroblock blur
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: 36))
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: currentMaxQp))
         }
-        VideoEncoder.applyBitrate(session: s, bitrate: bitrate, lowLatencyRC: usedLowLatencyRC)
+        VideoEncoder.applyBitrate(session: s, bitrate: self.currentBitrate, lowLatencyRC: usedLowLatencyRC)
         VTCompressionSessionPrepareToEncodeFrames(s)
         self.session = s
+    }
+
+    deinit {
+        invalidate()
     }
 
     private static func applyBitrate(session: VTCompressionSession, bitrate: Int, lowLatencyRC: Bool) {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
         if !lowLatencyRC {
-            // Cap 1-second burst strictly to ~1.15x target bitrate (bytes/sec) when hardware low-latency RC is unavailable
             let byteLimit = max(bitrate / 7, 120_000)
             VTSessionSetProperty(
                 session,
@@ -636,15 +821,15 @@ final class VideoEncoder: @unchecked Sendable {
     }
 
     func requestKeyframe() {
-        configLock.lock()
+        configCond.lock()
         forceNextKeyframe = true
         lastConfigAtom = nil
-        configLock.unlock()
+        configCond.unlock()
     }
 
     func handleFrameAck(ackedTsUs: UInt64) {
         let nowUs = VideoEncoder.nowMonotonicUs()
-        configLock.lock()
+        configCond.lock()
         var poppedBytes = 0
         while let first = inFlight.first, first.tsUs <= ackedTsUs {
             poppedBytes += first.bytes
@@ -655,14 +840,22 @@ final class VideoEncoder: @unchecked Sendable {
             let sampleMs = max(1.0, min(5000.0, Double(nowUs - ackedTsUs) / 1000.0))
             if !hasReceivedAck {
                 ewmaRttMs = sampleMs
-                minRttMs = sampleMs
             } else {
                 ewmaRttMs = ewmaRttMs * 0.8 + sampleMs * 0.2
-                minRttMs = min(minRttMs, sampleMs)
             }
+            // Maintain a 15s sliding window for minRttMs so transient/permanent route shifts age out
+            rttWindow.append((tsUs: nowUs, rttMs: sampleMs))
+            let cutoff = nowUs > Self.minRttWindowUs ? (nowUs - Self.minRttWindowUs) : 0
+            while let first = rttWindow.first, first.tsUs < cutoff {
+                rttWindow.removeFirst()
+            }
+            if rttWindow.count > 1024 {
+                rttWindow.removeFirst(rttWindow.count - 1024)
+            }
+            minRttMs = rttWindow.reduce(sampleMs) { min($0, $1.rttMs) }
             hasReceivedAck = true
         }
-        configLock.unlock()
+        configCond.unlock()
     }
 
     private func maybeAdaptBitrateLocked(nowUs: UInt64, session: VTCompressionSession) {
@@ -676,38 +869,50 @@ final class VideoEncoder: @unchecked Sendable {
 
         let queueDelayMs = max(0.0, ewmaRttMs - minRttMs)
         var nextBitrate = currentBitrate
+        var targetQp = currentMaxQp
         if skipped >= 3 || queueDelayMs > 90.0 {
             nextBitrate = max(minBitrate, Int(Double(currentBitrate) * 0.75))
+            targetQp = 42
         } else if skipped == 0 && queueDelayMs < 35.0 && encoded >= 10 {
             nextBitrate = min(maxBitrate, currentBitrate + 300_000)
+            targetQp = 36
         }
         if abs(nextBitrate - currentBitrate) >= 150_000 {
             currentBitrate = nextBitrate
-            appliedSettleBitrate = false
             VideoEncoder.applyBitrate(session: session, bitrate: nextBitrate, lowLatencyRC: isLowLatencyRateControl)
+        }
+        if targetQp != currentMaxQp {
+            currentMaxQp = targetQp
+            if #available(macOS 12.0, *) {
+                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: targetQp))
+            }
         }
     }
 
     func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime, isSettle: Bool = false) {
-        guard let s = session, !channel.isClosed else { return }
+        guard !channel.isClosed else { return }
         let nowUs = VideoEncoder.nowMonotonicUs()
         let sockQueued = channel.pendingVideoCount
 
-        configLock.lock()
+        configCond.lock()
+        guard !invalidated, let s = session else {
+            configCond.unlock()
+            return
+        }
         maybeAdaptBitrateLocked(nowUs: nowUs, session: s)
 
         let forceKey = forceNextKeyframe
-        let staleProbe = lastEncodeUs == 0 || (nowUs > lastEncodeUs + 400_000)
+        // Only allow staleProbe when socket send queue is completely drained
+        let staleProbe = (lastEncodeUs == 0 || (nowUs > lastEncodeUs + 400_000)) && sockQueued == 0
         if isSettle && !forceKey {
-            // Only emit crisp-text settle frames when the link is completely uncongested
             if sockQueued >= 1 || inFlight.count >= 2 {
-                configLock.unlock()
+                configCond.unlock()
                 return
             }
         } else if !forceKey && !staleProbe {
             if sockQueued >= 2 {
                 skippedInWindow += 1
-                configLock.unlock()
+                configCond.unlock()
                 return
             }
             if hasReceivedAck {
@@ -717,28 +922,14 @@ final class VideoEncoder: @unchecked Sendable {
                 let maxBytes = max(120_000, bdpBytes)
                 if inFlight.count >= maxFrames || inFlightBytes >= maxBytes {
                     skippedInWindow += 1
-                    configLock.unlock()
+                    configCond.unlock()
                     return
                 }
             } else if inFlight.count >= 12 {
                 skippedInWindow += 1
-                configLock.unlock()
+                configCond.unlock()
                 return
             }
-        }
-
-        // Briefly lift the bitrate floor during static post-stop settle frames to sharpen text cleanly
-        if isSettle && !appliedSettleBitrate {
-            let pixels = Int(width) * Int(height)
-            let floorTarget = pixels > 1920 * 1080 ? 8_000_000 : 6_000_000
-            let settleTarget = min(maxBitrate, max(currentBitrate, floorTarget))
-            if settleTarget > currentBitrate {
-                VideoEncoder.applyBitrate(session: s, bitrate: settleTarget, lowLatencyRC: isLowLatencyRateControl)
-                appliedSettleBitrate = true
-            }
-        } else if !isSettle && appliedSettleBitrate {
-            VideoEncoder.applyBitrate(session: s, bitrate: currentBitrate, lowLatencyRC: isLowLatencyRateControl)
-            appliedSettleBitrate = false
         }
 
         forceNextKeyframe = false
@@ -746,7 +937,17 @@ final class VideoEncoder: @unchecked Sendable {
         if !isSettle {
             encodedInWindow += 1
         }
-        configLock.unlock()
+        activeEncodes += 1
+        configCond.unlock()
+
+        defer {
+            configCond.lock()
+            activeEncodes = max(0, activeEncodes - 1)
+            if activeEncodes == 0 {
+                configCond.broadcast()
+            }
+            configCond.unlock()
+        }
 
         var props: CFDictionary? = nil
         if forceKey {
@@ -764,10 +965,18 @@ final class VideoEncoder: @unchecked Sendable {
     }
 
     func invalidate() {
-        if let s = session {
+        configCond.lock()
+        invalidated = true
+        while activeEncodes > 0 {
+            configCond.wait()
+        }
+        let s = session
+        session = nil
+        configCond.unlock()
+
+        if let s = s {
             VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(s)
-            session = nil
         }
     }
 
@@ -779,10 +988,10 @@ final class VideoEncoder: @unchecked Sendable {
 
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
             if let atom = extractConfigAtom(from: fmt) {
-                configLock.lock()
+                configCond.lock()
                 let changed = (lastConfigAtom != atom)
                 if changed { lastConfigAtom = atom }
-                configLock.unlock()
+                configCond.unlock()
                 if changed {
                     let configTag: UInt8 = (codec == .hevc) ? TAG_VIDEO_CONFIG_HEVC : TAG_VIDEO_CONFIG
                     var cfg = Data(capacity: 5 + atom.count)
@@ -803,27 +1012,33 @@ final class VideoEncoder: @unchecked Sendable {
 
         let tsUs = VideoEncoder.nowMonotonicUs()
 
-        var payload = Data(capacity: 10 + totalLen)
-        payload.append(TAG_VIDEO_CHUNK)
-        payload.append(isKeyframe ? 1 : 0)
-        var leTs = tsUs.littleEndian
-        withUnsafeBytes(of: &leTs) { payload.append(contentsOf: $0) }
-
-        var rawData = Data(count: totalLen)
-        let copyStatus = rawData.withUnsafeMutableBytes { ptr in
-            CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: totalLen, destination: ptr.baseAddress!)
+        // Single allocation: copy CMBlockBuffer directly at offset 10 after the chunk header
+        var payload = Data(count: 10 + totalLen)
+        let copyStatus: OSStatus = payload.withUnsafeMutableBytes { ptr in
+            guard let base = ptr.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+            base.storeBytes(of: TAG_VIDEO_CHUNK, toByteOffset: 0, as: UInt8.self)
+            base.storeBytes(of: UInt8(isKeyframe ? 1 : 0), toByteOffset: 1, as: UInt8.self)
+            var leTs = tsUs.littleEndian
+            withUnsafeBytes(of: &leTs) { tsBytes in
+                base.advanced(by: 2).copyMemory(from: tsBytes.baseAddress!, byteCount: 8)
+            }
+            return CMBlockBufferCopyDataBytes(
+                blockBuffer,
+                atOffset: 0,
+                dataLength: totalLen,
+                destination: base.advanced(by: 10)
+            )
         }
         guard copyStatus == kCMBlockBufferNoErr else { return }
-        payload.append(rawData)
 
-        configLock.lock()
+        configCond.lock()
         inFlight.append((tsUs: tsUs, bytes: totalLen))
         inFlightBytes += totalLen
         if inFlight.count > 64 {
             let dropped = inFlight.removeFirst()
             inFlightBytes = max(0, inFlightBytes - dropped.bytes)
         }
-        configLock.unlock()
+        configCond.unlock()
 
         channel.sendVideo(payload, isKeyframe: isKeyframe)
     }
@@ -847,54 +1062,66 @@ final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private let onError: (String) -> Void
     private var lastPixelBuffer: CVPixelBuffer?
     private var lastPtsNs: Int64 = 0
-    private var settleTimer: DispatchSourceTimer?
+    private let settleTimer: DispatchSourceTimer
+    private var timerCancelled: Bool = false
+    private var stopped: Bool = false
     private var settleStep: Int = 0
 
     init(encoder: VideoEncoder, queue: DispatchQueue, onError: @escaping (String) -> Void) {
         self.encoder = encoder
         self.queue = queue
         self.onError = onError
+        self.settleTimer = DispatchSource.makeTimerSource(queue: queue)
+        super.init()
+
+        // Single reusable timer disarmed to .distantFuture until scheduled on captureQueue
+        self.settleTimer.schedule(deadline: .distantFuture)
+        self.settleTimer.setEventHandler { [weak self] in
+            self?.handleSettleTickOnQueue()
+        }
+        self.settleTimer.resume()
     }
 
     deinit {
-        settleTimer?.cancel()
+        if !timerCancelled {
+            settleTimer.cancel()
+        }
     }
 
     private static func nowHostNs() -> Int64 {
         CMTimeConvertScale(CMClockGetTime(CMClockGetHostTimeClock()), timescale: 1_000_000_000, method: .default).value
     }
 
-    private func cancelSettleLocked() {
-        settleTimer?.cancel()
-        settleTimer = nil
+    private func disarmSettleOnQueue() {
+        guard !timerCancelled else { return }
+        settleTimer.schedule(deadline: .distantFuture)
     }
 
-    private func scheduleNextSettleLocked() {
-        cancelSettleLocked()
-        guard settleStep < Self.settleDelaysMs.count, lastPixelBuffer != nil else { return }
-        let delayMs = Self.settleDelaysMs[settleStep]
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(delayMs), leeway: .milliseconds(8))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.settleTimer = nil
-            guard let buf = self.lastPixelBuffer else { return }
-            self.settleStep += 1
-            let nextNs = max(self.lastPtsNs + 1_000_000, Self.nowHostNs())
-            self.lastPtsNs = nextNs
-            let pts = CMTime(value: nextNs, timescale: 1_000_000_000)
-            self.encoder.encode(pixelBuffer: buf, pts: pts, duration: .invalid, isSettle: true)
-            self.scheduleNextSettleLocked()
+    private func scheduleNextSettleOnQueue() {
+        guard !stopped, !timerCancelled, settleStep < Self.settleDelaysMs.count, lastPixelBuffer != nil else {
+            disarmSettleOnQueue()
+            return
         }
-        settleTimer = timer
-        timer.resume()
+        let delayMs = Self.settleDelaysMs[settleStep]
+        settleTimer.schedule(deadline: .now() + .milliseconds(delayMs), leeway: .milliseconds(8))
+    }
+
+    private func handleSettleTickOnQueue() {
+        disarmSettleOnQueue()
+        guard !stopped, let buf = lastPixelBuffer else { return }
+        settleStep += 1
+        let nextNs = max(lastPtsNs + 1_000_000, Self.nowHostNs())
+        lastPtsNs = nextNs
+        let pts = CMTime(value: nextNs, timescale: 1_000_000_000)
+        encoder.encode(pixelBuffer: buf, pts: pts, duration: .invalid, isSettle: true)
+        scheduleNextSettleOnQueue()
     }
 
     /// Re-encodes the last captured screen frame immediately as a keyframe when the screen is idle.
     func triggerImmediateKeyframe() {
         encoder.requestKeyframe()
         queue.async { [weak self] in
-            guard let self, let buf = self.lastPixelBuffer else { return }
+            guard let self, !self.stopped, let buf = self.lastPixelBuffer else { return }
             let nextNs = max(self.lastPtsNs + 1_000_000, Self.nowHostNs())
             self.lastPtsNs = nextNs
             let pts = CMTime(value: nextNs, timescale: 1_000_000_000)
@@ -902,15 +1129,20 @@ final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
     }
 
+    /// Synchronously drains captureQueue before scStream.stopCapture() & encoder.invalidate().
     func stop() {
-        queue.async { [weak self] in
-            self?.cancelSettleLocked()
-            self?.lastPixelBuffer = nil
+        queue.sync {
+            stopped = true
+            if !timerCancelled {
+                timerCancelled = true
+                settleTimer.cancel()
+            }
+            lastPixelBuffer = nil
         }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
-        guard outputType == .screen else { return }
+        guard !stopped, outputType == .screen else { return }
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let rawStatus = attachments.first?[.status] as? Int,
               let status = SCFrameStatus(rawValue: rawStatus),
@@ -918,7 +1150,7 @@ final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
             return
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        cancelSettleLocked()
+        disarmSettleOnQueue()
         lastPixelBuffer = pixelBuffer
         let rawPts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ptsNs = rawPts.isValid && rawPts.timescale > 0
@@ -930,7 +1162,7 @@ final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let dur = CMSampleBufferGetDuration(sampleBuffer)
         encoder.encode(pixelBuffer: pixelBuffer, pts: pts, duration: dur, isSettle: false)
         settleStep = 0
-        scheduleNextSettleLocked()
+        scheduleNextSettleOnQueue()
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -940,7 +1172,18 @@ final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
 // MARK: - Main Session Orchestrator
 
-func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bitrate: Int, maxW: Int, maxH: Int, codec: StreamVideoCodec, showCursor: Bool)? {
+struct SessionConfig {
+    let key: SymmetricKey
+    let fps: Int
+    let bitrate: Int
+    let maxW: Int
+    let maxH: Int
+    let codec: StreamVideoCodec
+    let showCursor: Bool
+    let bindHost: String?
+}
+
+func parseSessionConfigLine(_ line: String) -> SessionConfig? {
     var keyHex = ""
     var fps = 60
     var bitrate = 14_000_000
@@ -948,6 +1191,7 @@ func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bit
     var maxH = 1080
     var codec: StreamVideoCodec = .h264
     var showCursor = false
+    var bindHost: String? = nil
     for token in line.split(whereSeparator: { $0.isWhitespace }) {
         let parts = token.split(separator: "=", maxSplits: 1)
         guard parts.count == 2 else { continue }
@@ -968,22 +1212,75 @@ func parseSessionConfigLine(_ line: String) -> (key: SymmetricKey, fps: Int, bit
             }
         case "CURSOR":
             showCursor = (v == "1" || v.lowercased() == "true")
+        case "BIND":
+            if !v.isEmpty { bindHost = v }
         default: break
         }
     }
     guard let key = parseHexKey(keyHex) else { return nil }
-    return (key, fps, bitrate, maxW, maxH, codec, showCursor)
+    return SessionConfig(
+        key: key,
+        fps: fps,
+        bitrate: bitrate,
+        maxW: maxW,
+        maxH: maxH,
+        codec: codec,
+        showCursor: showCursor,
+        bindHost: bindHost
+    )
 }
 
+/// Writes READY / ERR status to either a FIFO (using O_NONBLOCK + 5s poll timeout so a dead reader
+/// never hangs BastionStream.app) or a regular file / stdout.
 func emitReady(_ msg: String, readyFilePath: String?) {
-    if let path = readyFilePath {
-        let line = msg + "\n"
-        var fd = Darwin.open(path, O_WRONLY)
-        if fd < 0 {
-            fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+    if let path = readyFilePath, !path.isEmpty {
+        let data = Data((msg + "\n").utf8)
+        var st = stat()
+        let exists = path.withCString { Darwin.lstat($0, &st) == 0 }
+        let isFifo = exists && ((st.st_mode & S_IFMT) == S_IFIFO)
+
+        if isFifo {
+            let deadlineNs = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+            var fd: Int32 = -1
+            while DispatchTime.now().uptimeNanoseconds < deadlineNs {
+                fd = Darwin.open(path, O_WRONLY | O_NONBLOCK)
+                if fd >= 0 { break }
+                if errno != ENXIO && errno != EINTR { break }
+                usleep(25_000)
+            }
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+
+            var offset = 0
+            while offset < data.count {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if nowNs >= deadlineNs { break }
+                let remMs = Int32(max(1, min(5_000, Int((deadlineNs - nowNs) / 1_000_000))))
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let ready = Darwin.poll(&pfd, 1, remMs)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 || (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                    break
+                }
+                let n = data.withUnsafeBytes { ptr -> Int in
+                    Darwin.write(fd, ptr.baseAddress!.advanced(by: offset), data.count - offset)
+                }
+                if n < 0 {
+                    if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                    break
+                }
+                if n == 0 { break }
+                offset += n
+            }
+            return
         }
+
+        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
         if fd >= 0 {
-            let data = Data(line.utf8)
+            defer { Darwin.close(fd) }
             var offset = 0
             while offset < data.count {
                 let n = data.withUnsafeBytes { ptr -> Int in
@@ -996,7 +1293,6 @@ func emitReady(_ msg: String, readyFilePath: String?) {
                 if n == 0 { break }
                 offset += n
             }
-            Darwin.close(fd)
             return
         }
     }
@@ -1020,9 +1316,10 @@ struct BastionStreamMain {
     static func main() async {
         signal(SIGPIPE, SIG_IGN)
         let args = CommandLine.arguments
+        let env = ProcessInfo.processInfo.environment
 
         let sessionFilePath = argValue(after: "--session-file", in: args)
-        let readyFilePath = argValue(after: "--ready-file", in: args)
+        let readyFilePath = argValue(after: "--ready-file", in: args) ?? env["BASTION_STREAM_READY_FIFO"]
 
         if args.contains("--version") {
             emitReady("bastion-stream \(AGENT_VERSION)", readyFilePath: readyFilePath)
@@ -1067,17 +1364,29 @@ struct BastionStreamMain {
             exit(3)
         }
 
+        // Wake sleeping displays BEFORE SCShareableContent discovery so sleeping Macs do not fail with NO_DISPLAY
+        let powerGuard = DisplayPowerGuard()
+        powerGuard.beginSession()
+        for _ in 0..<15 {
+            if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+
         // Discover primary display via ScreenCaptureKit
         let shareable: SCShareableContent
         do {
             shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         } catch {
+            powerGuard.endSession()
             emitReady("ERR_CAPTURE:\(error.localizedDescription)", readyFilePath: readyFilePath)
             exit(4)
         }
 
         let mainId = CGMainDisplayID()
         guard let display = shareable.displays.first(where: { $0.displayID == mainId }) ?? shareable.displays.first else {
+            powerGuard.endSession()
             emitReady("ERR_CAPTURE:NO_DISPLAY", readyFilePath: readyFilePath)
             exit(4)
         }
@@ -1100,7 +1409,13 @@ struct BastionStreamMain {
         let encW = max(640, (Int(Double(nativeW) * scale) / 2) * 2)
         let encH = max(480, (Int(Double(nativeH) * scale) / 2) * 2)
 
-        guard let (listenFd, listenPort) = createListenerSocket() else {
+        let bindHost = argValue(after: "--bind", in: args)
+            ?? env["BASTION_STREAM_BIND"]
+            ?? cfg.bindHost
+            ?? "0.0.0.0"
+
+        guard let (listenFd, listenPort) = createListenerSocket(bindHost: bindHost) else {
+            powerGuard.endSession()
             emitReady("ERR_SOCKET:BIND_FAILED", readyFilePath: readyFilePath)
             exit(5)
         }
@@ -1110,24 +1425,36 @@ struct BastionStreamMain {
             readyFilePath: readyFilePath
         )
 
-        let clientFd = acceptWithTimeout(listenFd: listenFd, timeoutMs: 15_000)
+        // Loop accept() until an authenticated TAG_HELLO arrives or the 15s deadline expires
+        // (eliminating single-packet LAN probe DoS while bounding pre-HELLO recv via SO_RCVTIMEO=5s)
+        let acceptDeadlineNs = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
+        var authedChannel: EncryptedChannel? = nil
+        var authedFd: Int32 = -1
+        while DispatchTime.now().uptimeNanoseconds < acceptDeadlineNs {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let remMs = Int32(max(1, min(15_000, Int((acceptDeadlineNs - nowNs) / 1_000_000))))
+            let clientFd = acceptWithTimeout(listenFd: listenFd, timeoutMs: remMs)
+            if clientFd < 0 {
+                break
+            }
+            configureSocket(clientFd, rcvTimeoutSec: 5)
+            let candidate = EncryptedChannel(fd: clientFd, key: cfg.key)
+            if let hello = candidate.readFrame(maxBytes: 1024),
+               let tag = hello.first, tag == TAG_HELLO {
+                authedChannel = candidate
+                authedFd = clientFd
+                break
+            }
+            candidate.close()
+        }
         Darwin.close(listenFd)
-        guard clientFd >= 0 else {
+
+        guard let channel = authedChannel else {
+            powerGuard.endSession()
             exit(6)
         }
-        configureSocket(clientFd)
-
-        let channel = EncryptedChannel(fd: clientFd, key: cfg.key)
-
-        // Require authenticated HELLO frame before waking display & starting capture
-        guard let hello = channel.readFrame(maxBytes: 1024),
-              let tag = hello.first, tag == TAG_HELLO else {
-            channel.close()
-            exit(7)
-        }
-
-        let powerGuard = DisplayPowerGuard()
-        powerGuard.beginSession()
+        // Clear short pre-HELLO recv timeout after auth; TCP_KEEPALIVE reaps half-open peers
+        setSocketTimeout(authedFd, option: SO_RCVTIMEO, seconds: 0)
 
         guard let encoder = VideoEncoder(
             width: encW,
@@ -1145,7 +1472,9 @@ struct BastionStreamMain {
         let injector = InputInjector(displayBounds: displayBounds, encWidth: encW, encHeight: encH)
 
         var axGranted = AXIsProcessTrusted()
-        if !axGranted {
+        if isRemoteScreenLocked() {
+            sendStatusFrame(channel, "远端 Mac 当前处于锁屏状态，请先解锁后查看画面")
+        } else if !axGranted {
             sendStatusFrame(
                 channel,
                 "远端 Mac 尚未授予辅助功能权限，当前仅查看（系统设置 → 隐私与安全性 → 辅助功能 → 允许 BastionStream）"
@@ -1161,7 +1490,7 @@ struct BastionStreamMain {
         streamCfg.colorSpaceName = CGColorSpace.sRGB
         streamCfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         streamCfg.showsCursor = cfg.showCursor
-        streamCfg.queueDepth = 3
+        streamCfg.queueDepth = 5
 
         let captureQueue = DispatchQueue(label: "dev.bastionapp.stream.capture", qos: .userInteractive)
         let captureOutput = ScreenCaptureOutput(encoder: encoder, queue: captureQueue) { _ in
@@ -1265,6 +1594,7 @@ struct BastionStreamMain {
         }
 
         clipTimer.cancel()
+        injector.releaseAllInputs()
         captureOutput.stop()
         try? await scStream.stopCapture()
         encoder.invalidate()

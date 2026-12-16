@@ -156,14 +156,10 @@ fn is_posix_remote_path(cwd: &str) -> bool {
         return false;
     }
     let bytes = cwd.as_bytes();
-    if bytes.len() >= 3
+    !(bytes.len() >= 3
         && bytes[0] == b'/'
         && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
-        return false;
-    }
-    true
+        && bytes[2] == b':')
 }
 
 /// Builds a remote POSIX `/bin/sh` search command passing `cwd` and `query` strictly as

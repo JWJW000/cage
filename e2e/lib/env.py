@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Optional
 import unittest
 
 
@@ -44,6 +45,27 @@ def get_tmp_root() -> Path:
     return Path(os.path.realpath(str(p)))
 
 
+def _cargo_metadata_target_dir() -> Optional[Path]:
+    if shutil.which("cargo") is None:
+        return None
+    try:
+        proc = subprocess.run(
+            ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        target_dir = json.loads(proc.stdout).get("target_directory")
+        return Path(target_dir) if target_dir else None
+    except Exception:
+        return None
+
+
 def resolve_bastion_bin() -> str:
     explicit = os.environ.get("BASTION_BIN")
     if explicit:
@@ -63,6 +85,15 @@ def resolve_bastion_bin() -> str:
         ])
 
     existing = [p for p in candidates if p.is_file() and os.access(str(p), os.X_OK)]
+    if not existing:
+        meta_target = _cargo_metadata_target_dir()
+        if meta_target:
+            meta_candidates = [
+                meta_target / "release" / "bastion",
+                meta_target / "debug" / "bastion",
+            ]
+            existing = [p for p in meta_candidates if p.is_file() and os.access(str(p), os.X_OK)]
+
     if existing:
         existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return os.path.realpath(str(existing[0]))

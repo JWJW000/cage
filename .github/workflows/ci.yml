@@ -8,20 +8,83 @@ on:
 
 jobs:
   rust-cli-linux:
-    name: Rust Core & CLI (ubuntu-latest)
+    name: Rust Core, CLI & Tier 1 E2E (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify manifest version sync & packaging hygiene
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          def read(p):
+              return pathlib.Path(p).read_text(encoding="utf-8")
+
+          def extract_toml_version(text, section):
+              in_sec = False
+              for line in text.splitlines():
+                  s = line.strip()
+                  if s.startswith("["):
+                      in_sec = (s == f"[{section}]")
+                      continue
+                  if in_sec:
+                      m = re.match(r'^version\s*=\s*"([^"]+)"', s)
+                      if m:
+                          return m.group(1)
+              raise RuntimeError(f"version not found in [{section}]")
+
+          def extract_rb_version(text):
+              m = re.search(r'^\s*version\s+"([^"]+)"', text, re.M)
+              if not m:
+                  raise RuntimeError("Ruby version not found")
+              return m.group(1)
+
+          versions = {
+              "Cargo.toml": extract_toml_version(read("Cargo.toml"), "workspace.package"),
+              "apps/desktop/package.json": json.loads(read("apps/desktop/package.json"))["version"],
+              "apps/desktop/src-tauri/Cargo.toml": extract_toml_version(
+                  read("apps/desktop/src-tauri/Cargo.toml"), "package"
+              ),
+              "apps/desktop/src-tauri/tauri.conf.json": json.loads(
+                  read("apps/desktop/src-tauri/tauri.conf.json")
+              )["version"],
+              "packaging/homebrew/bastion.rb": extract_rb_version(read("packaging/homebrew/bastion.rb")),
+              "packaging/homebrew/Casks/bastion.rb": extract_rb_version(
+                  read("packaging/homebrew/Casks/bastion.rb")
+              ),
+          }
+
+          unique = set(versions.values())
+          if len(unique) != 1:
+              print("Manifest version mismatch:", json.dumps(versions, indent=2), file=sys.stderr)
+              sys.exit(1)
+
+          zero_sha = "0" * 64
+          for rb in ("packaging/homebrew/bastion.rb", "packaging/homebrew/Casks/bastion.rb"):
+              if zero_sha in read(rb):
+                  print(f"All-zero SHA256 placeholder forbidden in {rb}", file=sys.stderr)
+                  sys.exit(1)
+
+          print(f"All 6 manifests synchronized at v{next(iter(unique))}")
+          PY
+          sh -n packaging/install.sh
+          sh -n e2e/run_e2e.sh
+          python3 -m py_compile e2e/lib/env.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit & SSH integration tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Build release binary
-        run: cargo build --release -p bastion-cli
+        run: cargo build --locked --release -p bastion-cli
+      - name: Run Tier 1 opaque-box E2E (CLI + SSH/SFTP/Tunnel)
+        run: bash e2e/run_e2e.sh --tier 1 --strict-local --verbose
 
   desktop-frontend:
     name: Desktop UI Typecheck & Build
@@ -41,9 +104,17 @@ jobs:
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
+      - name: Upload desktop frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-frontend-dist
+          path: apps/desktop/dist
+          if-no-files-found: error
+          retention-days: 1
 
   desktop-tauri:
     name: macOS Workspace, Tauri Clippy, Tests & Packaging Lint
+    needs: [desktop-frontend]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -55,30 +126,40 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
-      - uses: pnpm/action-setup@v4
+      - name: Download desktop frontend dist
+        uses: actions/download-artifact@v4
         with:
-          version: 12
-      - uses: actions/setup-node@v4
+          name: desktop-frontend-dist
+          path: apps/desktop/dist
+      - name: Verify frontend dist artifact
+        run: test -f apps/desktop/dist/index.html
+      - name: Cache compiled bastion-stream Swift sidecar
+        id: cache-bastion-stream
+        uses: actions/cache@v4
         with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+          path: apps/desktop/src-tauri/binaries/bastion-stream-*
+          key: ${{ runner.os }}-${{ runner.arch }}-bastion-stream-${{ hashFiles('agents/bastion-stream-macos/main.swift') }}
+      - name: Stage cached bastion-stream sidecar if present
+        if: steps.cache-bastion-stream.outputs.cache-hit == 'true'
+        run: |
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          CACHED="apps/desktop/src-tauri/binaries/bastion-stream-${HOST_TRIPLE}"
+          if [ -x "$CACHED" ]; then
+            cp "$CACHED" "${RUNNER_TEMP}/bastion-stream-${HOST_TRIPLE}"
+            chmod 755 "${RUNNER_TEMP}/bastion-stream-${HOST_TRIPLE}"
+            echo "BASTION_STREAM_BIN=${RUNNER_TEMP}/bastion-stream-${HOST_TRIPLE}" >> "$GITHUB_ENV"
+          fi
       - name: Run macOS workspace tests & Clippy
         run: |
-          cargo test --workspace
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo build -p bastion-cli
-      - name: Build desktop frontend dist
-        working-directory: apps/desktop
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm run build
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo build --locked -p bastion-cli
       - name: Run Desktop Tauri Clippy & Tests
         env:
           BASTION_CLI_BIN: ${{ github.workspace }}/target/debug/bastion
         run: |
-          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol --all-targets -- -D warnings
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol --all-targets -- -D warnings
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol
       - name: Validate Homebrew & install script syntax
         run: |
           ruby -c packaging/homebrew/bastion.rb

@@ -81,15 +81,39 @@ resolve_bastion_bin() {
   local candidates=(
     "${REPO_ROOT}/target/release/bastion"
     "${REPO_ROOT}/target/debug/bastion"
-    "${CARGO_TARGET_DIR:-/nonexistent}/release/bastion"
-    "${CARGO_TARGET_DIR:-/nonexistent}/debug/bastion"
   )
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    candidates+=(
+      "${CARGO_TARGET_DIR}/release/bastion"
+      "${CARGO_TARGET_DIR}/debug/bastion"
+    )
+  fi
+  local c
   for c in "${candidates[@]}"; do
     if [[ -x "$c" ]]; then
-      echo "$c"
+      echo "$(cd "$(dirname "$c")" && pwd -P)/$(basename "$c")"
       return 0
     fi
   done
+
+  if command -v cargo >/dev/null 2>&1; then
+    local meta_target_dir=""
+    meta_target_dir="$(cd "$REPO_ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("target_directory", ""))
+except Exception:
+    pass
+' 2>/dev/null || true)"
+    if [[ -n "$meta_target_dir" ]]; then
+      for c in "${meta_target_dir}/release/bastion" "${meta_target_dir}/debug/bastion"; do
+        if [[ -x "$c" ]]; then
+          echo "$(cd "$(dirname "$c")" && pwd -P)/$(basename "$c")"
+          return 0
+        fi
+      done
+    fi
+  fi
 
   if [[ "$STRICT_LOCAL" != "1" ]] && command -v bastion >/dev/null 2>&1; then
     command -v bastion
@@ -151,10 +175,11 @@ verbose = verbose_s == "1"
 
 def check_prereqs():
     issues = []
-    for cmd in ("python3", "pnpm"):
-        if shutil.which(cmd) is None:
-            issues.append(f"missing binary: {cmd}")
+    if shutil.which("python3") is None:
+        issues.append("missing binary: python3")
     if "e2e.tests.test_tier2_desktop_ui" in modules:
+        if shutil.which("pnpm") is None:
+            issues.append("missing binary: pnpm")
         try:
             import playwright.sync_api  # noqa: F401
         except Exception as exc:

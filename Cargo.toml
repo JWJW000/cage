@@ -59,3 +59,9 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 [profile.dev.package."*"]
 opt-level = 3
 debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

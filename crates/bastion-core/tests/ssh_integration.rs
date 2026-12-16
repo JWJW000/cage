@@ -1360,3 +1360,222 @@ async fn proxy_jump_never_blindly_trusts_unknown_jump_or_target_hops() {
     target_srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn sftp_single_channel_pipelined_atomic_download_cancel_and_symlink_dirs() {
+    let tmp = make_temp_dir("sftp-pipeline");
+    let sftp_root = tmp.join("remote_root");
+    let known_hosts = tmp.join("known_hosts");
+    std::fs::create_dir_all(sftp_root.join("real_target_dir")).unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        sftp_root.join("real_target_dir"),
+        sftp_root.join("link_to_dir"),
+    )
+    .unwrap();
+
+    let srv = start_test_server(
+        "127.0.0.1:0",
+        TestServerConfig {
+            username: "alice".into(),
+            password: Some("pipe-pass".into()),
+            authorized_keys: vec![],
+            sftp_root: sftp_root.clone(),
+            host_key: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: srv.addr.port(),
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: Some("pipe-pass".into()),
+        host_key_policy: HostKeyPolicy::TrustAndSave,
+        known_hosts_path: Some(known_hosts),
+        ..Default::default()
+    };
+    let session = Arc::new(ConnectedSshSession::connect(&req).await.unwrap());
+
+    // 1. Both get_or_open_sftp() and get_or_open_raw_sftp() MUST share the exact same RawSftpSession.
+    let sftp_client = session.get_or_open_sftp().await.unwrap();
+    let raw_sftp = session.get_or_open_raw_sftp().await.unwrap();
+    assert!(
+        Arc::ptr_eq(sftp_client.raw(), &raw_sftp),
+        "SftpClient and RawSftpSession must consolidate onto one channel"
+    );
+
+    // SftpClient::write works over the shared channel
+    sftp_client
+        .write("/via_client.txt", b"hello-shared-channel")
+        .await
+        .unwrap();
+    assert_eq!(
+        sftp::read_text_file(&session, "/via_client.txt", 1024)
+            .await
+            .unwrap(),
+        "hello-shared-channel"
+    );
+
+    // 2. Multi-MB pipelined upload + download roundtrip (2.5 MB exercises full 16-packet window)
+    let big_src = tmp.join("multi_mb.bin");
+    let big_len = 2_621_440usize; // 2.5 MiB
+    let big_payload: Vec<u8> = (0..big_len)
+        .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
+    std::fs::write(&big_src, &big_payload).unwrap();
+
+    let mut up_last = 0u64;
+    let mut up_done = false;
+    let uploaded = sftp::upload_file(&session, &big_src, "/multi_mb.bin", "up-pipe".into(), |p| {
+        assert!(p.transferred_bytes >= up_last);
+        up_last = p.transferred_bytes;
+        if p.done {
+            up_done = true;
+            assert_eq!(p.transferred_bytes, big_len as u64);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(uploaded, big_len as u64);
+    assert!(up_done);
+
+    let big_dst = tmp.join("multi_mb_down.bin");
+    let mut down_last = 0u64;
+    let mut down_done = false;
+    let downloaded =
+        sftp::download_file(&session, "/multi_mb.bin", &big_dst, "down-pipe".into(), |p| {
+            assert!(p.transferred_bytes >= down_last);
+            down_last = p.transferred_bytes;
+            if p.done {
+                down_done = true;
+                assert_eq!(p.transferred_bytes, big_len as u64);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(downloaded, big_len as u64);
+    assert!(down_done);
+    assert_eq!(std::fs::read(&big_dst).unwrap(), big_payload);
+
+    // 3. Zero-byte file upload & download roundtrip
+    let empty_src = tmp.join("empty.bin");
+    std::fs::write(&empty_src, b"").unwrap();
+    assert_eq!(
+        sftp::upload_file(&session, &empty_src, "/empty.bin", "up-0".into(), |_| {})
+            .await
+            .unwrap(),
+        0
+    );
+    let empty_dst = tmp.join("empty_out.bin");
+    assert_eq!(
+        sftp::download_file(&session, "/empty.bin", &empty_dst, "down-0".into(), |_| {})
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(std::fs::read(&empty_dst).unwrap().is_empty());
+
+    // 4. Cancelled download leaves pre-existing target file intact and leaves zero `.part` files
+    let protected_dst = tmp.join("protected.bin");
+    std::fs::write(&protected_dst, b"ORIGINAL_UNCORRUPTED_DATA").unwrap();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(true);
+    let _ = cancel_tx;
+    let cancel_err = sftp::download_file_cancellable(
+        &session,
+        "/multi_mb.bin",
+        &protected_dst,
+        "down-cancel".into(),
+        Some(cancel_rx),
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(cancel_err.to_string().contains("取消"));
+    assert_eq!(
+        std::fs::read(&protected_dst).unwrap(),
+        b"ORIGINAL_UNCORRUPTED_DATA"
+    );
+    let leftover_parts: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+        .collect();
+    assert!(
+        leftover_parts.is_empty(),
+        "cancelled download must not leave .part files: {leftover_parts:?}"
+    );
+
+    // 5. Symlinked directory resolves `is_dir = true` consistently in `list_dir`
+    #[cfg(unix)]
+    {
+        let listing = sftp::list_dir(&session, "/").await.unwrap();
+        let sym = listing
+            .entries
+            .iter()
+            .find(|e| e.name == "link_to_dir")
+            .expect("link_to_dir should appear in listing");
+        assert!(sym.is_symlink, "expected is_symlink=true");
+        assert!(sym.is_dir, "symlinked directory must resolve is_dir=true in list_dir");
+        assert!(sym.permissions_text.starts_with('l'));
+    }
+
+    // 6. Reverse tunnel (-R) end-to-end against loopback-only test_server tcpip_forward
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = echo_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let tunnels = TunnelManager::new();
+    let active_rev = tunnels
+        .start_tunnel(
+            "rev-sess".into(),
+            Arc::clone(&session),
+            TunnelSpec {
+                id: "t-rev".into(),
+                name: "Reverse Echo".into(),
+                host_id: "h1".into(),
+                kind: "remote".into(),
+                bind_host: "127.0.0.1".into(),
+                bind_port: 0,
+                target_host: "127.0.0.1".into(),
+                target_port: echo_port,
+                auto_start: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(active_rev.bind_port > 0);
+
+    let mut rc = TcpStream::connect(("127.0.0.1", active_rev.bind_port))
+        .await
+        .unwrap();
+    rc.write_all(b"hello-reverse-tunnel").await.unwrap();
+    let mut rev_reply = [0u8; 20];
+    rc.read_exact(&mut rev_reply).await.unwrap();
+    assert_eq!(&rev_reply, b"hello-reverse-tunnel");
+    drop(rc);
+
+    tunnels.stop_all().await;
+    echo_task.abort();
+    session.disconnect().await.unwrap();
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

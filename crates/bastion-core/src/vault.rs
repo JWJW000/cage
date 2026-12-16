@@ -772,6 +772,8 @@ mod tests {
         assert_eq!(wire.font_family, "JetBrainsMono Nerd Font");
         assert_eq!(wire.font_size, 16);
         assert_eq!(wire.keepalive_secs, 25);
+        assert!((wire.terminal_line_height - 1.32).abs() < f32::EPSILON);
+        assert!((default_line_height() - 1.32).abs() < f32::EPSILON);
     }
 
     #[test]

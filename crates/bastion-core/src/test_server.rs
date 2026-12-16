@@ -13,12 +13,12 @@ use russh_sftp::protocol::{
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 #[derive(Clone)]
 pub struct TestServerConfig {
@@ -118,14 +118,28 @@ impl server::Server for TestSshServer {
             state: Arc::clone(&self.state),
             channels: Arc::new(Mutex::new(HashMap::new())),
             shell_channels: Arc::new(Mutex::new(HashMap::new())),
+            reverse_forwards: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
+
+type ReverseForwardMap = Arc<Mutex<HashMap<(String, u16), watch::Sender<bool>>>>;
 
 struct TestSshConnection {
     state: Arc<SharedServerState>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     shell_channels: Arc<Mutex<HashMap<ChannelId, String>>>,
+    reverse_forwards: ReverseForwardMap,
+}
+
+impl Drop for TestSshConnection {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.reverse_forwards.try_lock() {
+            for (_, tx) in map.drain() {
+                let _ = tx.send(true);
+            }
+        }
+    }
 }
 
 impl Handler for TestSshConnection {
@@ -359,6 +373,115 @@ impl Handler for TestSshConnection {
             let _ = tokio::join!(a, b);
         });
         Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> std::result::Result<bool, Self::Error> {
+        let req_addr = address.trim();
+        let bind_host = if req_addr.is_empty() || req_addr.eq_ignore_ascii_case("localhost") {
+            "127.0.0.1".to_string()
+        } else if req_addr
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        {
+            req_addr.to_string()
+        } else {
+            // Loopback-only guard matching start_test_server safety invariant.
+            return Ok(false);
+        };
+        let Ok(req_port) = u16::try_from(*port) else {
+            return Ok(false);
+        };
+        let Ok(listener) = TcpListener::bind((bind_host.as_str(), req_port)).await else {
+            return Ok(false);
+        };
+        let Ok(local_addr) = listener.local_addr() else {
+            return Ok(false);
+        };
+        if !local_addr.ip().is_loopback() {
+            return Ok(false);
+        }
+        let actual_port = local_addr.port();
+        *port = u32::from(actual_port);
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let key_addr = if req_addr.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            req_addr.to_string()
+        };
+        self.reverse_forwards
+            .lock()
+            .await
+            .insert((key_addr.clone(), actual_port), shutdown_tx);
+
+        let handle = session.handle();
+        let connected_addr = key_addr;
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut tcp, peer)) = accepted else {
+                    break;
+                };
+                let handle_c = handle.clone();
+                let addr_c = connected_addr.clone();
+                let mut conn_shutdown = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let Ok(ch) = handle_c
+                        .channel_open_forwarded_tcpip(
+                            addr_c,
+                            u32::from(actual_port),
+                            peer.ip().to_string(),
+                            u32::from(peer.port()),
+                        )
+                        .await
+                    else {
+                        return;
+                    };
+                    let mut ssh_stream = ch.into_stream();
+                    tokio::select! {
+                        _ = conn_shutdown.changed() => {}
+                        _ = tokio::io::copy_bidirectional(&mut tcp, &mut ssh_stream) => {}
+                    }
+                });
+            }
+        });
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        address: &str,
+        port: u32,
+        _session: &mut Session,
+    ) -> std::result::Result<bool, Self::Error> {
+        let Ok(port_u16) = u16::try_from(port) else {
+            return Ok(false);
+        };
+        let req_addr = address.trim();
+        let key_addr = if req_addr.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            req_addr.to_string()
+        };
+        let removed = self
+            .reverse_forwards
+            .lock()
+            .await
+            .remove(&(key_addr, port_u16));
+        if let Some(tx) = removed {
+            let _ = tx.send(true);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 

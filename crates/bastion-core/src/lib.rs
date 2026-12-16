@@ -115,22 +115,25 @@ pub struct WorkspaceBootstrap {
     pub default_user: String,
 }
 
-pub fn ssh_agent_available() -> bool {
-    let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") else {
-        return false;
-    };
-    let path = std::path::PathBuf::from(sock);
+fn is_ssh_auth_sock_alive(path: &std::path::Path) -> bool {
     if path.as_os_str().is_empty() {
         return false;
     }
     #[cfg(unix)]
     {
-        std::os::unix::net::UnixStream::connect(&path).is_ok()
+        std::os::unix::net::UnixStream::connect(path).is_ok()
     }
     #[cfg(not(unix))]
     {
         path.exists()
     }
+}
+
+pub fn ssh_agent_available() -> bool {
+    let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") else {
+        return false;
+    };
+    is_ssh_auth_sock_alive(&std::path::PathBuf::from(sock))
 }
 
 pub fn load_workspace_bootstrap() -> WorkspaceBootstrap {
@@ -168,5 +171,31 @@ pub fn load_workspace_bootstrap() -> WorkspaceBootstrap {
         settings: vault_data.settings,
         ssh_agent_available,
         default_user,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ssh_agent_liveness_tests {
+    use super::is_ssh_auth_sock_alive;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn ssh_auth_sock_checks_live_unix_socket_not_stale_file() {
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = std::path::PathBuf::from(format!("/tmp/bsock-{short_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Stale regular file must NOT be treated as a live ssh-agent socket
+        let stale = dir.join("s.sock");
+        std::fs::write(&stale, b"not a socket").unwrap();
+        assert!(!is_ssh_auth_sock_alive(&stale));
+
+        // Real bound Unix domain listener must be detected as alive
+        let live = dir.join("a.sock");
+        let _listener = UnixListener::bind(&live).unwrap();
+        assert!(is_ssh_auth_sock_alive(&live));
+
+        drop(_listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

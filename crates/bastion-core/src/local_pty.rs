@@ -2,13 +2,18 @@ use crate::ssh::{SessionSummary, TerminalExitEvent, TerminalOutputChunk};
 use crate::{BastionError, Result};
 use base64::Engine as _;
 use chrono::Utc;
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, RwLock};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, RwLock};
+
+const PTY_OUTPUT_COALESCE_WINDOW: Duration = Duration::from_millis(4);
+const PTY_OUTPUT_COALESCE_MAX: usize = 32 * 1024;
+const PTY_WRITE_COALESCE_MAX: usize = 32 * 1024;
 
 struct ManagedLocalPty {
     summary: SessionSummary,
@@ -16,6 +21,16 @@ struct ManagedLocalPty {
     write_tx: std_mpsc::SyncSender<Vec<u8>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     child_pid: Option<u32>,
+}
+
+struct SpawnedLocalPty {
+    shell_name: String,
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    child_pid: Option<u32>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
 }
 
 #[cfg(unix)]
@@ -64,8 +79,108 @@ fn supports_login_flag(shell_name: &str) -> bool {
     )
 }
 
-/// Manages real native local login shells (`$SHELL`) via `portable-pty` with non-blocking
-/// FIFO writer channels and automatic cleanup on shell exit or app shutdown.
+fn flush_pty_output(
+    out_buf: &mut Vec<u8>,
+    flush_deadline: &mut Option<tokio::time::Instant>,
+    session_id: &str,
+    output_tx: &mpsc::UnboundedSender<TerminalOutputChunk>,
+) -> bool {
+    *flush_deadline = None;
+    if out_buf.is_empty() {
+        return true;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&out_buf);
+    out_buf.clear();
+    output_tx
+        .send(TerminalOutputChunk {
+            session_id: session_id.to_string(),
+            data_b64: encoded,
+        })
+        .is_ok()
+}
+
+fn spawn_local_pty_blocking(
+    cols: u16,
+    rows: u16,
+    cwd: Option<String>,
+    shell_override: Option<String>,
+) -> Result<SpawnedLocalPty> {
+    let shell_path = resolve_shell_path(shell_override.as_deref());
+    let shell_name = PathBuf::from(&shell_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shell")
+        .to_string();
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: rows.max(8),
+            cols: cols.max(20),
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| BastionError::Ssh(format!("创建本地 PTY 失败: {e}")))?;
+
+    let mut cmd = CommandBuilder::new(&shell_path);
+    if cfg!(unix) && supports_login_flag(&shell_name) {
+        cmd.arg("-l");
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("TERM_PROGRAM", "Bastion");
+    if std::env::var_os("LANG").is_none() {
+        cmd.env("LANG", "en_US.UTF-8");
+    }
+
+    let work_dir = cwd
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(dirs::home_dir);
+    if let Some(dir) = work_dir {
+        cmd.cwd(dir);
+    }
+
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| BastionError::Ssh(format!("启动本地 Shell 失败 ({shell_path}): {e}")))?;
+    let child_pid = child.process_id();
+    let killer = child.clone_killer();
+    drop(pair.slave);
+
+    let reader = match pair.master.try_clone_reader() {
+        Ok(r) => r,
+        Err(e) => {
+            let k_mutex = Mutex::new(killer);
+            terminate_pty_child(child_pid, &k_mutex);
+            return Err(BastionError::Ssh(format!("打开本地 PTY 读取端失败: {e}")));
+        }
+    };
+    let writer = match pair.master.take_writer() {
+        Ok(w) => w,
+        Err(e) => {
+            let k_mutex = Mutex::new(killer);
+            terminate_pty_child(child_pid, &k_mutex);
+            return Err(BastionError::Ssh(format!("打开本地 PTY 写入端失败: {e}")));
+        }
+    };
+
+    Ok(SpawnedLocalPty {
+        shell_name,
+        master: pair.master,
+        child,
+        child_pid,
+        killer,
+        reader,
+        writer,
+    })
+}
+
+/// Manages real native local login shells (`BastionSettings::default_shell` / `$SHELL`) via
+/// `portable-pty` with non-blocking FIFO writer channels, 4ms / 32 KB output coalescing,
+/// offloaded blocking spawn, and automatic cleanup on shell exit or app shutdown.
 #[derive(Default)]
 pub struct LocalPtyRegistry {
     sessions: Arc<RwLock<HashMap<String, Arc<ManagedLocalPty>>>>,
@@ -86,60 +201,37 @@ impl LocalPtyRegistry {
         output_tx: mpsc::UnboundedSender<TerminalOutputChunk>,
         exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
     ) -> Result<SessionSummary> {
+        self.spawn_shell_with_shell(cols, rows, cwd, None, output_tx, exit_tx)
+            .await
+    }
+
+    pub async fn spawn_shell_with_shell(
+        &self,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        shell_override: Option<String>,
+        output_tx: mpsc::UnboundedSender<TerminalOutputChunk>,
+        exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
+    ) -> Result<SessionSummary> {
         let session_id = format!("local-{}", uuid::Uuid::new_v4().simple());
-        let shell_path = detect_default_shell();
-        let shell_name = PathBuf::from(&shell_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("shell")
-            .to_string();
 
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows: rows.max(8),
-                cols: cols.max(20),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| BastionError::Ssh(format!("创建本地 PTY 失败: {e}")))?;
+        // Offload blocking vault/shell detection, openpty, and fork/exec off Tokio worker threads.
+        let spawned = tokio::task::spawn_blocking(move || {
+            spawn_local_pty_blocking(cols, rows, cwd, shell_override)
+        })
+        .await
+        .map_err(|e| BastionError::Ssh(format!("本地 PTY 启动任务中断: {e}")))??;
 
-        let mut cmd = CommandBuilder::new(&shell_path);
-        if cfg!(unix) && supports_login_flag(&shell_name) {
-            cmd.arg("-l");
-        }
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "Bastion");
-        if std::env::var_os("LANG").is_none() {
-            cmd.env("LANG", "en_US.UTF-8");
-        }
-
-        let work_dir = cwd
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .or_else(dirs::home_dir);
-        if let Some(dir) = work_dir {
-            cmd.cwd(dir);
-        }
-
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| BastionError::Ssh(format!("启动本地 Shell 失败 ({shell_path}): {e}")))?;
-        let child_pid = child.process_id();
-        let killer = child.clone_killer();
-        drop(pair.slave);
-
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| BastionError::Ssh(format!("打开本地 PTY 读取端失败: {e}")))?;
-        let mut writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| BastionError::Ssh(format!("打开本地 PTY 写入端失败: {e}")))?;
+        let SpawnedLocalPty {
+            shell_name,
+            master,
+            mut child,
+            child_pid,
+            killer,
+            mut reader,
+            mut writer,
+        } = spawned;
 
         let user = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
@@ -167,9 +259,12 @@ impl LocalPtyRegistry {
             .name(format!("bastion-pty-w-{short_id}"))
             .spawn(move || {
                 while let Ok(mut bytes) = write_rx.recv() {
-                    // Drain any rapid consecutive keystrokes/backspace repeats into one write syscall
-                    while let Ok(more) = write_rx.try_recv() {
-                        bytes.extend_from_slice(&more);
+                    // Drain rapid consecutive keystrokes into a bounded batch (<= 32KB)
+                    while bytes.len() < PTY_WRITE_COALESCE_MAX {
+                        match write_rx.try_recv() {
+                            Ok(more) => bytes.extend_from_slice(&more),
+                            Err(_) => break,
+                        }
                     }
                     if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
                         break;
@@ -181,12 +276,10 @@ impl LocalPtyRegistry {
             return Err(BastionError::Io(err));
         }
 
-        // Spawn reader thread BEFORE inserting into `self.sessions` so a spawn failure never
-        // leaves a dead entry in the registry; coordinate removal via `inserted_rx` so an
-        // instant exit cannot race ahead of the insert.
-        let (inserted_tx, inserted_rx) = std_mpsc::sync_channel::<()>(1);
-        let sid_reader = session_id.clone();
-        let sessions_weak = Arc::downgrade(&self.sessions);
+        // Dedicated OS reader thread forwards raw bytes into a bounded async channel so a
+        // lightweight Tokio coalescer can batch output over a 4ms / 32 KB window before Base64.
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (exit_reason_tx, exit_reason_rx) = oneshot::channel::<String>();
         if let Err(err) = std::thread::Builder::new()
             .name(format!("bastion-pty-r-{short_id}"))
             .spawn(move || {
@@ -195,44 +288,91 @@ impl LocalPtyRegistry {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let encoded =
-                                base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
-                            if output_tx
-                                .send(TerminalOutputChunk {
-                                    session_id: sid_reader.clone(),
-                                    data_b64: encoded,
-                                })
-                                .is_err()
-                            {
+                            if raw_tx.blocking_send(buf[..n].to_vec()).is_err() {
                                 break;
                             }
                         }
                         Err(_) => break,
                     }
                 }
+                drop(raw_tx);
                 let reason = match child.wait() {
                     Ok(status) => format!("exit {}", status.exit_code()),
                     Err(_) => "closed".into(),
                 };
-                // Wait until registration completes, then unconditionally acquire the write lock
-                // on this dedicated OS thread so exited sessions never leak under lock contention.
-                let _ = inserted_rx.recv();
-                if let Some(map_arc) = sessions_weak.upgrade() {
-                    map_arc.blocking_write().remove(&sid_reader);
-                }
-                let _ = exit_tx.send(TerminalExitEvent {
-                    session_id: sid_reader,
-                    reason,
-                });
+                let _ = exit_reason_tx.send(reason);
             })
         {
             terminate_pty_child(child_pid, &killer_mutex);
             return Err(BastionError::Io(err));
         }
 
+        let (inserted_tx, inserted_rx) = oneshot::channel::<()>();
+        let sid_coalesce = session_id.clone();
+        let sessions_weak = Arc::downgrade(&self.sessions);
+        tokio::spawn(async move {
+            let mut out_buf: Vec<u8> = Vec::with_capacity(4096);
+            let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_chunk = raw_rx.recv() => {
+                        match maybe_chunk {
+                            Some(bytes) => {
+                                out_buf.extend_from_slice(&bytes);
+                                if out_buf.len() >= PTY_OUTPUT_COALESCE_MAX {
+                                    if !flush_pty_output(
+                                        &mut out_buf,
+                                        &mut flush_deadline,
+                                        &sid_coalesce,
+                                        &output_tx,
+                                    ) {
+                                        break;
+                                    }
+                                } else {
+                                    flush_deadline.get_or_insert_with(|| {
+                                        tokio::time::Instant::now() + PTY_OUTPUT_COALESCE_WINDOW
+                                    });
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = async {
+                        if let Some(deadline) = flush_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if flush_deadline.is_some() => {
+                        if !flush_pty_output(
+                            &mut out_buf,
+                            &mut flush_deadline,
+                            &sid_coalesce,
+                            &output_tx,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let _ = flush_pty_output(&mut out_buf, &mut flush_deadline, &sid_coalesce, &output_tx);
+            drop(raw_rx);
+
+            let reason = exit_reason_rx.await.unwrap_or_else(|_| "closed".into());
+            let _ = inserted_rx.await;
+            if let Some(map_arc) = sessions_weak.upgrade() {
+                map_arc.write().await.remove(&sid_coalesce);
+            }
+            let _ = exit_tx.send(TerminalExitEvent {
+                session_id: sid_coalesce,
+                reason,
+            });
+        });
+
         let entry = Arc::new(ManagedLocalPty {
             summary: summary.clone(),
-            master: Mutex::new(pair.master),
+            master: Mutex::new(master),
             write_tx,
             killer: killer_mutex,
             child_pid,
@@ -319,6 +459,15 @@ impl LocalPtyRegistry {
     }
 }
 
+fn resolve_shell_path(shell_override: Option<&str>) -> String {
+    if let Some(override_sh) = shell_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if PathBuf::from(override_sh).is_file() {
+            return override_sh.to_string();
+        }
+    }
+    detect_default_shell()
+}
+
 fn detect_default_shell() -> String {
     let configured = crate::vault::load_vault().settings.default_shell;
     let configured_trimmed = configured.trim();
@@ -336,4 +485,21 @@ fn detect_default_shell() -> String {
         }
     }
     "/bin/sh".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_flag_skipped_for_non_posix_shells() {
+        assert!(supports_login_flag("zsh"));
+        assert!(supports_login_flag("bash"));
+        assert!(supports_login_flag("sh"));
+        assert!(supports_login_flag("fish"));
+        assert!(!supports_login_flag("nu"));
+        assert!(!supports_login_flag("pwsh"));
+        assert!(!supports_login_flag("elvish"));
+        assert!(!supports_login_flag("xonsh"));
+    }
 }

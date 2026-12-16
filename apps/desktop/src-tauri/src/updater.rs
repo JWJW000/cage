@@ -1,11 +1,13 @@
 use crate::AppState;
 use serde::Serialize;
 use std::error::Error as StdError;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
+
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateCheckResult {
@@ -24,9 +26,36 @@ pub struct UpdateProgressEvent {
     pub message: Option<String>,
 }
 
+pub struct CachedUpdate {
+    pub update: Update,
+    pub via_direct: bool,
+}
+
 #[derive(Default)]
 pub struct PendingUpdateState {
-    pub pending: tokio::sync::Mutex<Option<Update>>,
+    pub pending: tokio::sync::Mutex<Option<CachedUpdate>>,
+    pub installing: AtomicBool,
+}
+
+pub(crate) struct InstallInFlightGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> Drop for InstallInFlightGuard<'a> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+impl PendingUpdateState {
+    pub(crate) fn try_acquire_install(&self) -> Option<InstallInFlightGuard<'_>> {
+        self.installing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| InstallInFlightGuard {
+                flag: &self.installing,
+            })
+    }
 }
 
 fn error_chain_string(err: &dyn StdError) -> String {
@@ -95,100 +124,51 @@ fn format_updater_error(err: &tauri_plugin_updater::Error) -> String {
     format!("检查更新失败: {chain}")
 }
 
+async fn check_update_with_mode(
+    app: &AppHandle,
+    direct: bool,
+) -> Result<Option<CachedUpdate>, tauri_plugin_updater::Error> {
+    let builder = app.updater_builder();
+    let updater = if direct {
+        builder.no_proxy().timeout(Duration::from_secs(8)).build()?
+    } else {
+        builder.timeout(Duration::from_secs(15)).build()?
+    };
+    Ok(updater.check().await?.map(|update| CachedUpdate {
+        update,
+        via_direct: direct,
+    }))
+}
+
 /// Direct-first update check with automatic system-proxy fallback.
-/// Preserves the working transport mode on the returned `Update` for `download_and_install`.
+/// Preserves the working transport mode on the returned `CachedUpdate`.
 async fn check_update_direct_first(
     app: &AppHandle,
-) -> Result<Option<Update>, tauri_plugin_updater::Error> {
-    let direct_updater = app
-        .updater_builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(8))
-        .build()?;
-
-    match direct_updater.check().await {
+) -> Result<Option<CachedUpdate>, tauri_plugin_updater::Error> {
+    match check_update_with_mode(app, true).await {
         Ok(res) => Ok(res),
         Err(direct_err) if is_transport_error(&direct_err) => {
-            let proxy_updater = app
-                .updater_builder()
-                .timeout(Duration::from_secs(15))
-                .build()?;
-            proxy_updater.check().await
+            check_update_with_mode(app, false).await
         }
         Err(err) => Err(err),
     }
 }
 
-#[tauri::command]
-pub fn get_app_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+enum DownloadFailure {
+    TimedOut,
+    Updater(tauri_plugin_updater::Error),
 }
 
-#[tauri::command]
-pub async fn check_for_updates(
-    app: AppHandle,
-    pending: State<'_, PendingUpdateState>,
-) -> Result<UpdateCheckResult, String> {
-    let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let maybe_update = check_update_direct_first(&app)
-        .await
-        .map_err(|e| format_updater_error(&e))?;
-    match maybe_update {
-        Some(update) => {
-            let version = update.version.clone();
-            let date = update.date.map(|d| d.to_string());
-            let notes = update
-                .body
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            *pending.pending.lock().await = Some(update);
-            Ok(UpdateCheckResult {
-                current_version,
-                available: true,
-                version: Some(version),
-                date,
-                notes,
-            })
-        }
-        None => {
-            *pending.pending.lock().await = None;
-            Ok(UpdateCheckResult {
-                current_version,
-                available: false,
-                version: None,
-                date: None,
-                notes: None,
-            })
-        }
+async fn download_update_with_timeout(
+    app: &AppHandle,
+    update: &Update,
+    downloaded: &Arc<AtomicU64>,
+    last_emit: &Arc<Mutex<Instant>>,
+) -> Result<Vec<u8>, DownloadFailure> {
+    downloaded.store(0, Ordering::Relaxed);
+    if let Ok(mut t) = last_emit.lock() {
+        *t = Instant::now() - Duration::from_secs(1);
     }
-}
-
-#[tauri::command]
-pub async fn install_pending_update(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    pending: State<'_, PendingUpdateState>,
-) -> Result<(), String> {
-    let maybe_update = pending.pending.lock().await.take();
-    let update = match maybe_update {
-        Some(u) => u,
-        None => check_update_direct_first(&app)
-            .await
-            .map_err(|e| format_updater_error(&e))?
-            .ok_or_else(|| "当前已是最新版本".to_string())?,
-    };
-
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
-
-    let emit_handle = app.clone();
-    let dl_counter = Arc::clone(&downloaded);
-    let throttle_clock = Arc::clone(&last_emit);
-
-    let finish_handle = app.clone();
-    let finish_counter = Arc::clone(&downloaded);
 
     let _ = app.emit(
         "bastion://update-progress",
@@ -200,8 +180,16 @@ pub async fn install_pending_update(
         },
     );
 
-    let res = update
-        .download_and_install(
+    let emit_handle = app.clone();
+    let dl_counter = Arc::clone(downloaded);
+    let throttle_clock = Arc::clone(last_emit);
+
+    let finish_handle = app.clone();
+    let finish_counter = Arc::clone(downloaded);
+
+    match tokio::time::timeout(
+        DOWNLOAD_TIMEOUT,
+        update.download(
             move |chunk_len, total_bytes| {
                 let total_dl = dl_counter.fetch_add(chunk_len as u64, Ordering::Relaxed)
                     + chunk_len as u64;
@@ -243,10 +231,138 @@ pub async fn install_pending_update(
                     },
                 );
             },
-        )
-        .await;
+        ),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(err)) => Err(DownloadFailure::Updater(err)),
+        Err(_) => Err(DownloadFailure::TimedOut),
+    }
+}
 
-    if let Err(err) = res {
+#[tauri::command]
+pub fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    pending: State<'_, PendingUpdateState>,
+) -> Result<UpdateCheckResult, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let maybe_update = check_update_direct_first(&app)
+        .await
+        .map_err(|e| format_updater_error(&e))?;
+    match maybe_update {
+        Some(cached) => {
+            let version = cached.update.version.clone();
+            let date = cached.update.date.map(|d| d.to_string());
+            let notes = cached
+                .update
+                .body
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            *pending.pending.lock().await = Some(cached);
+            Ok(UpdateCheckResult {
+                current_version,
+                available: true,
+                version: Some(version),
+                date,
+                notes,
+            })
+        }
+        None => {
+            *pending.pending.lock().await = None;
+            Ok(UpdateCheckResult {
+                current_version,
+                available: false,
+                version: None,
+                date: None,
+                notes: None,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn install_pending_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pending: State<'_, PendingUpdateState>,
+) -> Result<(), String> {
+    let _in_flight = pending
+        .try_acquire_install()
+        .ok_or_else(|| "更新正在安装中，请稍候".to_string())?;
+
+    let maybe_cached = pending.pending.lock().await.take();
+    let mut cached = match maybe_cached {
+        Some(c) => c,
+        None => check_update_direct_first(&app)
+            .await
+            .map_err(|e| format_updater_error(&e))?
+            .ok_or_else(|| "当前已是最新版本".to_string())?,
+    };
+
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+
+    let first_attempt =
+        download_update_with_timeout(&app, &cached.update, &downloaded, &last_emit).await;
+
+    let should_retry_via_proxy = |err: &DownloadFailure| match err {
+        DownloadFailure::TimedOut => true,
+        DownloadFailure::Updater(u) => is_transport_error(u),
+    };
+
+    let download_res = match first_attempt {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if cached.via_direct && should_retry_via_proxy(&err) => {
+            // Direct asset CDN download failed/timed out after direct latest.json check:
+            // re-fetch with system proxy and retry download.
+            match check_update_with_mode(&app, false).await {
+                Ok(Some(proxy_cached)) => {
+                    cached = proxy_cached;
+                    download_update_with_timeout(&app, &cached.update, &downloaded, &last_emit)
+                        .await
+                }
+                Ok(None) => {
+                    *pending.pending.lock().await = None;
+                    return Err("当前已是最新版本".to_string());
+                }
+                Err(fetch_err) => Err(DownloadFailure::Updater(fetch_err)),
+            }
+        }
+        Err(err) => Err(err),
+    };
+
+    let bytes = match download_res {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            // Preserve the cached update so the user can retry without re-checking.
+            *pending.pending.lock().await = Some(cached);
+            let msg = match err {
+                DownloadFailure::TimedOut => "下载更新超时，请稍后重试".into(),
+                DownloadFailure::Updater(u) => format_updater_error(&u),
+            };
+            let _ = app.emit(
+                "bastion://update-progress",
+                &UpdateProgressEvent {
+                    phase: "error".into(),
+                    downloaded_bytes: downloaded.load(Ordering::Relaxed),
+                    total_bytes: None,
+                    message: Some(msg.clone()),
+                },
+            );
+            return Err(msg);
+        }
+    };
+
+    if let Err(err) = cached.update.install(bytes) {
+        *pending.pending.lock().await = Some(cached);
         let msg = format_updater_error(&err);
         let _ = app.emit(
             "bastion://update-progress",
@@ -270,13 +386,8 @@ pub async fn install_pending_update(
         },
     );
 
-    // Gracefully tear down live PTYs & SSH sessions before replacing and restarting the app
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        state.local_pty.close_all().await;
-        state.ssh.disconnect_all().await;
-        state.desktop.disconnect_all().await;
-    })
-    .await;
+    // Gracefully tear down all active services (connects, peers, desktop, PTYs, SSH) before restart
+    crate::shutdown_all_services(&state).await;
 
     app.restart();
 }
@@ -312,5 +423,21 @@ mod tests {
         let chain = error_chain_string(&Outer(Inner));
         assert!(chain.contains("error sending request"));
         assert!(chain.contains("unexpected eof"));
+    }
+
+    #[test]
+    fn install_in_flight_guard_blocks_concurrent_install_and_releases_on_drop() {
+        let state = PendingUpdateState::default();
+        let guard = state.try_acquire_install();
+        assert!(guard.is_some(), "first install acquire should succeed");
+        assert!(
+            state.try_acquire_install().is_none(),
+            "concurrent install acquire must be rejected"
+        );
+        drop(guard);
+        assert!(
+            state.try_acquire_install().is_some(),
+            "acquire should succeed again after guard drops"
+        );
     }
 }

@@ -193,6 +193,7 @@ export const DESKTOP_FRAME_JPEG_RECT = 0x06;
 export const DESKTOP_FRAME_H264_CONFIG = 0x07;
 export const DESKTOP_FRAME_H264_CHUNK = 0x08;
 export const DESKTOP_FRAME_HEVC_CONFIG = 0x09;
+export const DESKTOP_FRAME_WS_URL = 0x0a;
 
 export interface SessionSummary {
   session_id: string;

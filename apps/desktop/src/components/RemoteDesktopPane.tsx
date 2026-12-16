@@ -14,6 +14,30 @@ import {
   DESKTOP_FRAME_STATUS,
 } from "../types";
 
+const DESKTOP_FRAME_WS_URL = 0x0a;
+const WS_CLIENT_ACK_TAG = 0xac;
+
+const MODIFIER_CODES = new Set([
+  "MetaLeft",
+  "MetaRight",
+  "OSLeft",
+  "OSRight",
+  "ControlLeft",
+  "ControlRight",
+  "AltLeft",
+  "AltRight",
+  "ShiftLeft",
+  "ShiftRight",
+]);
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
 function buildAvcCodecString(avcc: Uint8Array): string {
   if (avcc.byteLength >= 4 && avcc[0] === 1) {
     const hex = (b: number) => b.toString(16).padStart(2, "0");
@@ -52,6 +76,19 @@ function buildHevcCodecString(hvcc: Uint8Array): string {
     return `hvc1.${profileSpace}${profileIdc}.${compatHex}.${tierChar}${levelIdc}.${constraints.join(".")}`;
   }
   return "hvc1.1.6.L123.B0";
+}
+
+function makeRgbaView(
+  bytes: Uint8Array,
+  offset: number,
+  length: number,
+): Uint8ClampedArray<ArrayBuffer> {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + offset, length);
+  }
+  const copy = new Uint8ClampedArray(length);
+  copy.set(bytes.subarray(offset, offset + length));
+  return copy;
 }
 
 let cachedHevcSupportPromise: Promise<boolean> | null = null;
@@ -107,6 +144,15 @@ interface RemoteDesktopPaneProps {
   registerController: (sessionId: string, ctrl: RemoteDesktopController | null) => void;
 }
 
+type WorkerOutboundMessage =
+  | { type: "ws_connected" }
+  | { type: "has_frame" }
+  | { type: "resolution"; width: number; height: number }
+  | { type: "clipboard"; text: string }
+  | { type: "status"; text: string }
+  | { type: "request_keyframe"; urgent: boolean }
+  | { type: "fallback_main_ws"; reason?: string };
+
 const textDecoder = new TextDecoder();
 
 export function RemoteDesktopPane({
@@ -129,9 +175,29 @@ export function RemoteDesktopPane({
   const isRdp = protocol.toLowerCase() === "rdp";
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imeInputRef = useRef<HTMLInputElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
+
+  const [canvasKey, setCanvasKey] = useState(0);
+  const canvasTransferredRef = useRef<boolean>(false);
+  const workerRef = useRef<Worker | null>(null);
+  const mainWsRef = useRef<WebSocket | null>(null);
+  const wsUrlRef = useRef<string | null>(null);
+  const wsActiveRef = useRef<boolean>(false);
+  const pendingFallbackMainWsUrlRef = useRef<string | null>(null);
+
   const lastKeyframeReqAtRef = useRef<number>(0);
+  const lastUrgentKfAtRef = useRef<number>(0);
+  const urgentKfStreakRef = useRef<number>(0);
+  const urgentKfTimerRef = useRef<number | null>(null);
+
+  const pendingVideoFrameRef = useRef<VideoFrame | null>(null);
+  const videoRafRef = useRef<number | null>(null);
+
+  const drawQueueRef = useRef<Array<() => void | Promise<void>>>([]);
+  const drainingDrawRef = useRef<boolean>(false);
+
   const hasFrameRef = useRef<boolean>(false);
   const needsKeyFrameRef = useRef<boolean>(true);
   const lastAvccKeyRef = useRef<string>("");
@@ -149,12 +215,24 @@ export function RemoteDesktopPane({
   const resizeTimerRef = useRef<number | null>(null);
   const lastRequestedResizeRef = useRef<{ width: number; height: number } | null>(null);
 
+  const pressedKeysRef = useRef<Map<string, string>>(new Map());
+  const pressedButtonsRef = useRef<Set<number>>(new Set());
+  const lastPointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const composingRef = useRef<boolean>(false);
+
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const exitedRef = useRef(exited);
+  exitedRef.current = exited;
+  const viewOnlyRef = useRef(viewOnly);
+  viewOnlyRef.current = viewOnly;
   const onResolutionChangeRef = useRef(onResolutionChange);
   onResolutionChangeRef.current = onResolutionChange;
   const onRemoteClipboardRef = useRef(onRemoteClipboard);
   onRemoteClipboardRef.current = onRemoteClipboard;
 
   const ensureContext = useCallback((): CanvasRenderingContext2D | null => {
+    if (canvasTransferredRef.current) return null;
     if (ctxRef.current) return ctxRef.current;
     const canvas = canvasRef.current;
     if (!canvas) return null;
@@ -170,40 +248,139 @@ export function RemoteDesktopPane({
     }
   }, []);
 
-  const requestKeyframeDebounced = useCallback(() => {
-    const now = performance.now();
-    if (now - lastKeyframeReqAtRef.current < 2000) return;
-    lastKeyframeReqAtRef.current = now;
-    void desktopSendInput(sessionId, { type: "refresh" }).catch(() => {});
-  }, [sessionId]);
+  const requestKeyframe = useCallback(
+    (urgent: boolean) => {
+      if (exitedRef.current) return;
+      const now = performance.now();
+      if (!urgent) {
+        if (now - lastKeyframeReqAtRef.current < 2000) return;
+        lastKeyframeReqAtRef.current = now;
+        void desktopSendInput(sessionId, { type: "refresh" }).catch(() => {});
+        return;
+      }
 
-  const drawVideoFrameNow = useCallback(
-    (frame: VideoFrame) => {
-      try {
-        const targetCanvas = canvasRef.current;
-        const targetCtx = ensureContext();
-        if (targetCanvas && targetCtx) {
-          const fw = frame.displayWidth || frame.codedWidth || targetCanvas.width;
-          const fh = frame.displayHeight || frame.codedHeight || targetCanvas.height;
-          if (fw > 0 && fh > 0 && (targetCanvas.width !== fw || targetCanvas.height !== fh)) {
-            targetCanvas.width = fw;
-            targetCanvas.height = fh;
-            sizeRef.current = { width: fw, height: fh };
-            onResolutionChangeRef.current?.(fw, fh);
-          }
-          targetCtx.drawImage(frame, 0, 0, targetCanvas.width, targetCanvas.height);
-          markHasFrame();
-        }
-      } finally {
-        frame.close();
+      const streak = urgentKfStreakRef.current;
+      const minGap = streak === 0 ? 0 : Math.min(1000, 200 * (1 << Math.min(streak - 1, 3)));
+      const elapsed = now - lastUrgentKfAtRef.current;
+      if (elapsed >= minGap) {
+        lastUrgentKfAtRef.current = now;
+        urgentKfStreakRef.current = Math.min(streak + 1, 5);
+        void desktopSendInput(sessionId, { type: "refresh" }).catch(() => {});
+      } else if (urgentKfTimerRef.current === null) {
+        const delay = Math.max(10, Math.ceil(minGap - elapsed));
+        urgentKfTimerRef.current = window.setTimeout(() => {
+          urgentKfTimerRef.current = null;
+          if (exitedRef.current) return;
+          lastUrgentKfAtRef.current = performance.now();
+          urgentKfStreakRef.current = Math.min(urgentKfStreakRef.current + 1, 5);
+          void desktopSendInput(sessionId, { type: "refresh" }).catch(() => {});
+        }, delay);
       }
     },
-    [ensureContext, markHasFrame],
+    [sessionId],
   );
 
-  const pushFrame = useCallback(
+  const sendMainWsFrameAck = useCallback((tsUs: number) => {
+    const sock = mainWsRef.current;
+    if (!sock || sock.readyState !== WebSocket.OPEN) return;
+    if (!Number.isFinite(tsUs) || tsUs < 0) return;
+    const ts = Math.trunc(tsUs);
+    const low = ts >>> 0;
+    const high = Math.floor(ts / 4294967296) >>> 0;
+    const buf = new ArrayBuffer(9);
+    const view = new DataView(buf);
+    view.setUint8(0, WS_CLIENT_ACK_TAG);
+    view.setUint32(1, low, true);
+    view.setUint32(5, high, true);
+    try {
+      sock.send(buf);
+    } catch {
+      // Ignore close races
+    }
+  }, []);
+
+  const cancelMainPendingVideoFrame = useCallback(() => {
+    if (videoRafRef.current !== null) {
+      window.cancelAnimationFrame(videoRafRef.current);
+      videoRafRef.current = null;
+    }
+    if (pendingVideoFrameRef.current) {
+      pendingVideoFrameRef.current.close();
+      pendingVideoFrameRef.current = null;
+    }
+  }, []);
+
+  const scheduleMainVideoFrame = useCallback(
+    (frame: VideoFrame) => {
+      sendMainWsFrameAck(frame.timestamp);
+      urgentKfStreakRef.current = 0;
+
+      if (!visibleRef.current || exitedRef.current || canvasTransferredRef.current) {
+        frame.close();
+        return;
+      }
+
+      if (pendingVideoFrameRef.current) {
+        pendingVideoFrameRef.current.close();
+      }
+      pendingVideoFrameRef.current = frame;
+
+      if (videoRafRef.current === null) {
+        videoRafRef.current = window.requestAnimationFrame(() => {
+          videoRafRef.current = null;
+          const f = pendingVideoFrameRef.current;
+          pendingVideoFrameRef.current = null;
+          if (!f) return;
+          try {
+            const targetCanvas = canvasRef.current;
+            const targetCtx = ensureContext();
+            if (targetCanvas && targetCtx) {
+              const fw = f.displayWidth || f.codedWidth || targetCanvas.width;
+              const fh = f.displayHeight || f.codedHeight || targetCanvas.height;
+              if (fw > 0 && fh > 0 && (targetCanvas.width !== fw || targetCanvas.height !== fh)) {
+                targetCanvas.width = fw;
+                targetCanvas.height = fh;
+                sizeRef.current = { width: fw, height: fh };
+                onResolutionChangeRef.current?.(fw, fh);
+              }
+              targetCtx.drawImage(f, 0, 0, targetCanvas.width, targetCanvas.height);
+              markHasFrame();
+            }
+          } finally {
+            f.close();
+          }
+        });
+      }
+    },
+    [ensureContext, markHasFrame, sendMainWsFrameAck],
+  );
+
+  const drainMainDrawQueue = useCallback(() => {
+    if (drainingDrawRef.current) return;
+    drainingDrawRef.current = true;
+    void (async () => {
+      try {
+        while (drawQueueRef.current.length > 0 && !exitedRef.current) {
+          const step = drawQueueRef.current.shift();
+          if (!step) continue;
+          try {
+            await step();
+          } catch {
+            // Ignore single-tile decode errors
+          }
+        }
+      } finally {
+        drainingDrawRef.current = false;
+        if (drawQueueRef.current.length > 0 && !exitedRef.current) {
+          drainMainDrawQueue();
+        }
+      }
+    })();
+  }, []);
+
+  const applyMainBinaryFrame = useCallback(
     (bytes: Uint8Array) => {
-      if (bytes.byteLength < 1) return;
+      if (bytes.byteLength < 1 || canvasTransferredRef.current) return;
       const canvas = canvasRef.current;
       const ctx = ensureContext();
       if (!canvas || !ctx) return;
@@ -211,17 +388,68 @@ export function RemoteDesktopPane({
       const tag = bytes[0];
       const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
+      const applyResize = (w: number, h: number) => {
+        const c = canvasRef.current;
+        if (!c || w === 0 || h === 0) return;
+        if (c.width !== w || c.height !== h) {
+          c.width = w;
+          c.height = h;
+        }
+        sizeRef.current = { width: w, height: h };
+        onResolutionChangeRef.current?.(w, h);
+      };
+
+      const applyRgba = (
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        pixels: Uint8ClampedArray<ArrayBuffer>,
+      ) => {
+        const c = canvasRef.current;
+        const targetCtx = ensureContext();
+        if (!c || !targetCtx) return;
+        if (c.width < x + w || c.height < y + h) {
+          const nextW = Math.max(c.width, x + w);
+          const nextH = Math.max(c.height, y + h);
+          const snapshot =
+            c.width > 0 && c.height > 0 ? targetCtx.getImageData(0, 0, c.width, c.height) : null;
+          c.width = nextW;
+          c.height = nextH;
+          if (snapshot) targetCtx.putImageData(snapshot, 0, 0);
+          sizeRef.current = { width: nextW, height: nextH };
+          onResolutionChangeRef.current?.(nextW, nextH);
+        }
+        const imgData = new ImageData(pixels, w, h);
+        targetCtx.putImageData(imgData, x, y);
+        markHasFrame();
+      };
+
+      const applyCopy = (
+        srcX: number,
+        srcY: number,
+        dstX: number,
+        dstY: number,
+        w: number,
+        h: number,
+      ) => {
+        const c = canvasRef.current;
+        const targetCtx = ensureContext();
+        if (!c || !targetCtx || w === 0 || h === 0) return;
+        targetCtx.drawImage(c, srcX, srcY, w, h, dstX, dstY, w, h);
+        markHasFrame();
+      };
+
       if (tag === DESKTOP_FRAME_RESIZE) {
         if (bytes.byteLength < 5) return;
         const w = dv.getUint16(1, true);
         const h = dv.getUint16(3, true);
-        if (w === 0 || h === 0) return;
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w;
-          canvas.height = h;
+        if (!drainingDrawRef.current && drawQueueRef.current.length === 0) {
+          applyResize(w, h);
+        } else {
+          drawQueueRef.current.push(() => applyResize(w, h));
+          drainMainDrawQueue();
         }
-        sizeRef.current = { width: w, height: h };
-        onResolutionChangeRef.current?.(w, h);
         return;
       }
 
@@ -234,26 +462,14 @@ export function RemoteDesktopPane({
         const expected = w * h * 4;
         if (w === 0 || h === 0 || bytes.byteLength < 9 + expected) return;
 
-        // Ensure canvas is at least big enough for incoming rect
-        if (canvas.width < x + w || canvas.height < y + h) {
-          const nextW = Math.max(canvas.width, x + w);
-          const nextH = Math.max(canvas.height, y + h);
-          const snapshot =
-            canvas.width > 0 && canvas.height > 0
-              ? ctx.getImageData(0, 0, canvas.width, canvas.height)
-              : null;
-          canvas.width = nextW;
-          canvas.height = nextH;
-          if (snapshot) ctx.putImageData(snapshot, 0, 0);
-          sizeRef.current = { width: nextW, height: nextH };
-          onResolutionChangeRef.current?.(nextW, nextH);
+        if (!drainingDrawRef.current && drawQueueRef.current.length === 0) {
+          applyRgba(x, y, w, h, makeRgbaView(bytes, 9, expected));
+        } else {
+          const copied = new Uint8ClampedArray(expected);
+          copied.set(bytes.subarray(9, 9 + expected));
+          drawQueueRef.current.push(() => applyRgba(x, y, w, h, copied));
+          drainMainDrawQueue();
         }
-
-        const pixelCopy = new Uint8ClampedArray(expected);
-        pixelCopy.set(bytes.subarray(9, 9 + expected));
-        const imgData = new ImageData(pixelCopy, w, h);
-        ctx.putImageData(imgData, x, y);
-        setHasFrame(true);
         return;
       }
 
@@ -265,32 +481,36 @@ export function RemoteDesktopPane({
         const dstY = dv.getUint16(7, true);
         const w = dv.getUint16(9, true);
         const h = dv.getUint16(11, true);
-        if (w === 0 || h === 0) return;
-        ctx.drawImage(canvas, srcX, srcY, w, h, dstX, dstY, w, h);
-        setHasFrame(true);
+        if (!drainingDrawRef.current && drawQueueRef.current.length === 0) {
+          applyCopy(srcX, srcY, dstX, dstY, w, h);
+        } else {
+          drawQueueRef.current.push(() => applyCopy(srcX, srcY, dstX, dstY, w, h));
+          drainMainDrawQueue();
+        }
         return;
       }
 
       if (tag === DESKTOP_FRAME_JPEG_RECT) {
-        if (bytes.byteLength < 10) return;
+        if (bytes.byteLength < 10 || typeof createImageBitmap !== "function") return;
         const x = dv.getUint16(1, true);
         const y = dv.getUint16(3, true);
         const w = dv.getUint16(5, true);
         const h = dv.getUint16(7, true);
-        const jpegSlice = bytes.slice(9);
-        const blob = new Blob([jpegSlice], { type: "image/jpeg" });
-        if (typeof createImageBitmap === "function") {
-          void createImageBitmap(blob)
-            .then((bmp) => {
-              const targetCtx = ensureContext();
-              if (targetCtx) {
-                targetCtx.drawImage(bmp, x, y, w || bmp.width, h || bmp.height);
-                setHasFrame(true);
-              }
-              bmp.close();
-            })
-            .catch(() => {});
-        }
+        const blob = new Blob([bytes.slice(9)], { type: "image/jpeg" });
+        const bmpPromise = createImageBitmap(blob);
+        drawQueueRef.current.push(async () => {
+          const bmp = await bmpPromise;
+          try {
+            const targetCtx = ensureContext();
+            if (targetCtx) {
+              targetCtx.drawImage(bmp, x, y, w || bmp.width, h || bmp.height);
+              markHasFrame();
+            }
+          } finally {
+            bmp.close();
+          }
+        });
+        drainMainDrawQueue();
         return;
       }
 
@@ -311,7 +531,7 @@ export function RemoteDesktopPane({
           return;
         }
         const codec = isHevc ? buildHevcCodecString(desc) : buildAvcCodecString(desc);
-        const avccKey = `${isHevc ? "hevc" : "h264"}:${w}x${h}:${codec}:${desc.byteLength}`;
+        const avccKey = `${isHevc ? "hevc" : "h264"}:${w}x${h}:${codec}:${bytesToHex(desc)}`;
         if (
           decoderRef.current &&
           decoderRef.current.state === "configured" &&
@@ -328,13 +548,13 @@ export function RemoteDesktopPane({
         }
         const decoder = new VideoDecoder({
           output: (frame) => {
-            drawVideoFrameNow(frame);
+            scheduleMainVideoFrame(frame);
           },
           error: () => {
             decoderRef.current = null;
             lastAvccKeyRef.current = "";
             needsKeyFrameRef.current = true;
-            requestKeyframeDebounced();
+            requestKeyframe(true);
           },
         });
         try {
@@ -350,6 +570,13 @@ export function RemoteDesktopPane({
           lastAvccKeyRef.current = avccKey;
           needsKeyFrameRef.current = true;
         } catch {
+          try {
+            if (decoder.state !== "closed") decoder.close();
+          } catch {
+            // Ignore
+          }
+          decoderRef.current = null;
+          lastAvccKeyRef.current = "";
           setStatusNotice(`初始化 ${isHevc ? "HEVC" : "H.264"} 硬件解码器失败`);
         }
         return;
@@ -358,12 +585,15 @@ export function RemoteDesktopPane({
       if (tag === DESKTOP_FRAME_H264_CHUNK) {
         if (bytes.byteLength <= 10 || typeof EncodedVideoChunk === "undefined") return;
         const decoder = decoderRef.current;
-        if (!decoder || decoder.state !== "configured") return;
+        if (!decoder || decoder.state !== "configured") {
+          requestKeyframe(false);
+          return;
+        }
         const isKey = (bytes[1] & 1) !== 0;
         if (needsKeyFrameRef.current && !isKey) return;
         if (!isKey && decoder.decodeQueueSize > 16) {
           needsKeyFrameRef.current = true;
-          requestKeyframeDebounced();
+          requestKeyframe(false);
           return;
         }
         const tsLow = dv.getUint32(2, true);
@@ -379,7 +609,7 @@ export function RemoteDesktopPane({
           if (isKey) needsKeyFrameRef.current = false;
         } catch {
           needsKeyFrameRef.current = true;
-          requestKeyframeDebounced();
+          requestKeyframe(true);
         }
         return;
       }
@@ -398,8 +628,288 @@ export function RemoteDesktopPane({
         setStatusNotice(text || null);
       }
     },
-    [drawVideoFrameNow, ensureContext, requestKeyframeDebounced],
+    [drainMainDrawQueue, ensureContext, markHasFrame, requestKeyframe, scheduleMainVideoFrame],
   );
+
+  const closeWsTransports = useCallback(() => {
+    wsActiveRef.current = false;
+    if (workerRef.current) {
+      try {
+        workerRef.current.postMessage({ type: "close" });
+        workerRef.current.terminate();
+      } catch {
+        // Ignore
+      }
+      workerRef.current = null;
+    }
+    if (mainWsRef.current) {
+      try {
+        mainWsRef.current.onopen = null;
+        mainWsRef.current.onmessage = null;
+        mainWsRef.current.onerror = null;
+        mainWsRef.current.onclose = null;
+        mainWsRef.current.close();
+      } catch {
+        // Ignore
+      }
+      mainWsRef.current = null;
+    }
+  }, []);
+
+  const connectMainThreadWs = useCallback(
+    (wsUrl: string) => {
+      if (mainWsRef.current || exitedRef.current) return;
+      try {
+        const sock = new WebSocket(wsUrl);
+        sock.binaryType = "arraybuffer";
+        mainWsRef.current = sock;
+
+        sock.onopen = () => {
+          wsActiveRef.current = true;
+        };
+        sock.onmessage = (ev: MessageEvent) => {
+          if (exitedRef.current) return;
+          if (ev.data instanceof ArrayBuffer) {
+            applyMainBinaryFrame(new Uint8Array(ev.data));
+          } else if (ev.data instanceof Blob) {
+            void ev.data
+              .arrayBuffer()
+              .then((buf) => {
+                if (!exitedRef.current) applyMainBinaryFrame(new Uint8Array(buf));
+              })
+              .catch(() => {});
+          }
+        };
+        sock.onclose = () => {
+          if (mainWsRef.current === sock) {
+            mainWsRef.current = null;
+            wsActiveRef.current = false;
+          }
+        };
+        sock.onerror = () => {
+          // Stay cleanly connected via fallback channel if loopback WS is unavailable
+        };
+      } catch {
+        mainWsRef.current = null;
+      }
+    },
+    [applyMainBinaryFrame],
+  );
+
+  // When Worker requests fallback to main-thread WS after OffscreenCanvas transfer,
+  // React remounts a fresh <canvas key={canvasKey}> and this effect attaches main-thread WS.
+  useEffect(() => {
+    const pendingUrl = pendingFallbackMainWsUrlRef.current;
+    if (!pendingUrl || exited) return;
+    pendingFallbackMainWsUrlRef.current = null;
+    ctxRef.current = null;
+    canvasTransferredRef.current = false;
+    const canvas = canvasRef.current;
+    if (canvas) {
+      canvas.width = sizeRef.current.width;
+      canvas.height = sizeRef.current.height;
+    }
+    connectMainThreadWs(pendingUrl);
+  }, [canvasKey, connectMainThreadWs, exited]);
+
+  const connectLoopbackWs = useCallback(
+    (wsUrl: string) => {
+      if (!wsUrl.startsWith("ws://127.0.0.1:")) return;
+      if (wsUrlRef.current === wsUrl) return;
+      wsUrlRef.current = wsUrl;
+
+      const canvas = canvasRef.current;
+      const canUseWorker =
+        typeof Worker !== "undefined" &&
+        typeof OffscreenCanvas !== "undefined" &&
+        canvas !== null &&
+        typeof canvas.transferControlToOffscreen === "function" &&
+        !ctxRef.current &&
+        !canvasTransferredRef.current;
+
+      if (canUseWorker && canvas) {
+        try {
+          const worker = new Worker(
+            new URL("../workers/desktopDecoder.worker.ts", import.meta.url),
+            { type: "module" },
+          );
+          const offscreen = canvas.transferControlToOffscreen();
+          canvasTransferredRef.current = true;
+          workerRef.current = worker;
+
+          worker.onmessage = (ev: MessageEvent<WorkerOutboundMessage>) => {
+            const msg = ev.data;
+            if (!msg) return;
+            if (msg.type === "ws_connected") {
+              wsActiveRef.current = true;
+              return;
+            }
+            if (msg.type === "has_frame") {
+              markHasFrame();
+              return;
+            }
+            if (msg.type === "resolution") {
+              sizeRef.current = { width: msg.width, height: msg.height };
+              onResolutionChangeRef.current?.(msg.width, msg.height);
+              return;
+            }
+            if (msg.type === "clipboard") {
+              void navigator.clipboard?.writeText(msg.text).catch(() => {});
+              onRemoteClipboardRef.current?.(msg.text);
+              return;
+            }
+            if (msg.type === "status") {
+              setStatusNotice(msg.text || null);
+              return;
+            }
+            if (msg.type === "request_keyframe") {
+              requestKeyframe(msg.urgent);
+              return;
+            }
+            if (msg.type === "fallback_main_ws") {
+              if (workerRef.current === worker) {
+                try {
+                  worker.terminate();
+                } catch {
+                  // Ignore
+                }
+                workerRef.current = null;
+                wsActiveRef.current = false;
+                pendingFallbackMainWsUrlRef.current = wsUrl;
+                setCanvasKey((k) => k + 1);
+              }
+            }
+          };
+
+          worker.onerror = () => {
+            if (workerRef.current === worker) {
+              try {
+                worker.terminate();
+              } catch {
+                // Ignore
+              }
+              workerRef.current = null;
+              wsActiveRef.current = false;
+              pendingFallbackMainWsUrlRef.current = wsUrl;
+              setCanvasKey((k) => k + 1);
+            }
+          };
+
+          worker.postMessage(
+            {
+              type: "init",
+              wsUrl,
+              canvas: offscreen,
+              initialWidth: sizeRef.current.width,
+              initialHeight: sizeRef.current.height,
+              isStream,
+              visible: visibleRef.current,
+            },
+            [offscreen],
+          );
+          return;
+        } catch {
+          if (workerRef.current) {
+            try {
+              workerRef.current.terminate();
+            } catch {
+              // Ignore
+            }
+            workerRef.current = null;
+          }
+          if (canvasTransferredRef.current) {
+            pendingFallbackMainWsUrlRef.current = wsUrl;
+            setCanvasKey((k) => k + 1);
+            return;
+          }
+        }
+      }
+
+      connectMainThreadWs(wsUrl);
+    },
+    [connectMainThreadWs, isStream, markHasFrame, requestKeyframe],
+  );
+
+  const pushFrame = useCallback(
+    (bytes: Uint8Array) => {
+      if (bytes.byteLength < 1) return;
+      const tag = bytes[0];
+      if (tag === DESKTOP_FRAME_WS_URL) {
+        const wsUrl = textDecoder.decode(bytes.subarray(1)).trim();
+        if (wsUrl) {
+          connectLoopbackWs(wsUrl);
+        }
+        return;
+      }
+      // Once Worker or main-thread loopback WS is live, ignore any trailing Tauri Channel frames
+      if (wsActiveRef.current || canvasTransferredRef.current) {
+        return;
+      }
+      applyMainBinaryFrame(bytes);
+    },
+    [applyMainBinaryFrame, connectLoopbackWs],
+  );
+
+  const releaseKeyCode = useCallback(
+    async (code: string) => {
+      const tracked = pressedKeysRef.current.get(code);
+      if (tracked === undefined) return;
+      pressedKeysRef.current.delete(code);
+      await desktopSendInput(sessionId, {
+        type: "key",
+        code,
+        key: tracked,
+        pressed: false,
+      }).catch(() => {});
+    },
+    [sessionId],
+  );
+
+  const releaseMetaKeys = useCallback(async () => {
+    for (const code of ["MetaLeft", "MetaRight", "OSLeft", "OSRight"]) {
+      await releaseKeyCode(code);
+    }
+  }, [releaseKeyCode]);
+
+  const releaseAllPressedInputs = useCallback(() => {
+    if (pressedKeysRef.current.size > 0) {
+      const entries = Array.from(pressedKeysRef.current.entries());
+      pressedKeysRef.current.clear();
+      // Release non-modifiers before modifiers so remote OS never sees stray shifted/meta combos
+      const normals = entries.filter(([code]) => !MODIFIER_CODES.has(code));
+      const mods = entries.filter(([code]) => MODIFIER_CODES.has(code));
+      for (const [code, key] of [...normals, ...mods]) {
+        void desktopSendInput(sessionId, {
+          type: "key",
+          code,
+          key,
+          pressed: false,
+        }).catch(() => {});
+      }
+    }
+    if (pressedButtonsRef.current.size > 0) {
+      const buttons = Array.from(pressedButtonsRef.current.values());
+      pressedButtonsRef.current.clear();
+      const pos = lastPointerPosRef.current;
+      for (const button of buttons) {
+        void desktopSendInput(sessionId, {
+          type: "mouse_button",
+          x: pos.x,
+          y: pos.y,
+          button,
+          pressed: false,
+        }).catch(() => {});
+      }
+    }
+  }, [sessionId]);
+
+  const focusInputTarget = useCallback(() => {
+    if (!viewOnlyRef.current && !exitedRef.current && imeInputRef.current) {
+      imeInputRef.current.focus({ preventScroll: true });
+    } else {
+      canvasRef.current?.focus({ preventScroll: true });
+    }
+  }, []);
 
   const pasteClipboardText = useCallback(async () => {
     if (viewOnly || exited) return;
@@ -414,13 +924,13 @@ export function RemoteDesktopPane({
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (canvas && canvas.width !== sizeRef.current.width) {
+    if (canvas && !canvasTransferredRef.current && canvas.width !== sizeRef.current.width) {
       canvas.width = sizeRef.current.width;
       canvas.height = sizeRef.current.height;
     }
     const ctrl: RemoteDesktopController = {
       pushFrame,
-      focus: () => canvasRef.current?.focus(),
+      focus: focusInputTarget,
       requestFullscreen: () => {
         const el = viewportRef.current;
         if (!el) return;
@@ -444,7 +954,50 @@ export function RemoteDesktopPane({
     return () => {
       registerController(sessionId, null);
     };
-  }, [exited, pasteClipboardText, pushFrame, registerController, sessionId, viewOnly]);
+  }, [
+    exited,
+    focusInputTarget,
+    pasteClipboardText,
+    pushFrame,
+    registerController,
+    sessionId,
+    viewOnly,
+  ]);
+
+  // Notify Worker of visibility changes & release stuck keys on hide/viewOnly/exit
+  useEffect(() => {
+    if (workerRef.current) {
+      try {
+        workerRef.current.postMessage({ type: "visibility", visible });
+      } catch {
+        // Ignore
+      }
+    }
+    if (!visible || exited || viewOnly) {
+      releaseAllPressedInputs();
+    }
+    if (exited) {
+      closeWsTransports();
+    }
+  }, [closeWsTransports, exited, releaseAllPressedInputs, viewOnly, visible]);
+
+  // Flush stuck keys/modifiers if window loses focus or tab becomes hidden
+  useEffect(() => {
+    const onWindowBlur = () => {
+      releaseAllPressedInputs();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        releaseAllPressedInputs();
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [releaseAllPressedInputs]);
 
   // Dynamic remote desktop resize in fit mode (debounced to avoid resize storms)
   useEffect(() => {
@@ -487,9 +1040,17 @@ export function RemoteDesktopPane({
 
   useEffect(() => {
     return () => {
+      releaseAllPressedInputs();
+      closeWsTransports();
+      cancelMainPendingVideoFrame();
+      drawQueueRef.current.length = 0;
       if (moveTimerRef.current !== null) {
         window.clearTimeout(moveTimerRef.current);
         moveTimerRef.current = null;
+      }
+      if (urgentKfTimerRef.current !== null) {
+        window.clearTimeout(urgentKfTimerRef.current);
+        urgentKfTimerRef.current = null;
       }
       if (decoderRef.current && decoderRef.current.state !== "closed") {
         try {
@@ -500,19 +1061,23 @@ export function RemoteDesktopPane({
       }
       decoderRef.current = null;
     };
-  }, []);
+  }, [cancelMainPendingVideoFrame, closeWsTransports, releaseAllPressedInputs]);
 
   const toRemoteCoords = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
     const canvas = canvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-    const x = Math.round(((clientX - rect.left) / rect.width) * canvas.width);
-    const y = Math.round(((clientY - rect.top) / rect.height) * canvas.height);
-    return {
-      x: Math.max(0, Math.min(canvas.width - 1, x)),
-      y: Math.max(0, Math.min(canvas.height - 1, y)),
+    const logicalW = sizeRef.current.width || canvas.width || 1;
+    const logicalH = sizeRef.current.height || canvas.height || 1;
+    const x = Math.round(((clientX - rect.left) / rect.width) * logicalW);
+    const y = Math.round(((clientY - rect.top) / rect.height) * logicalH);
+    const clamped = {
+      x: Math.max(0, Math.min(logicalW - 1, x)),
+      y: Math.max(0, Math.min(logicalH - 1, y)),
     };
+    lastPointerPosRef.current = clamped;
+    return clamped;
   }, []);
 
   const cancelPendingPointerMove = useCallback(() => {
@@ -557,7 +1122,7 @@ export function RemoteDesktopPane({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    canvasRef.current?.focus();
+    focusInputTarget();
     onFocus?.();
     if (viewOnly || exited) return;
     e.preventDefault();
@@ -568,6 +1133,7 @@ export function RemoteDesktopPane({
       // Ignore synthetic events in tests
     }
     const { x, y } = toRemoteCoords(e.clientX, e.clientY);
+    pressedButtonsRef.current.add(e.button);
     void desktopSendInput(sessionId, {
       type: "mouse_button",
       x,
@@ -589,6 +1155,7 @@ export function RemoteDesktopPane({
       // Ignore
     }
     const { x, y } = toRemoteCoords(e.clientX, e.clientY);
+    pressedButtonsRef.current.delete(e.button);
     void desktopSendInput(sessionId, {
       type: "mouse_button",
       x,
@@ -639,12 +1206,24 @@ export function RemoteDesktopPane({
     }).catch(() => {});
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+  const handleInputBlur = (e: React.FocusEvent<HTMLElement>) => {
+    const next = e.relatedTarget as Node | null;
+    if (next && (next === canvasRef.current || next === imeInputRef.current)) {
+      return;
+    }
+    releaseAllPressedInputs();
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
     if (viewOnly || exited) return;
+    if (e.nativeEvent.isComposing || composingRef.current || e.key === "Process") {
+      return;
+    }
     const lower = e.key.toLowerCase();
-    // Preserve core Bastion macOS window shortcuts
+    // Preserve core Bastion macOS window shortcuts & immediately release held Meta remotely
     if (e.metaKey && !e.ctrlKey && !e.altKey) {
       if (lower === "k" || lower === "," || lower === "w" || lower === "t") {
+        void releaseMetaKeys();
         return;
       }
       if (lower === "v") {
@@ -667,7 +1246,13 @@ export function RemoteDesktopPane({
             }).catch(() => {});
           })();
         } else {
-          void pasteClipboardText();
+          void (async () => {
+            if (isRdp) {
+              // Release Windows/Meta key before RDP synthesizes Ctrl+V to prevent Win+Ctrl+V / Start Menu
+              await releaseMetaKeys();
+            }
+            await pasteClipboardText();
+          })();
         }
         return;
       }
@@ -675,6 +1260,7 @@ export function RemoteDesktopPane({
         e.preventDefault();
         e.stopPropagation();
         void (async () => {
+          await releaseMetaKeys();
           await desktopSendInput(sessionId, {
             type: "key",
             code: "ControlLeft",
@@ -703,16 +1289,18 @@ export function RemoteDesktopPane({
         return;
       }
     }
-    if (e.nativeEvent.isComposing) return;
     e.preventDefault();
     e.stopPropagation();
 
-    // Non-ASCII single characters (e.g. direct IME commit) use Unicode path
+    // Non-ASCII single characters without modifiers (e.g. direct IME commit) use Unicode path
     if (e.key.length === 1 && e.key.charCodeAt(0) > 127 && !e.ctrlKey && !e.altKey && !e.metaKey) {
       void desktopSendInput(sessionId, { type: "unicode_text", text: e.key }).catch(() => {});
       return;
     }
 
+    if (e.code) {
+      pressedKeysRef.current.set(e.code, e.key);
+    }
     void desktopSendInput(sessionId, {
       type: "key",
       code: e.code,
@@ -721,8 +1309,11 @@ export function RemoteDesktopPane({
     }).catch(() => {});
   };
 
-  const handleKeyUp = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+  const handleKeyUp = (e: React.KeyboardEvent<HTMLElement>) => {
     if (viewOnly || exited) return;
+    if (e.nativeEvent.isComposing || composingRef.current || e.key === "Process") {
+      return;
+    }
     const lower = e.key.toLowerCase();
     if (e.metaKey && !e.ctrlKey && !e.altKey) {
       if (
@@ -736,10 +1327,27 @@ export function RemoteDesktopPane({
         return;
       }
     }
-    if (e.nativeEvent.isComposing) return;
     e.preventDefault();
     e.stopPropagation();
-    if (e.key.length === 1 && e.key.charCodeAt(0) > 127) return;
+
+    // Always match physical KeyDown with KeyUp (including macOS Option+<key> non-ASCII chars)
+    const trackedKey = e.code ? pressedKeysRef.current.get(e.code) : undefined;
+    if (trackedKey !== undefined) {
+      pressedKeysRef.current.delete(e.code);
+      void desktopSendInput(sessionId, {
+        type: "key",
+        code: e.code,
+        key: trackedKey,
+        pressed: false,
+      }).catch(() => {});
+      return;
+    }
+
+    // Only skip non-ASCII KeyUp when no modifiers are held (matching handleKeyDown unicode_text path)
+    if (e.key.length === 1 && e.key.charCodeAt(0) > 127 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      return;
+    }
+
     void desktopSendInput(sessionId, {
       type: "key",
       code: e.code,
@@ -748,17 +1356,67 @@ export function RemoteDesktopPane({
     }).catch(() => {});
   };
 
+  const handleCompositionStart = () => {
+    composingRef.current = true;
+  };
+
+  const handleCompositionEnd = (e: React.CompositionEvent<HTMLInputElement>) => {
+    composingRef.current = false;
+    const text = e.data || e.currentTarget.value;
+    e.currentTarget.value = "";
+    if (!viewOnly && !exited && text) {
+      void desktopSendInput(sessionId, { type: "unicode_text", text }).catch(() => {});
+    }
+  };
+
+  const handleImeInput = (e: React.FormEvent<HTMLInputElement>) => {
+    if (!composingRef.current) {
+      e.currentTarget.value = "";
+    }
+  };
+
   return (
     <div
       ref={viewportRef}
       className={`desktop-viewport is-${scaleMode}${viewOnly ? " is-view-only" : ""}`}
       data-testid={`desktop-viewport-${sessionId}`}
       onClick={() => {
-        canvasRef.current?.focus();
+        focusInputTarget();
         onFocus?.();
       }}
     >
+      <input
+        ref={imeInputRef}
+        type="text"
+        tabIndex={-1}
+        aria-hidden="true"
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: 1,
+          height: 1,
+          opacity: 0,
+          pointerEvents: "none",
+          border: 0,
+          padding: 0,
+          margin: 0,
+          outline: "none",
+        }}
+        onKeyDown={handleKeyDown}
+        onKeyUp={handleKeyUp}
+        onCompositionStart={handleCompositionStart}
+        onCompositionEnd={handleCompositionEnd}
+        onInput={handleImeInput}
+        onBlur={handleInputBlur}
+      />
+
       <canvas
+        key={canvasKey}
         ref={canvasRef}
         tabIndex={0}
         className={`desktop-canvas is-${scaleMode}`}
@@ -769,6 +1427,7 @@ export function RemoteDesktopPane({
         onWheel={handleWheel}
         onKeyDown={handleKeyDown}
         onKeyUp={handleKeyUp}
+        onBlur={handleInputBlur}
         onContextMenu={(e) => e.preventDefault()}
       />
 

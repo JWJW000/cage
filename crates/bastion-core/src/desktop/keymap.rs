@@ -207,6 +207,7 @@ pub fn dom_code_to_mac_keycode(code: &str) -> Option<u16> {
         "KeyX" => 0x07,
         "KeyC" => 0x08,
         "KeyV" => 0x09,
+        "IntlBackslash" => 0x0A,
         "KeyB" => 0x0B,
         "KeyQ" => 0x0C,
         "KeyW" => 0x0D,
@@ -249,8 +250,8 @@ pub fn dom_code_to_mac_keycode(code: &str) -> Option<u16> {
         "Backquote" => 0x32,
         "Backspace" => 0x33,
         "Escape" => 0x35,
-        "MetaRight" => 0x36,
-        "MetaLeft" => 0x37,
+        "MetaRight" | "OSRight" => 0x36,
+        "MetaLeft" | "OSLeft" => 0x37,
         "ShiftLeft" => 0x38,
         "CapsLock" => 0x39,
         "AltLeft" => 0x3A,
@@ -258,12 +259,16 @@ pub fn dom_code_to_mac_keycode(code: &str) -> Option<u16> {
         "ShiftRight" => 0x3C,
         "AltRight" => 0x3D,
         "ControlRight" => 0x3E,
+        "F17" => 0x40,
         "NumpadDecimal" => 0x41,
         "NumpadMultiply" => 0x43,
         "NumpadAdd" => 0x45,
         "NumpadDivide" => 0x4B,
         "NumpadEnter" => 0x4C,
         "NumpadSubtract" => 0x4E,
+        "F18" => 0x4F,
+        "F19" => 0x50,
+        "NumpadEqual" => 0x51,
         "Numpad0" => 0x52,
         "Numpad1" => 0x53,
         "Numpad2" => 0x54,
@@ -272,6 +277,7 @@ pub fn dom_code_to_mac_keycode(code: &str) -> Option<u16> {
         "Numpad5" => 0x57,
         "Numpad6" => 0x58,
         "Numpad7" => 0x59,
+        "F20" => 0x5A,
         "Numpad8" => 0x5B,
         "Numpad9" => 0x5C,
         "F5" => 0x60,
@@ -281,8 +287,12 @@ pub fn dom_code_to_mac_keycode(code: &str) -> Option<u16> {
         "F8" => 0x64,
         "F9" => 0x65,
         "F11" => 0x67,
+        "F13" => 0x69,
+        "F16" => 0x6A,
+        "F14" => 0x6B,
         "F10" => 0x6D,
         "F12" => 0x6F,
+        "F15" => 0x71,
         "Home" => 0x73,
         "PageUp" => 0x74,
         "Delete" => 0x75,
@@ -329,6 +339,12 @@ mod tests {
         assert_eq!(dom_code_to_mac_keycode("Enter"), Some(0x24));
         assert_eq!(dom_code_to_mac_keycode("Space"), Some(0x31));
         assert_eq!(dom_code_to_mac_keycode("MetaLeft"), Some(0x37));
+        assert_eq!(dom_code_to_mac_keycode("OSLeft"), Some(0x37));
+        assert_eq!(dom_code_to_mac_keycode("OSRight"), Some(0x36));
+        assert_eq!(dom_code_to_mac_keycode("IntlBackslash"), Some(0x0A));
+        assert_eq!(dom_code_to_mac_keycode("NumpadEqual"), Some(0x51));
+        assert_eq!(dom_code_to_mac_keycode("F13"), Some(0x69));
+        assert_eq!(dom_code_to_mac_keycode("F20"), Some(0x5A));
         assert_eq!(dom_code_to_mac_keycode("ArrowUp"), Some(0x7E));
         assert_eq!(dom_code_to_mac_keycode("Delete"), Some(0x75));
     }

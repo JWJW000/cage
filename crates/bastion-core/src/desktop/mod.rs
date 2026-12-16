@@ -4,6 +4,7 @@ pub mod rdp;
 pub mod stream;
 pub mod transport;
 pub mod vnc;
+pub mod ws_bridge;
 
 use crate::ssh::{ConnectHooks, ConnectedSshSession, HostKeyPolicy, SessionSummary, TerminalExitEvent};
 use crate::{BastionError, Result};
@@ -24,6 +25,7 @@ pub const FRAME_TYPE_JPEG_RECT: u8 = 0x06;
 pub const FRAME_TYPE_H264_CONFIG: u8 = 0x07;
 pub const FRAME_TYPE_H264_CHUNK: u8 = 0x08;
 pub const FRAME_TYPE_HEVC_CONFIG: u8 = 0x09;
+pub const FRAME_TYPE_WS_URL: u8 = 0x0A;
 
 pub fn encode_resize_frame(width: u16, height: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
@@ -117,6 +119,14 @@ pub fn encode_h264_chunk_frame(is_keyframe: bool, ts_us: u64, avcc_data: &[u8]) 
     out
 }
 
+pub fn encode_ws_url_frame(url: &str) -> Vec<u8> {
+    let bytes = url.as_bytes();
+    let mut out = Vec::with_capacity(1 + bytes.len());
+    out.push(FRAME_TYPE_WS_URL);
+    out.extend_from_slice(bytes);
+    out
+}
+
 /// Callback that delivers encoded binary desktop frames to the UI layer.
 /// Returning `false` signals that the receiver was dropped and the session should stop.
 pub type DesktopFrameSender = Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>;
@@ -143,6 +153,8 @@ pub struct DesktopConnectRequest {
     pub host_key_policy: HostKeyPolicy,
     pub known_hosts_path: Option<PathBuf>,
     pub known_rdp_certs_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ssh_config_path: Option<PathBuf>,
 }
 
 impl Default for DesktopConnectRequest {
@@ -164,6 +176,7 @@ impl Default for DesktopConnectRequest {
             host_key_policy: HostKeyPolicy::Strict,
             known_hosts_path: None,
             known_rdp_certs_path: None,
+            ssh_config_path: None,
         }
     }
 }
@@ -187,6 +200,7 @@ pub struct ManagedDesktopEntry {
     pub summary: SessionSummary,
     input_tx: mpsc::UnboundedSender<DesktopInputEvent>,
     task_abort: tokio::task::AbortHandle,
+    ws_bridge: Arc<ws_bridge::DesktopWsBridge>,
 }
 
 impl ManagedDesktopEntry {
@@ -198,6 +212,7 @@ impl ManagedDesktopEntry {
 
     pub fn close(&self) {
         let _ = self.input_tx.send(DesktopInputEvent::Close);
+        self.ws_bridge.shutdown();
         // Give the session loop a brief grace window to send protocol disconnect PDUs
         // and emit TerminalExitEvent before force-aborting a stuck socket.
         let abort = self.task_abort.clone();
@@ -212,17 +227,48 @@ impl ManagedDesktopEntry {
     }
 }
 
-/// Thread-safe registry of active built-in RDP and VNC remote desktop sessions.
+struct AckChannelCleanupGuard {
+    session_id: String,
+}
+
+impl Drop for AckChannelCleanupGuard {
+    fn drop(&mut self) {
+        ws_bridge::remove_ack_channel(&self.session_id);
+    }
+}
+
+/// Thread-safe registry of active built-in RDP, VNC, and Stream remote desktop sessions.
 #[derive(Default)]
 pub struct DesktopSessionRegistry {
-    sessions: RwLock<HashMap<String, Arc<ManagedDesktopEntry>>>,
+    sessions: Arc<RwLock<HashMap<String, Arc<ManagedDesktopEntry>>>>,
 }
 
 impl DesktopSessionRegistry {
     pub fn new() -> Self {
         Self {
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    fn spawn_exit_cleanup_monitor(
+        &self,
+        session_id: String,
+        ws_bridge: Arc<ws_bridge::DesktopWsBridge>,
+        mut inner_exit_rx: mpsc::UnboundedReceiver<TerminalExitEvent>,
+        outer_exit_tx: mpsc::UnboundedSender<TerminalExitEvent>,
+    ) {
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            if let Some(ev) = inner_exit_rx.recv().await {
+                sessions.write().await.remove(&session_id);
+                ws_bridge.shutdown();
+                let _ = outer_exit_tx.send(ev);
+            } else {
+                // Background task exited or aborted without sending TerminalExitEvent
+                sessions.write().await.remove(&session_id);
+                ws_bridge.shutdown();
+            }
+        });
     }
 
     pub async fn connect_with_hooks(
@@ -280,15 +326,28 @@ impl DesktopSessionRegistry {
         }
 
         let (input_tx, input_rx) = mpsc::unbounded_channel::<DesktopInputEvent>();
+        let (inner_exit_tx, inner_exit_rx) = mpsc::unbounded_channel::<TerminalExitEvent>();
+
+        let refresh_input_tx = input_tx.clone();
+        let on_ws_connected: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = refresh_input_tx.send(DesktopInputEvent::Refresh);
+        });
+        let (ws_bridge, bridged_frame_tx, ack_bridge) =
+            ws_bridge::DesktopWsBridge::start(frame_tx, Some(on_ws_connected)).await?;
+        let ws_bridge = Arc::new(ws_bridge);
+        ws_bridge::register_ack_channel(&session_id, ack_bridge);
+        let _ack_guard = AckChannelCleanupGuard {
+            session_id: session_id.clone(),
+        };
 
         let (actual_w, actual_h, task_abort) = if proto == "stream" {
             stream::connect_and_spawn(
                 session_id.clone(),
                 &req,
                 existing_tunnel,
-                Arc::clone(&frame_tx),
+                Arc::clone(&bridged_frame_tx),
                 input_rx,
-                exit_tx,
+                inner_exit_tx,
                 &hooks,
             )
             .await?
@@ -297,9 +356,9 @@ impl DesktopSessionRegistry {
                 session_id.clone(),
                 &req,
                 existing_tunnel,
-                Arc::clone(&frame_tx),
+                Arc::clone(&bridged_frame_tx),
                 input_rx,
-                exit_tx,
+                inner_exit_tx,
                 &hooks,
             )
             .await?
@@ -308,13 +367,14 @@ impl DesktopSessionRegistry {
                 session_id.clone(),
                 &req,
                 existing_tunnel,
-                Arc::clone(&frame_tx),
+                Arc::clone(&bridged_frame_tx),
                 input_rx,
-                exit_tx,
+                inner_exit_tx,
                 &hooks,
             )
             .await?
         };
+        ws_bridge.ensure_url_announced();
 
         let label = req
             .name
@@ -349,8 +409,13 @@ impl DesktopSessionRegistry {
             summary: summary.clone(),
             input_tx,
             task_abort,
+            ws_bridge: Arc::clone(&ws_bridge),
         });
-        self.sessions.write().await.insert(session_id, entry);
+        self.sessions
+            .write()
+            .await
+            .insert(session_id.clone(), entry);
+        self.spawn_exit_cleanup_monitor(session_id, ws_bridge, inner_exit_rx, exit_tx);
         Ok(summary)
     }
 
@@ -363,16 +428,31 @@ impl DesktopSessionRegistry {
     ) -> Result<SessionSummary> {
         let session_id = format!("stream-{}", uuid::Uuid::new_v4().simple());
         let (input_tx, input_rx) = mpsc::unbounded_channel::<DesktopInputEvent>();
+        let (inner_exit_tx, inner_exit_rx) = mpsc::unbounded_channel::<TerminalExitEvent>();
+
+        let refresh_input_tx = input_tx.clone();
+        let on_ws_connected: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = refresh_input_tx.send(DesktopInputEvent::Refresh);
+        });
+        let (ws_bridge, bridged_frame_tx, ack_bridge) =
+            ws_bridge::DesktopWsBridge::start(frame_tx, Some(on_ws_connected)).await?;
+        let ws_bridge = Arc::new(ws_bridge);
+        ws_bridge::register_ack_channel(&session_id, ack_bridge);
+        let _ack_guard = AckChannelCleanupGuard {
+            session_id: session_id.clone(),
+        };
+
         let (label, transport_desc, actual_w, actual_h, task_abort) =
             crate::peer::connect_peer_and_spawn(
                 session_id.clone(),
                 &req,
-                Arc::clone(&frame_tx),
+                Arc::clone(&bridged_frame_tx),
                 input_rx,
-                exit_tx,
+                inner_exit_tx,
                 &hooks,
             )
             .await?;
+        ws_bridge.ensure_url_announced();
 
         let summary = SessionSummary {
             session_id: session_id.clone(),
@@ -391,8 +471,13 @@ impl DesktopSessionRegistry {
             summary: summary.clone(),
             input_tx,
             task_abort,
+            ws_bridge: Arc::clone(&ws_bridge),
         });
-        self.sessions.write().await.insert(session_id, entry);
+        self.sessions
+            .write()
+            .await
+            .insert(session_id.clone(), entry);
+        self.spawn_exit_cleanup_monitor(session_id, ws_bridge, inner_exit_rx, exit_tx);
         Ok(summary)
     }
 
@@ -456,5 +541,9 @@ mod tests {
         let cp = encode_copy_rect_frame(1, 2, 3, 4, 50, 60);
         assert_eq!(cp.len(), 13);
         assert_eq!(cp[0], FRAME_TYPE_COPY_RECT);
+
+        let ws = encode_ws_url_frame("ws://127.0.0.1:9999/?token=abc");
+        assert_eq!(ws[0], FRAME_TYPE_WS_URL);
+        assert_eq!(&ws[1..], b"ws://127.0.0.1:9999/?token=abc");
     }
 }

@@ -4,7 +4,7 @@ use bastion_core::desktop::keymap::{
 };
 use bastion_core::desktop::{
     DesktopConnectRequest, DesktopFrameSender, DesktopInputEvent, DesktopSessionRegistry,
-    FRAME_TYPE_CLIPBOARD, FRAME_TYPE_RESIZE, FRAME_TYPE_RGBA_RECT,
+    FRAME_TYPE_CLIPBOARD, FRAME_TYPE_RESIZE, FRAME_TYPE_RGBA_RECT, FRAME_TYPE_WS_URL,
 };
 use bastion_core::known_hosts::HostKeyCheckResult;
 use bastion_core::ssh::{ConnectHooks, ConnectRequest, ConnectedSshSession, HostKeyPolicy};
@@ -244,16 +244,23 @@ async fn real_vnc_direct_and_ssh_tunneled_desktop_end_to_end() {
     assert_eq!(summary.desktop_width, Some(64));
     assert_eq!(summary.desktop_height, Some(48));
 
-    // Receive resize + initial RGBA framebuffer
+    // Receive WS bootstrap URL (0x0A) + resize + initial RGBA framebuffer
+    let mut saw_ws_url = false;
     let mut saw_resize = false;
     let mut saw_rgba = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !(saw_resize && saw_rgba) {
+    while !(saw_ws_url && saw_resize && saw_rgba) {
         let frame = tokio::time::timeout_at(deadline, frame_rx.recv())
             .await
             .expect("timed out waiting for VNC frames")
             .expect("frame channel closed early");
         match frame[0] {
+            FRAME_TYPE_WS_URL => {
+                let url = String::from_utf8(frame[1..].to_vec()).unwrap();
+                assert!(url.starts_with("ws://127.0.0.1:"), "{url}");
+                assert!(url.contains("/?token="), "{url}");
+                saw_ws_url = true;
+            }
             FRAME_TYPE_RESIZE => {
                 let w = u16::from_le_bytes([frame[1], frame[2]]);
                 let h = u16::from_le_bytes([frame[3], frame[4]]);
@@ -375,9 +382,6 @@ async fn real_vnc_direct_and_ssh_tunneled_desktop_end_to_end() {
     )
     .unwrap();
 
-    let prev_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &tmp);
-
     let (t_frame_tx, mut t_frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (t_exit_tx, _t_exit_rx) = mpsc::unbounded_channel();
     let t_sender: DesktopFrameSender = Arc::new(move |bytes| t_frame_tx.send(bytes).is_ok());
@@ -393,17 +397,13 @@ async fn real_vnc_direct_and_ssh_tunneled_desktop_end_to_end() {
         height: 48,
         host_key_policy: HostKeyPolicy::AcceptOnce,
         known_hosts_path: Some(tmp.join("known_hosts")),
+        ssh_config_path: Some(ssh_config_path),
         ..Default::default()
     };
 
     let tunneled_res = reg
         .connect_with_hooks(tunneled_req, t_sender, t_exit_tx, ConnectHooks::default())
         .await;
-
-    match prev_home {
-        Some(h) => std::env::set_var("HOME", h),
-        None => std::env::remove_var("HOME"),
-    }
 
     let tunneled_summary = tunneled_res.expect("SSH-tunneled VNC connection failed");
     assert_eq!(tunneled_summary.kind, "vnc");
@@ -483,6 +483,41 @@ async fn real_vnc_direct_and_ssh_tunneled_desktop_end_to_end() {
     reg.disconnect(&reuse_summary.session_id).await.unwrap();
     live_ssh.disconnect().await.unwrap();
 
+    // 4. Auto-removal from DesktopSessionRegistry when session closes via input Close / receiver drop
+    let (drop_frame_tx, drop_frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (drop_exit_tx, mut drop_exit_rx) = mpsc::unbounded_channel();
+    let drop_sender: DesktopFrameSender = Arc::new(move |bytes| drop_frame_tx.send(bytes).is_ok());
+    let auto_req = DesktopConnectRequest {
+        name: Some("auto-cleanup-vnc".into()),
+        protocol: "vnc".into(),
+        hostname: "127.0.0.1".into(),
+        port: vnc_port,
+        username: String::new(),
+        width: 64,
+        height: 48,
+        host_key_policy: HostKeyPolicy::AcceptOnce,
+        ..Default::default()
+    };
+    let auto_summary = reg
+        .connect_with_hooks(auto_req, drop_sender, drop_exit_tx, ConnectHooks::default())
+        .await
+        .unwrap();
+    assert!(reg.has(&auto_summary.session_id).await);
+    // Send Close directly via send_input without calling reg.disconnect()
+    reg.send_input(&auto_summary.session_id, DesktopInputEvent::Close)
+        .await
+        .unwrap();
+    let auto_exit = tokio::time::timeout(Duration::from_secs(3), drop_exit_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(auto_exit.session_id, auto_summary.session_id);
+    assert!(
+        !reg.has(&auto_summary.session_id).await,
+        "exited desktop session must be auto-removed from DesktopSessionRegistry"
+    );
+    drop(drop_frame_rx);
+
     ssh_srv.shutdown().await;
     vnc_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
@@ -496,7 +531,7 @@ fn rdp_tofu_cert_store_keymap_and_vault_protocols() {
     let cert_b = b"mock-der-certificate-bytes-mitm-v2";
 
     // 1. Strict TOFU lifecycle: unknown -> trust -> verified -> MITM mismatch
-    match verify_rdp_cert_at(&certs_path, "10.0.0.5", 3389, cert_a) {
+    match verify_rdp_cert_at(&certs_path, "10.0.0.5", 3389, cert_a).unwrap() {
         HostKeyCheckResult::Unknown { key_type, fingerprint } => {
             assert_eq!(key_type, "TLS-X509");
             assert!(fingerprint.starts_with("SHA256:"));
@@ -512,12 +547,12 @@ fn rdp_tofu_cert_store_keymap_and_vault_protocols() {
         assert_eq!(mode, 0o600);
     }
 
-    match verify_rdp_cert_at(&certs_path, "10.0.0.5", 3389, cert_a) {
+    match verify_rdp_cert_at(&certs_path, "10.0.0.5", 3389, cert_a).unwrap() {
         HostKeyCheckResult::Verified { key_type, .. } => assert_eq!(key_type, "TLS-X509"),
         other => panic!("expected Verified, got {other:?}"),
     }
 
-    match verify_rdp_cert_at(&certs_path, "10.0.0.5", 3389, cert_b) {
+    match verify_rdp_cert_at(&certs_path, "10.0.0.5", 3389, cert_b).unwrap() {
         HostKeyCheckResult::Mismatch {
             expected_fingerprint,
             actual_fingerprint,
@@ -528,11 +563,12 @@ fn rdp_tofu_cert_store_keymap_and_vault_protocols() {
         other => panic!("expected Mismatch, got {other:?}"),
     }
 
-    // Symlink refusal
+    // Symlink refusal on both read and write
     #[cfg(unix)]
     {
         let symlink_path = tmp.join("evil_certs_link.json");
         std::os::unix::fs::symlink(&certs_path, &symlink_path).unwrap();
+        assert!(verify_rdp_cert_at(&symlink_path, "10.0.0.5", 3389, cert_a).is_err());
         assert!(trust_rdp_cert_at(&symlink_path, "10.0.0.9", 3389, cert_a).is_err());
     }
 

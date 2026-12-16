@@ -1,5 +1,5 @@
 cask "bastion" do
-  version "0.15.0"
+  version "0.16.0"
   # SHA256 checksum is computed from the built DMG and rendered by
   # `.github/workflows/release.yml` (published as `homebrew-sha256.txt` and
   # ready-to-apply manifests on each GitHub Release).

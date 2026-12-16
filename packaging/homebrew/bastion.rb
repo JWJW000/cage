@@ -1,7 +1,7 @@
 class Bastion < Formula
   desc "Native Rust SSH, SFTP, Remote Desktop, and Port Forwarding Workbench CLI"
   homepage "https://github.com/JWJW000/cage"
-  version "0.15.0"
+  version "0.16.0"
   license "MIT"
 
   # SHA256 checksums are computed from built release archives and rendered by

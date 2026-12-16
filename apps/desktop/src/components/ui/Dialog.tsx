@@ -15,6 +15,24 @@ export interface DialogProps {
   children: ReactNode;
 }
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled]):not([tabindex='-1'])",
+  "input:not([disabled]):not([type='hidden']):not([tabindex='-1'])",
+  "select:not([disabled]):not([tabindex='-1'])",
+  "textarea:not([disabled]):not([tabindex='-1'])",
+  "[tabindex]:not([tabindex='-1'])",
+].join(", ");
+
+const openDialogStack: symbol[] = [];
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.hasAttribute("disabled") || el.getAttribute("aria-hidden") === "true") return false;
+    return el.getClientRects().length > 0;
+  });
+}
+
 export function Dialog({
   open = true,
   onClose,
@@ -29,15 +47,76 @@ export function Dialog({
 }: DialogProps) {
   const titleId = useId();
   const backdropPressedRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+
+    const stackToken = Symbol("dialog");
+    openDialogStack.push(stackToken);
+
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const dialogEl = dialogRef.current;
+    if (dialogEl && !dialogEl.contains(document.activeElement)) {
+      const focusables = getFocusableElements(dialogEl);
+      const bodyEl = dialogEl.querySelector<HTMLElement>(".ui-dialog-body");
+      const preferredTarget =
+        (bodyEl && getFocusableElements(bodyEl)[0]) || focusables[0] || dialogEl;
+      preferredTarget.focus();
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (openDialogStack[openDialogStack.length - 1] !== stackToken) return;
+
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+
+      if (e.key === "Tab") {
+        const container = dialogRef.current;
+        if (!container) return;
+        const focusables = getFocusableElements(container);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          container.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+        if (!active || !container.contains(active) || active === container) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+          return;
+        }
+
+        if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      const idx = openDialogStack.lastIndexOf(stackToken);
+      if (idx >= 0) openDialogStack.splice(idx, 1);
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -55,6 +134,8 @@ export function Dialog({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

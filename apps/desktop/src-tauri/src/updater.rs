@@ -71,31 +71,35 @@ fn error_chain_string(err: &dyn StdError) -> String {
     parts.join(" | ")
 }
 
-fn is_transport_error(err: &tauri_plugin_updater::Error) -> bool {
-    let chain = error_chain_string(err).to_ascii_lowercase();
-    if chain.contains("404")
-        || chain.contains("not found")
-        || chain.contains("signature")
-        || chain.contains("minisign")
-        || chain.contains("valid release json")
+fn is_transport_error_chain(chain: &str, is_reqwest: bool) -> bool {
+    let lower = chain.to_ascii_lowercase();
+    if lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("signature")
+        || lower.contains("minisign")
+        || lower.contains("valid release json")
     {
         return false;
     }
-    matches!(err, tauri_plugin_updater::Error::Reqwest(_))
-        || chain.contains("error sending request")
-        || chain.contains("timeout")
-        || chain.contains("timed out")
-        || chain.contains("eof")
-        || chain.contains("reset")
-        || chain.contains("connect")
-        || chain.contains("dns")
-        || chain.contains("proxy")
-        || chain.contains("tls")
-        || chain.contains("http2")
+    is_reqwest
+        || lower.contains("error sending request")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("eof")
+        || lower.contains("reset")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("proxy")
+        || lower.contains("tls")
+        || lower.contains("http2")
 }
 
-fn format_updater_error(err: &tauri_plugin_updater::Error) -> String {
+fn is_transport_error(err: &tauri_plugin_updater::Error) -> bool {
     let chain = error_chain_string(err);
+    is_transport_error_chain(&chain, matches!(err, tauri_plugin_updater::Error::Reqwest(_)))
+}
+
+fn format_updater_error_chain(chain: &str) -> String {
     let lower = chain.to_ascii_lowercase();
     if lower.contains("404")
         || lower.contains("not found")
@@ -122,6 +126,42 @@ fn format_updater_error(err: &tauri_plugin_updater::Error) -> String {
         return "无法连接更新服务器，请检查网络或代理设置".into();
     }
     format!("检查更新失败: {chain}")
+}
+
+fn format_updater_error(err: &tauri_plugin_updater::Error) -> String {
+    format_updater_error_chain(&error_chain_string(err))
+}
+
+fn should_fallback_to_proxy(via_direct: bool, is_timeout: bool, is_transport: bool) -> bool {
+    via_direct && (is_timeout || is_transport)
+}
+
+fn normalize_release_notes(body: Option<&str>) -> Option<String> {
+    body.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn format_update_check_result(
+    current_version: String,
+    available_release: Option<(String, Option<String>, Option<String>)>,
+) -> UpdateCheckResult {
+    match available_release {
+        Some((version, date, notes)) => UpdateCheckResult {
+            current_version,
+            available: true,
+            version: Some(version),
+            date,
+            notes,
+        },
+        None => UpdateCheckResult {
+            current_version,
+            available: false,
+            version: None,
+            date: None,
+            notes: None,
+        },
+    }
 }
 
 async fn check_update_with_mode(
@@ -259,31 +299,16 @@ pub async fn check_for_updates(
         Some(cached) => {
             let version = cached.update.version.clone();
             let date = cached.update.date.map(|d| d.to_string());
-            let notes = cached
-                .update
-                .body
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let notes = normalize_release_notes(cached.update.body.as_deref());
             *pending.pending.lock().await = Some(cached);
-            Ok(UpdateCheckResult {
+            Ok(format_update_check_result(
                 current_version,
-                available: true,
-                version: Some(version),
-                date,
-                notes,
-            })
+                Some((version, date, notes)),
+            ))
         }
         None => {
             *pending.pending.lock().await = None;
-            Ok(UpdateCheckResult {
-                current_version,
-                available: false,
-                version: None,
-                date: None,
-                notes: None,
-            })
+            Ok(format_update_check_result(current_version, None))
         }
     }
 }
@@ -314,13 +339,15 @@ pub async fn install_pending_update(
         download_update_with_timeout(&app, &cached.update, &downloaded, &last_emit).await;
 
     let should_retry_via_proxy = |err: &DownloadFailure| match err {
-        DownloadFailure::TimedOut => true,
-        DownloadFailure::Updater(u) => is_transport_error(u),
+        DownloadFailure::TimedOut => should_fallback_to_proxy(cached.via_direct, true, false),
+        DownloadFailure::Updater(u) => {
+            should_fallback_to_proxy(cached.via_direct, false, is_transport_error(u))
+        }
     };
 
     let download_res = match first_attempt {
         Ok(bytes) => Ok(bytes),
-        Err(err) if cached.via_direct && should_retry_via_proxy(&err) => {
+        Err(err) if should_retry_via_proxy(&err) => {
             // Direct asset CDN download failed/timed out after direct latest.json check:
             // re-fetch with system proxy and retry download.
             match check_update_with_mode(&app, false).await {
@@ -439,5 +466,102 @@ mod tests {
             state.try_acquire_install().is_some(),
             "acquire should succeed again after guard drops"
         );
+    }
+
+    #[test]
+    fn updater_error_classification_and_messages() {
+        assert!(!is_transport_error_chain(
+            "404 Not Found fetching latest.json",
+            true
+        ));
+        assert_eq!(
+            format_updater_error_chain("404 Not Found fetching latest.json"),
+            "尚未发布已签名的新版本"
+        );
+        assert_eq!(
+            format_updater_error_chain("endpoint did not contain a valid release JSON"),
+            "尚未发布已签名的新版本"
+        );
+
+        // Signature / Minisign failures must NEVER be misclassified as transport errors
+        assert!(!is_transport_error_chain(
+            "minisign signature verification failed",
+            true
+        ));
+        assert_eq!(
+            format_updater_error_chain("minisign signature verification failed"),
+            "更新包签名校验失败，已阻止安装"
+        );
+
+        // Network/timeout/TLS/EOF errors are transport errors eligible for proxy fallback
+        assert!(is_transport_error_chain("operation timed out", false));
+        assert_eq!(
+            format_updater_error_chain("operation timed out"),
+            "检查更新超时，请稍后重试"
+        );
+        assert!(is_transport_error_chain(
+            "dns error: failed to lookup address information",
+            false
+        ));
+        assert_eq!(
+            format_updater_error_chain("dns error: failed to lookup address information"),
+            "无法连接更新服务器，请检查网络或代理设置"
+        );
+        assert!(is_transport_error_chain("tls handshake unexpected eof", false));
+        assert!(is_transport_error_chain("generic reqwest failure", true));
+
+        // Unrecognized non-network errors preserve diagnostic context
+        assert_eq!(
+            format_updater_error_chain("disk full while unpacking archive"),
+            "检查更新失败: disk full while unpacking archive"
+        );
+    }
+
+    #[test]
+    fn direct_first_proxy_fallback_policy_is_strict() {
+        // Direct attempt failing with timeout or transport error falls back to system proxy
+        assert!(should_fallback_to_proxy(true, true, false));
+        assert!(should_fallback_to_proxy(true, false, true));
+        // Non-transport errors (404, signature verification) never fall back to proxy
+        assert!(!should_fallback_to_proxy(true, false, false));
+        // Already running through proxy never retries a second proxy loop
+        assert!(!should_fallback_to_proxy(false, true, true));
+        assert!(!should_fallback_to_proxy(false, false, true));
+    }
+
+    #[test]
+    fn version_and_release_metadata_formatting() {
+        let current = get_app_version();
+        assert_eq!(current, env!("CARGO_PKG_VERSION"));
+        assert!(
+            current.split('.').count() >= 3,
+            "expected semver version, got {current}"
+        );
+
+        assert_eq!(normalize_release_notes(None), None);
+        assert_eq!(normalize_release_notes(Some("   \n\t ")), None);
+        assert_eq!(
+            normalize_release_notes(Some("  - Fix SFTP virtualization\n")).as_deref(),
+            Some("- Fix SFTP virtualization")
+        );
+
+        let up_to_date = format_update_check_result(current.clone(), None);
+        assert!(!up_to_date.available);
+        assert_eq!(up_to_date.current_version, current);
+        assert!(up_to_date.version.is_none());
+        assert!(up_to_date.notes.is_none());
+
+        let available = format_update_check_result(
+            current.clone(),
+            Some((
+                "0.99.0".into(),
+                Some("2026-12-16T00:00:00Z".into()),
+                Some("Release notes".into()),
+            )),
+        );
+        assert!(available.available);
+        assert_eq!(available.version.as_deref(), Some("0.99.0"));
+        assert_eq!(available.date.as_deref(), Some("2026-12-16T00:00:00Z"));
+        assert_eq!(available.notes.as_deref(), Some("Release notes"));
     }
 }

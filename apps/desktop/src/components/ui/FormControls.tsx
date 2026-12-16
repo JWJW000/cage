@@ -1,5 +1,25 @@
 import { Eye, EyeOff } from "lucide-react";
-import { useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
+import {
+  cloneElement,
+  createContext,
+  isValidElement,
+  useContext,
+  useId,
+  useRef,
+  useState,
+  type InputHTMLAttributes,
+  type ReactElement,
+  type ReactNode,
+} from "react";
+
+const FieldIdContext = createContext<string | undefined>(undefined);
+
+export function useFieldId(explicitId?: string): string | undefined {
+  const ctxId = useContext(FieldIdContext);
+  return explicitId ?? ctxId;
+}
+
+const NATIVE_LABELABLE_TAGS = new Set(["input", "select", "textarea"]);
 
 export function Field({
   label,
@@ -12,12 +32,28 @@ export function Field({
   full?: boolean;
   children: ReactNode;
 }) {
+  const autoId = useId();
+  const singleChild = isValidElement<{ id?: string }>(children) ? children : null;
+  const controlId = htmlFor ?? singleChild?.props.id ?? autoId;
+
+  let renderedChildren: ReactNode = children;
+  if (
+    singleChild &&
+    typeof singleChild.type === "string" &&
+    NATIVE_LABELABLE_TAGS.has(singleChild.type) &&
+    !singleChild.props.id
+  ) {
+    renderedChildren = cloneElement(singleChild as ReactElement<{ id?: string }>, {
+      id: controlId,
+    });
+  }
+
   return (
     <div className={`ui-field${full ? " is-full" : ""}`}>
-      <label className="ui-field-label" htmlFor={htmlFor}>
+      <label className="ui-field-label" htmlFor={controlId}>
         {label}
       </label>
-      {children}
+      <FieldIdContext.Provider value={controlId}>{renderedChildren}</FieldIdContext.Provider>
     </div>
   );
 }
@@ -31,11 +67,14 @@ export function TextInput({
   mono = false,
   leadingIcon,
   className = "",
+  id,
   ...rest
 }: TextInputProps) {
+  const resolvedId = useFieldId(id);
   if (!leadingIcon) {
     return (
       <input
+        id={resolvedId}
         className={`ui-input${mono ? " mono" : ""}${className ? ` ${className}` : ""}`}
         {...rest}
       />
@@ -44,19 +83,22 @@ export function TextInput({
   return (
     <div className={`ui-input-wrap${className ? ` ${className}` : ""}`}>
       <span className="ui-input-icon">{leadingIcon}</span>
-      <input className={`ui-input-inner${mono ? " mono" : ""}`} {...rest} />
+      <input id={resolvedId} className={`ui-input-inner${mono ? " mono" : ""}`} {...rest} />
     </div>
   );
 }
 
 export function PasswordInput({
   className = "",
+  id,
   ...rest
 }: Omit<InputHTMLAttributes<HTMLInputElement>, "type">) {
+  const resolvedId = useFieldId(id);
   const [shown, setShown] = useState(false);
   return (
     <div className={`ui-input-wrap ui-password-wrap${className ? ` ${className}` : ""}`}>
       <input
+        id={resolvedId}
         type={shown ? "text" : "password"}
         className="ui-input-inner"
         autoComplete="new-password"
@@ -136,17 +178,21 @@ export function Switch({
   checked,
   onChange,
   disabled = false,
+  id,
   ariaLabel,
   testId,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   disabled?: boolean;
+  id?: string;
   ariaLabel?: string;
   testId?: string;
 }) {
+  const resolvedId = useFieldId(id);
   return (
     <button
+      id={resolvedId}
       type="button"
       role="switch"
       aria-checked={checked}

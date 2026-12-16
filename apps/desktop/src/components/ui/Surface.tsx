@@ -28,6 +28,7 @@ export function DrawerShell({
   className = "",
   width,
   containerRef,
+  scrollRef,
   children,
 }: {
   title: ReactNode;
@@ -39,6 +40,7 @@ export function DrawerShell({
   className?: string;
   width?: number;
   containerRef?: RefObject<HTMLElement | null>;
+  scrollRef?: RefObject<HTMLDivElement | null>;
   children: ReactNode;
 }) {
   return (
@@ -58,7 +60,9 @@ export function DrawerShell({
         </div>
       </div>
       {subHeader}
-      <div className="ui-drawer-scroll">{children}</div>
+      <div ref={scrollRef} className="ui-drawer-scroll">
+        {children}
+      </div>
       {footer}
     </aside>
   );

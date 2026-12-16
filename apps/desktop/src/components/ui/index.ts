@@ -10,6 +10,7 @@ export {
   SegmentedControl,
   Switch,
   TextInput,
+  useFieldId,
 } from "./FormControls";
 export type { SegmentOption, TextInputProps } from "./FormControls";
 export { Badge, DrawerShell, EmptyState } from "./Surface";

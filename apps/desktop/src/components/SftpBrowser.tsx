@@ -17,7 +17,16 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import {
   isTauriRuntime,
   pickLocalFiles,
@@ -103,6 +112,195 @@ function parentRemote(cwd: string): string {
 const SFTP_DEFAULT_LIMIT = 2000;
 const SFTP_LOAD_MORE_STEP = 2000;
 const SFTP_MAX_LIMIT = 20000;
+const SFTP_ROW_HEIGHT = 34;
+const SFTP_OVERSCAN = 8;
+
+const SftpProgressFooter = memo(function SftpProgressFooter({
+  progress,
+}: {
+  progress: SftpTransferProgress | null;
+}) {
+  if (!progress || progress.done) return null;
+  const pct =
+    progress.total_bytes > 0
+      ? Math.min(100, Math.round((progress.transferred_bytes / progress.total_bytes) * 100))
+      : 0;
+
+  return (
+    <div className="progress-strip">
+      <div style={{ display: "flex", justifyContent: "space-between" }}>
+        <span>
+          {progress.direction === "upload" ? "上传" : "下载"} · {progress.file_name}
+        </span>
+        <span className="mono">{pct}%</span>
+      </div>
+      <div className="progress-track">
+        <div className="progress-fill" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+});
+
+interface SftpVirtualListProps {
+  entries: SftpEntry[];
+  resetKey: string;
+  scrollRef: RefObject<HTMLDivElement | null>;
+  onOpen: (entry: SftpEntry) => void;
+  onCdInTerminal?: (remoteDir: string) => void;
+  onDownload: (entry: SftpEntry) => void;
+  onChmod: (entry: SftpEntry) => void;
+  onRename: (entry: SftpEntry) => void;
+  onDelete: (entry: SftpEntry) => void;
+}
+
+const SftpVirtualList = memo(function SftpVirtualList({
+  entries,
+  resetKey,
+  scrollRef,
+  onOpen,
+  onCdInTerminal,
+  onDownload,
+  onChmod,
+  onRename,
+  onDelete,
+}: SftpVirtualListProps) {
+  const [viewportHeight, setViewportHeight] = useState(560);
+  const [firstVisibleRow, setFirstVisibleRow] = useState(0);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = 0;
+    setFirstVisibleRow(0);
+  }, [resetKey, scrollRef]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const updateHeight = () => {
+      const h = el.clientHeight;
+      if (h > 0) {
+        setViewportHeight((prev) => (Math.abs(prev - h) >= SFTP_ROW_HEIGHT / 2 ? h : prev));
+      }
+    };
+    updateHeight();
+
+    let rafId: number | null = null;
+    const onScroll = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        const nextRow = Math.floor(el.scrollTop / SFTP_ROW_HEIGHT);
+        setFirstVisibleRow((prev) => (prev === nextRow ? prev : nextRow));
+      });
+    };
+
+    el.addEventListener("scroll", onScroll, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(updateHeight);
+      ro.observe(el);
+    }
+
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
+  }, [scrollRef]);
+
+  const totalCount = entries.length;
+  const totalHeight = totalCount * SFTP_ROW_HEIGHT;
+  const visibleRowCount = Math.max(1, Math.ceil(viewportHeight / SFTP_ROW_HEIGHT));
+  const maxFirstRow = Math.max(0, totalCount - visibleRowCount);
+  const clampedFirstRow = Math.min(firstVisibleRow, maxFirstRow);
+  const startIndex = Math.max(0, clampedFirstRow - SFTP_OVERSCAN);
+  const endIndex = Math.min(totalCount, clampedFirstRow + visibleRowCount + SFTP_OVERSCAN);
+  const visibleSlice = entries.slice(startIndex, endIndex);
+
+  return (
+    <div
+      className="sftp-list"
+      data-testid="sftp-virtual-list"
+      style={{ height: totalHeight }}
+    >
+      <div
+        className="sftp-virtual-window"
+        style={{ transform: `translateY(${startIndex * SFTP_ROW_HEIGHT}px)` }}
+      >
+        {visibleSlice.map((entry) => (
+          <div
+            key={entry.path}
+            className="sftp-row"
+            title={`${entry.path} · ${formatEntryModeText(entry)}`}
+            data-testid={`sftp-row-${entry.name}`}
+            onClick={() => onOpen(entry)}
+          >
+            {entry.is_dir ? (
+              <Folder size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
+            ) : (
+              <FileCode2
+                size={15}
+                style={{ color: fileAccentColor(entry.name), flexShrink: 0 }}
+              />
+            )}
+            <span className="sftp-name">{entry.name}</span>
+            {!entry.is_dir && <span className="sftp-meta mono">{formatSize(entry.size)}</span>}
+            <div className="sftp-row-actions" onClick={(e) => e.stopPropagation()}>
+              {entry.is_dir && onCdInTerminal && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  title="在终端 cd 到此目录"
+                  onClick={() => onCdInTerminal(entry.path)}
+                >
+                  <Terminal size={12} />
+                </Button>
+              )}
+              {!entry.is_dir && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  title="下载"
+                  onClick={() => onDownload(entry)}
+                >
+                  <Download size={13} />
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="icon"
+                title="权限"
+                data-testid={`sftp-chmod-${entry.name}`}
+                onClick={() => onChmod(entry)}
+              >
+                <Shield size={12} />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                title="重命名"
+                onClick={() => onRename(entry)}
+              >
+                <Pencil size={13} />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                title="删除"
+                data-testid={`sftp-delete-${entry.name}`}
+                onClick={() => onDelete(entry)}
+              >
+                <Trash2 size={13} />
+              </Button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+});
 
 export function SftpBrowser({
   sessionId,
@@ -113,6 +311,7 @@ export function SftpBrowser({
   onClose,
 }: SftpBrowserProps) {
   const drawerRef = useRef<HTMLElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const cwdRef = useRef(".");
   const requestSeqRef = useRef(0);
   const [cwd, setCwd] = useState(".");
@@ -312,19 +511,22 @@ export function SftpBrowser({
     return out;
   }, [cwd]);
 
-  const handleOpenEntry = async (entry: SftpEntry) => {
-    if (entry.is_dir) {
-      await loadDir(entry.path);
-      return;
-    }
-    try {
-      const content = await sftpReadText(sessionId, entry.path);
-      setEditorFile({ path: entry.path, name: entry.name, content, savedContent: content });
-      setConfirmDiscardEditor(false);
-    } catch (err) {
-      onNotify(parseIpcError(err).message, true);
-    }
-  };
+  const handleOpenEntry = useCallback(
+    async (entry: SftpEntry) => {
+      if (entry.is_dir) {
+        await loadDir(entry.path);
+        return;
+      }
+      try {
+        const content = await sftpReadText(sessionId, entry.path);
+        setEditorFile({ path: entry.path, name: entry.name, content, savedContent: content });
+        setConfirmDiscardEditor(false);
+      } catch (err) {
+        onNotify(parseIpcError(err).message, true);
+      }
+    },
+    [loadDir, onNotify, sessionId],
+  );
 
   const handleSaveEditor = async () => {
     if (!editorFile) return;
@@ -361,15 +563,46 @@ export function SftpBrowser({
     }
   };
 
-  const handleDownload = async (entry: SftpEntry) => {
-    try {
-      const savePath = await pickLocalSavePath(entry.name);
-      if (!savePath) return;
-      await sftpDownload(sessionId, entry.path, savePath);
-    } catch (err) {
-      onNotify(parseIpcError(err).message, true);
-    }
-  };
+  const handleDownload = useCallback(
+    async (entry: SftpEntry) => {
+      try {
+        const savePath = await pickLocalSavePath(entry.name);
+        if (!savePath) return;
+        await sftpDownload(sessionId, entry.path, savePath);
+      } catch (err) {
+        onNotify(parseIpcError(err).message, true);
+      }
+    },
+    [onNotify, sessionId],
+  );
+
+  const handleRowOpen = useCallback(
+    (entry: SftpEntry) => {
+      void handleOpenEntry(entry);
+    },
+    [handleOpenEntry],
+  );
+
+  const handleRowDownload = useCallback(
+    (entry: SftpEntry) => {
+      void handleDownload(entry);
+    },
+    [handleDownload],
+  );
+
+  const handleRowChmod = useCallback((entry: SftpEntry) => {
+    setChmodEntry(entry);
+    setChmodValue(formatEntryModeOctal(entry));
+  }, []);
+
+  const handleRowRename = useCallback((entry: SftpEntry) => {
+    setRenaming(entry);
+    setRenameTarget(entry.name);
+  }, []);
+
+  const handleRowDelete = useCallback((entry: SftpEntry) => {
+    setDeletingEntry(entry);
+  }, []);
 
   const handleCreateFolder = async () => {
     const clean = newFolderName.trim();
@@ -458,11 +691,6 @@ export function SftpBrowser({
     })();
   };
 
-  const pct =
-    progress && progress.total_bytes > 0
-      ? Math.min(100, Math.round((progress.transferred_bytes / progress.total_bytes) * 100))
-      : 0;
-
   return (
     <>
       <DrawerShell
@@ -470,6 +698,7 @@ export function SftpBrowser({
         testId="sftp-drawer"
         width={width}
         containerRef={drawerRef}
+        scrollRef={scrollRef}
         className={dragActive ? "sftp-drop-active" : ""}
         onClose={onClose}
         actions={
@@ -753,21 +982,7 @@ export function SftpBrowser({
             </div>
           </>
         }
-        footer={
-          progress && !progress.done ? (
-            <div className="progress-strip">
-              <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <span>
-                  {progress.direction === "upload" ? "上传" : "下载"} · {progress.file_name}
-                </span>
-                <span className="mono">{pct}%</span>
-              </div>
-              <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${pct}%` }} />
-              </div>
-            </div>
-          ) : undefined
-        }
+        footer={<SftpProgressFooter progress={progress} />}
       >
         {loading && entries.length === 0 ? (
           <div className="sftp-loading">
@@ -796,82 +1011,17 @@ export function SftpBrowser({
             )}
           </div>
         ) : (
-          <div className="sftp-list">
-            {visibleEntries.map((entry) => (
-              <div
-                key={entry.path}
-                className="sftp-row"
-                title={`${entry.path} · ${formatEntryModeText(entry)}`}
-                data-testid={`sftp-row-${entry.name}`}
-                onClick={() => void handleOpenEntry(entry)}
-              >
-                {entry.is_dir ? (
-                  <Folder size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                ) : (
-                  <FileCode2
-                    size={15}
-                    style={{ color: fileAccentColor(entry.name), flexShrink: 0 }}
-                  />
-                )}
-                <span className="sftp-name">{entry.name}</span>
-                {!entry.is_dir && <span className="sftp-meta mono">{formatSize(entry.size)}</span>}
-                <div className="sftp-row-actions" onClick={(e) => e.stopPropagation()}>
-                  {entry.is_dir && onCdInTerminal && (
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      title="在终端 cd 到此目录"
-                      onClick={() => onCdInTerminal(entry.path)}
-                    >
-                      <Terminal size={12} />
-                    </Button>
-                  )}
-                  {!entry.is_dir && (
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      title="下载"
-                      onClick={() => void handleDownload(entry)}
-                    >
-                      <Download size={13} />
-                    </Button>
-                  )}
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    title="权限"
-                    data-testid={`sftp-chmod-${entry.name}`}
-                    onClick={() => {
-                      setChmodEntry(entry);
-                      setChmodValue(formatEntryModeOctal(entry));
-                    }}
-                  >
-                    <Shield size={12} />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    title="重命名"
-                    onClick={() => {
-                      setRenaming(entry);
-                      setRenameTarget(entry.name);
-                    }}
-                  >
-                    <Pencil size={13} />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    title="删除"
-                    data-testid={`sftp-delete-${entry.name}`}
-                    onClick={() => setDeletingEntry(entry)}
-                  >
-                    <Trash2 size={13} />
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
+          <SftpVirtualList
+            entries={visibleEntries}
+            resetKey={`${cwd}::${remoteSearchQuery ?? ""}`}
+            scrollRef={scrollRef}
+            onOpen={handleRowOpen}
+            onCdInTerminal={onCdInTerminal}
+            onDownload={handleRowDownload}
+            onChmod={handleRowChmod}
+            onRename={handleRowRename}
+            onDelete={handleRowDelete}
+          />
         )}
       </DrawerShell>
 

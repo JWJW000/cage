@@ -15,10 +15,13 @@ import {
   Trash2,
   UserRound,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, memo, useEffect, useMemo, useState } from "react";
 import type { DiscoveredPeer, HostProfile, PeerRuntimeStatus } from "../types";
-import { PeerDevicesView } from "./PeerDevicesView";
 import { ACCENT_COLORS, Button, EmptyState, TextInput } from "./ui";
+
+const PeerDevicesView = lazy(() =>
+  import("./peer/PeerDevicesView").then((m) => ({ default: m.PeerDevicesView })),
+);
 
 function formatRelativeTime(iso?: string | null): string | null {
   if (!iso) return null;
@@ -100,7 +103,7 @@ interface HostsDashboardProps {
   onConnectPeerWithPassword: (peer: DiscoveredPeer) => void;
 }
 
-export function HostsDashboard({
+export const HostsDashboard = memo(function HostsDashboard({
   vaultHosts,
   sshConfigHosts,
   activeHostIds,
@@ -365,22 +368,24 @@ export function HostsDashboard({
           </div>
 
           {isPeerGroup ? (
-            <PeerDevicesView
-              status={peerStatus}
-              peers={discoveredPeers}
-              discovering={discoveringPeers}
-              connectingDeviceIds={connectingPeerIds}
-              onRefresh={onRefreshPeers}
-              onToggleHost={onTogglePeerHost}
-              onOpenAccount={onOpenPeerAccount}
-              onOpenSettings={onOpenPeerSettings}
-              onDisconnectIncoming={onDisconnectIncomingPeers}
-              onRequestPermissions={onRequestPeerPermissions}
-              onSetupLocalSigner={onSetupLocalSigner}
-              onOpenPrivacyPane={onOpenPeerPrivacyPane}
-              onConnectPeer={onConnectPeer}
-              onConnectPeerWithPassword={onConnectPeerWithPassword}
-            />
+            <Suspense fallback={null}>
+              <PeerDevicesView
+                status={peerStatus}
+                peers={discoveredPeers}
+                discovering={discoveringPeers}
+                connectingDeviceIds={connectingPeerIds}
+                onRefresh={onRefreshPeers}
+                onToggleHost={onTogglePeerHost}
+                onOpenAccount={onOpenPeerAccount}
+                onOpenSettings={onOpenPeerSettings}
+                onDisconnectIncoming={onDisconnectIncomingPeers}
+                onRequestPermissions={onRequestPeerPermissions}
+                onSetupLocalSigner={onSetupLocalSigner}
+                onOpenPrivacyPane={onOpenPeerPrivacyPane}
+                onConnectPeer={onConnectPeer}
+                onConnectPeerWithPassword={onConnectPeerWithPassword}
+              />
+            </Suspense>
           ) : (
             <>
               <div className="hosts-header-row">
@@ -742,4 +747,4 @@ export function HostsDashboard({
       )}
     </div>
   );
-}
+});

@@ -7,10 +7,170 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
+  preflight:
+    name: Release Preflight (Version Sync, Tests & Signing Checks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag, manifest versions, SHA256 hygiene & signing prerequisites
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          REQUIRE_MACOS_NOTARIZATION: ${{ vars.REQUIRE_MACOS_NOTARIZATION }}
+          REQUIRE_PREFILLED_HOMEBREW_SHA256: ${{ vars.REQUIRE_PREFILLED_HOMEBREW_SHA256 }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+            echo "Error: release tag '${TAG}' must follow vX.Y.Z semver format" >&2
+            exit 1
+          fi
+
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]; then
+            echo "Error: TAURI_SIGNING_PRIVATE_KEY secret is required to publish signed updater releases" >&2
+            exit 1
+          fi
+
+          if [ "${REQUIRE_MACOS_NOTARIZATION}" = "1" ]; then
+            MISSING=""
+            for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+              if [ -z "${!var:-}" ]; then
+                MISSING="${MISSING} ${var}"
+              fi
+            done
+            if [ -n "$MISSING" ]; then
+              echo "Error: REQUIRE_MACOS_NOTARIZATION=1 but missing Apple secrets:${MISSING}" >&2
+              exit 1
+            fi
+          fi
+
+          python3 - "$TAG" "${REQUIRE_PREFILLED_HOMEBREW_SHA256:-0}" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          tag, require_prefilled = sys.argv[1], sys.argv[2] == "1"
+          expected = tag[1:]
+
+          def read(p):
+              return pathlib.Path(p).read_text(encoding="utf-8")
+
+          def extract_toml_version(text, section):
+              in_sec = False
+              for line in text.splitlines():
+                  s = line.strip()
+                  if s.startswith("["):
+                      in_sec = (s == f"[{section}]")
+                      continue
+                  if in_sec:
+                      m = re.match(r'^version\s*=\s*"([^"]+)"', s)
+                      if m:
+                          return m.group(1)
+              raise RuntimeError(f"version not found in [{section}]")
+
+          def extract_rb_version(text):
+              m = re.search(r'^\s*version\s+"([^"]+)"', text, re.M)
+              if not m:
+                  raise RuntimeError("Ruby version not found")
+              return m.group(1)
+
+          manifests = {
+              "Cargo.toml": extract_toml_version(read("Cargo.toml"), "workspace.package"),
+              "apps/desktop/package.json": json.loads(read("apps/desktop/package.json"))["version"],
+              "apps/desktop/src-tauri/Cargo.toml": extract_toml_version(
+                  read("apps/desktop/src-tauri/Cargo.toml"), "package"
+              ),
+              "apps/desktop/src-tauri/tauri.conf.json": json.loads(
+                  read("apps/desktop/src-tauri/tauri.conf.json")
+              )["version"],
+              "packaging/homebrew/bastion.rb": extract_rb_version(read("packaging/homebrew/bastion.rb")),
+              "packaging/homebrew/Casks/bastion.rb": extract_rb_version(
+                  read("packaging/homebrew/Casks/bastion.rb")
+              ),
+          }
+
+          mismatches = {k: v for k, v in manifests.items() if v != expected}
+          if mismatches:
+              print(
+                  f"Error: release tag {tag} (expected {expected}) does not match manifests: "
+                  f"{json.dumps(mismatches, indent=2)}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          zero_sha = "0" * 64
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
+          placeholder = re.compile(r"^PLACEHOLDER_[A-Z0-9_]+_SHA256$")
+
+          for rb, expected_count in (
+              ("packaging/homebrew/bastion.rb", 4),
+              ("packaging/homebrew/Casks/bastion.rb", 1),
+          ):
+              shas = re.findall(r'^\s*sha256\s+"([^"]+)"', read(rb), re.M)
+              if len(shas) != expected_count:
+                  print(
+                      f"Error: {rb} expected {expected_count} sha256 entries, found {len(shas)}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              for sha in shas:
+                  if sha == zero_sha:
+                      print(f"Error: all-zero sha256 placeholder rejected in {rb}", file=sys.stderr)
+                      sys.exit(1)
+                  if placeholder.match(sha):
+                      if require_prefilled:
+                          print(
+                              f"Error: placeholder sha256 '{sha}' in {rb} rejected because "
+                              "REQUIRE_PREFILLED_HOMEBREW_SHA256=1",
+                              file=sys.stderr,
+                          )
+                          sys.exit(1)
+                      continue
+                  if not hex64.match(sha):
+                      print(f"Error: invalid sha256 value '{sha}' in {rb}", file=sys.stderr)
+                      sys.exit(1)
+
+          print(f"Preflight verified all 6 manifests match {tag} ({expected}); Homebrew checksums will be finalized in publish-release.")
+          PY
+      - name: Validate packaging & E2E scripts
+        run: |
+          ruby -c packaging/homebrew/bastion.rb
+          ruby -c packaging/homebrew/Casks/bastion.rb
+          sh -n packaging/install.sh
+          sh -n e2e/run_e2e.sh
+          python3 -m py_compile e2e/lib/env.py
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy & workspace tests
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - name: Build desktop frontend
+        working-directory: apps/desktop
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
   create-release:
     name: Create GitHub Release
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +182,7 @@ jobs:
 
   build-cli:
     name: Build & Publish CLI (${{ matrix.target }})
-    needs: create-release
+    needs: [preflight, create-release]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -31,6 +191,9 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: bastion-x86_64-unknown-linux-gnu.tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: bastion-aarch64-unknown-linux-gnu.tar.gz
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -38,23 +201,35 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release -p bastion-cli --target ${{ matrix.target }}
+        run: cargo build --locked --release -p bastion-cli --target ${{ matrix.target }}
       - name: Package tarball & SHA256
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/bastion dist/bastion
           tar -czf ${{ matrix.asset }} -C dist bastion
-          shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
+          else
+            shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
+          fi
       - name: Upload CLI assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             ${{ matrix.asset }}
             ${{ matrix.asset }}.sha256
+      - name: Upload SHA256 artifact for Homebrew manifest update
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256-${{ matrix.target }}
+          path: ${{ matrix.asset }}.sha256
+          if-no-files-found: error
+          retention-days: 1
 
   build-desktop-macos:
     name: Build & Publish macOS CLI (arm64/x64) & Desktop App
-    needs: create-release
+    needs: [preflight, create-release]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,6 +241,22 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
+      - name: Cache compiled bastion-stream Swift sidecar
+        id: cache-bastion-stream
+        uses: actions/cache@v4
+        with:
+          path: apps/desktop/src-tauri/binaries/bastion-stream-*
+          key: ${{ runner.os }}-${{ runner.arch }}-bastion-stream-${{ hashFiles('agents/bastion-stream-macos/main.swift') }}
+      - name: Stage cached bastion-stream sidecar if present
+        if: steps.cache-bastion-stream.outputs.cache-hit == 'true'
+        run: |
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          CACHED="apps/desktop/src-tauri/binaries/bastion-stream-${HOST_TRIPLE}"
+          if [ -x "$CACHED" ]; then
+            cp "$CACHED" "${RUNNER_TEMP}/bastion-stream-${HOST_TRIPLE}"
+            chmod 755 "${RUNNER_TEMP}/bastion-stream-${HOST_TRIPLE}"
+            echo "BASTION_STREAM_BIN=${RUNNER_TEMP}/bastion-stream-${HOST_TRIPLE}" >> "$GITHUB_ENV"
+          fi
       - uses: pnpm/action-setup@v4
         with:
           version: 12
@@ -74,13 +265,99 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - name: Configure signing & Apple notarization
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY_SECRET: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          REQUIRE_MACOS_NOTARIZATION: ${{ vars.REQUIRE_MACOS_NOTARIZATION }}
+        run: |
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]; then
+            echo "Error: TAURI_SIGNING_PRIVATE_KEY is missing; refusing to publish unsigned updater release" >&2
+            exit 1
+          fi
+
+          PRESENT=0
+          MISSING=""
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [ -n "${!var:-}" ]; then
+              PRESENT=$((PRESENT + 1))
+            else
+              MISSING="${MISSING} ${var}"
+            fi
+          done
+
+          if [ "$PRESENT" -eq 5 ]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/bastion-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -base64 24)"
+            echo "::add-mask::${KEYCHAIN_PASS}"
+            CERT_P12="${RUNNER_TEMP}/bastion-dev-id.p12"
+            printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "$CERT_P12"
+            chmod 600 "$CERT_P12"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_P12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            KEYCHAINS=("$KEYCHAIN_PATH")
+            while IFS= read -r kc; do
+              kc="${kc#"${kc%%[![:space:]]*}"}"
+              kc="${kc#\"}"
+              kc="${kc%\"}"
+              [ -n "$kc" ] && KEYCHAINS+=("$kc")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "${KEYCHAINS[@]}"
+
+            IDENTITY="${APPLE_SIGNING_IDENTITY_SECRET}"
+            if [ -z "$IDENTITY" ]; then
+              IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+            fi
+            if [ -z "$IDENTITY" ]; then
+              echo "Error: could not resolve Developer ID Application signing identity from APPLE_CERTIFICATE" >&2
+              exit 1
+            fi
+
+            SIGNING_CFG="${RUNNER_TEMP}/tauri.signing.conf.json"
+            python3 - "$IDENTITY" "$SIGNING_CFG" <<'PY'
+          import json, sys
+          identity, out = sys.argv[1], sys.argv[2]
+          cfg = {
+              "bundle": {
+                  "macOS": {
+                      "signingIdentity": identity,
+                      "hardenedRuntime": True,
+                  }
+              }
+          }
+          with open(out, "w", encoding="utf-8") as fh:
+              json.dump(cfg, fh, indent=2)
+              fh.write("\n")
+          PY
+
+            echo "APPLE_SIGNING_IDENTITY=${IDENTITY}" >> "$GITHUB_ENV"
+            echo "TAURI_SIGNING_CONFIG=${SIGNING_CFG}" >> "$GITHUB_ENV"
+            echo "MACOS_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+            echo "MACOS_NOTARIZATION_ENABLED=1" >> "$GITHUB_ENV"
+            echo "Configured Apple Developer ID signing (${IDENTITY}) + Hardened Runtime + notarization"
+          elif [ "$PRESENT" -gt 0 ] || [ "${REQUIRE_MACOS_NOTARIZATION}" = "1" ]; then
+            echo "Error: incomplete Apple signing/notarization configuration; missing secrets:${MISSING}" >&2
+            exit 1
+          else
+            echo "::warning::Apple Developer ID signing & notarization secrets are not configured; falling back to ad-hoc signing ('-'). Set REQUIRE_MACOS_NOTARIZATION=1 once Apple secrets are added."
+            echo "MACOS_NOTARIZATION_ENABLED=0" >> "$GITHUB_ENV"
+          fi
       - name: Install frontend dependencies
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile
       - name: Build macOS arm64 & x86_64 bastion-cli binaries
         run: |
-          cargo build --release -p bastion-cli --target aarch64-apple-darwin
-          cargo build --release -p bastion-cli --target x86_64-apple-darwin
+          cargo build --locked --release -p bastion-cli --target aarch64-apple-darwin
+          cargo build --locked --release -p bastion-cli --target x86_64-apple-darwin
           test -x target/aarch64-apple-darwin/release/bastion
           test -x target/x86_64-apple-darwin/release/bastion
           mkdir -p dist-arm64 dist-x64
@@ -96,10 +373,25 @@ jobs:
           BASTION_CLI_BIN: ${{ github.workspace }}/target/aarch64-apple-darwin/release/bastion
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm tauri build --bundles app
-      - name: Package macOS .dmg, signed .app.tar.gz & updater latest.json
+          APPLE_ID_SECRET: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD_SECRET: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID_SECRET: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ "${MACOS_NOTARIZATION_ENABLED}" = "1" ]; then
+            APPLE_ID="${APPLE_ID_SECRET}" \
+            APPLE_PASSWORD="${APPLE_APP_SPECIFIC_PASSWORD_SECRET}" \
+            APPLE_TEAM_ID="${APPLE_TEAM_ID_SECRET}" \
+              pnpm tauri build --bundles app --config "${TAURI_SIGNING_CONFIG}"
+          else
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_SIGNING_IDENTITY
+            pnpm tauri build --bundles app
+          fi
+      - name: Package macOS .dmg, notarize/staple, verify .sig & generate latest.json
         env:
           REPO_SLUG: ${{ github.repository }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
@@ -112,29 +404,66 @@ jobs:
           codesign -dv "$APP" 2>&1 | grep -q "Identifier=dev.bastionapp.desktop"
           /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" "$APP/Contents/Info.plist" >/dev/null
           "$APP/Contents/MacOS/bastion" --version
+
+          if [ "${MACOS_NOTARIZATION_ENABLED}" = "1" ]; then
+            codesign -dvv "$APP" 2>&1 | grep -Eq 'flags=.*runtime'
+            codesign -dvv "$APP" 2>&1 | grep -q "Developer ID Application"
+            if ! xcrun stapler validate "$APP" >/dev/null 2>&1; then
+              APP_ZIP="${RUNNER_TEMP}/Bastion-${TAG}-notarize.zip"
+              ditto -c -k --keepParent "$APP" "$APP_ZIP"
+              xcrun notarytool submit "$APP_ZIP" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait
+              xcrun stapler staple "$APP"
+              xcrun stapler validate "$APP"
+              rm -f "$APP_ZIP"
+            fi
+          fi
+
           DMG="Bastion-${TAG}-macos-arm64.dmg"
           TAR="Bastion-${TAG}-macos-arm64.app.tar.gz"
           mkdir -p dmg-stage
           cp -R "$APP" dmg-stage/Bastion.app
           ln -s /Applications dmg-stage/Applications
           hdiutil create -volname "Bastion ${TAG}" -srcfolder dmg-stage -ov -format UDZO "$DMG"
-          if [ -f "${MACOS_DIR}/Bastion.app.tar.gz" ] && [ -f "${MACOS_DIR}/Bastion.app.tar.gz.sig" ]; then
-            # Preserve exact Tauri-signed tarball so Minisign verification succeeds byte-for-byte
-            cp "${MACOS_DIR}/Bastion.app.tar.gz" "$TAR"
-            cp "${MACOS_DIR}/Bastion.app.tar.gz.sig" "${TAR}.sig"
-            PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-            SIG="$(cat "${TAR}.sig")"
-            URL="https://github.com/${REPO_SLUG}/releases/download/${TAG}/${TAR}"
-            python3 - "$VER" "$PUB_DATE" "$SIG" "$URL" <<'PY'
+
+          if [ "${MACOS_NOTARIZATION_ENABLED}" = "1" ]; then
+            codesign --force --sign "${APPLE_SIGNING_IDENTITY}" --timestamp "$DMG"
+            xcrun notarytool submit "$DMG" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+            xcrun stapler staple "$DMG"
+            xcrun stapler validate "$DMG"
+          fi
+
+          if [ ! -s "${MACOS_DIR}/Bastion.app.tar.gz" ] || [ ! -s "${MACOS_DIR}/Bastion.app.tar.gz.sig" ]; then
+            echo "Error: Tauri updater bundle (${MACOS_DIR}/Bastion.app.tar.gz and .sig) missing or empty" >&2
+            exit 1
+          fi
+
+          # Preserve exact Tauri-signed tarball so Minisign verification succeeds byte-for-byte
+          cp "${MACOS_DIR}/Bastion.app.tar.gz" "$TAR"
+          cp "${MACOS_DIR}/Bastion.app.tar.gz.sig" "${TAR}.sig"
+          PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          SIG="$(cat "${TAR}.sig")"
+          URL="https://github.com/${REPO_SLUG}/releases/download/${TAG}/${TAR}"
+          python3 - "$VER" "$PUB_DATE" "$SIG" "$URL" <<'PY'
           import json, sys
           ver, pub_date, sig, url = sys.argv[1:5]
+          sig = sig.strip()
+          if not sig:
+              raise SystemExit("Error: empty Minisign signature in .app.tar.gz.sig")
           manifest = {
               "version": ver,
               "notes": f"Bastion v{ver}",
               "pub_date": pub_date,
               "platforms": {
                   "darwin-aarch64": {
-                      "signature": sig.strip(),
+                      "signature": sig,
                       "url": url,
                   }
               },
@@ -142,15 +471,27 @@ jobs:
           with open("latest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, ensure_ascii=False, indent=2)
               f.write("\n")
+          # Validate generated manifest immediately
+          parsed = json.load(open("latest.json", encoding="utf-8"))
+          assert parsed["version"] == ver
+          assert parsed["platforms"]["darwin-aarch64"]["signature"] == sig
+          assert parsed["platforms"]["darwin-aarch64"]["url"] == url
           PY
-          else
-            tar -czf "$TAR" -C "$MACOS_DIR" Bastion.app
-          fi
+
+          test -s latest.json
           shasum -a 256 "$DMG" > "${DMG}.sha256"
           shasum -a 256 "$TAR" > "${TAR}.sha256"
+      - name: Clean up temporary macOS signing keychain
+        if: always()
+        run: |
+          if [ -n "${MACOS_KEYCHAIN_PATH:-}" ] && [ -f "${MACOS_KEYCHAIN_PATH}" ]; then
+            security delete-keychain "${MACOS_KEYCHAIN_PATH}" || true
+          fi
+          rm -f "${RUNNER_TEMP}/bastion-dev-id.p12" "${RUNNER_TEMP}/tauri.signing.conf.json"
       - name: Upload macOS CLI & Desktop assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             bastion-aarch64-apple-darwin.tar.gz
             bastion-aarch64-apple-darwin.tar.gz.sha256
@@ -162,12 +503,145 @@ jobs:
             Bastion-${{ github.ref_name }}-macos-arm64.app.tar.gz.sha256
             Bastion-${{ github.ref_name }}-macos-arm64.app.tar.gz.sig
             latest.json
+      - name: Upload macOS SHA256 artifacts for Homebrew manifest update
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256-macos
+          path: |
+            bastion-aarch64-apple-darwin.tar.gz.sha256
+            bastion-x86_64-apple-darwin.tar.gz.sha256
+            Bastion-${{ github.ref_name }}-macos-arm64.dmg.sha256
+          if-no-files-found: error
+          retention-days: 1
 
   publish-release:
-    name: Publish GitHub Release
-    needs: [build-cli, build-desktop-macos]
+    name: Finalize Homebrew SHA256s & Publish GitHub Release
+    needs: [preflight, build-cli, build-desktop-macos]
     runs-on: ubuntu-latest
     steps:
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN || github.token }}
+      - name: Download all release SHA256 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sha256-*
+          path: release-sha256
+          merge-multiple: true
+      - name: Compute Homebrew SHA256 summary & render updated manifests
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          python3 - "$TAG" "$VER" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          tag, ver = sys.argv[1], sys.argv[2]
+          sha_dir = pathlib.Path("release-sha256")
+          assets = {
+              "darwin_arm64": "bastion-aarch64-apple-darwin.tar.gz",
+              "darwin_x86_64": "bastion-x86_64-apple-darwin.tar.gz",
+              "linux_arm64": "bastion-aarch64-unknown-linux-gnu.tar.gz",
+              "linux_x86_64": "bastion-x86_64-unknown-linux-gnu.tar.gz",
+              "macos_arm64_dmg": f"Bastion-{tag}-macos-arm64.dmg",
+          }
+
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
+          zero_sha = "0" * 64
+          digests = {}
+          for key, asset in assets.items():
+              sha_file = sha_dir / f"{asset}.sha256"
+              if not sha_file.is_file():
+                  raise SystemExit(f"Missing required SHA256 artifact: {sha_file}")
+              digest = sha_file.read_text(encoding="utf-8").strip().split()[0].lower()
+              if not hex64.match(digest) or digest == zero_sha:
+                  raise SystemExit(f"Invalid SHA256 digest in {sha_file}: {digest!r}")
+              digests[key] = digest
+
+          lines = [
+              f"# Bastion {tag} Homebrew SHA256 Checksums",
+              f"version={ver}",
+              f"tag={tag}",
+              "",
+          ]
+          for key, asset in assets.items():
+              lines.append(f"{digests[key]}  {asset}")
+          pathlib.Path("homebrew-sha256.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          formula_path = pathlib.Path("packaging/homebrew/bastion.rb")
+          formula_text = formula_path.read_text(encoding="utf-8")
+          for key in ("darwin_arm64", "darwin_x86_64", "linux_arm64", "linux_x86_64"):
+              asset = re.escape(assets[key])
+              formula_text, count = re.subn(
+                  rf'(url\s+"[^\n]*/{asset}"\n\s*sha256\s+")([^"]+)(")',
+                  rf'\g<1>{digests[key]}\g<3>',
+                  formula_text,
+                  count=1,
+              )
+              if count != 1:
+                  raise SystemExit(f"Failed to substitute sha256 for {assets[key]} in {formula_path}")
+
+          cask_path = pathlib.Path("packaging/homebrew/Casks/bastion.rb")
+          cask_text = cask_path.read_text(encoding="utf-8")
+          cask_text, count = re.subn(
+              r'(^\s*sha256\s+")([^"]+)(")',
+              rf'\g<1>{digests["macos_arm64_dmg"]}\g<3>',
+              cask_text,
+              count=1,
+              flags=re.M,
+          )
+          if count != 1:
+              raise SystemExit(f"Failed to substitute sha256 in {cask_path}")
+
+          for label, content in (("formula", formula_text), ("cask", cask_text)):
+              if "PLACEHOLDER_" in content or zero_sha in content:
+                  raise SystemExit(f"Unreplaced placeholder remains in rendered {label}")
+
+          formula_path.write_text(formula_text, encoding="utf-8")
+          cask_path.write_text(cask_text, encoding="utf-8")
+          pathlib.Path("homebrew-bastion.rb").write_text(formula_text, encoding="utf-8")
+          pathlib.Path("homebrew-cask-bastion.rb").write_text(cask_text, encoding="utf-8")
+          PY
+
+          ruby -c packaging/homebrew/bastion.rb
+          ruby -c packaging/homebrew/Casks/bastion.rb
+
+          {
+            echo "### Homebrew SHA256 Checksums (${TAG})"
+            echo ""
+            echo '```text'
+            cat homebrew-sha256.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Open PR with updated Homebrew SHA256 manifests (opt-in)
+        if: vars.AUTO_UPDATE_HOMEBREW_PR == '1'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          BRANCH="chore/homebrew-${TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- packaging/homebrew/bastion.rb packaging/homebrew/Casks/bastion.rb; then
+            echo "Homebrew manifests already match built SHA256 checksums."
+            exit 0
+          fi
+          git checkout -b "$BRANCH"
+          git add packaging/homebrew/bastion.rb packaging/homebrew/Casks/bastion.rb
+          git commit -m "chore(homebrew): update SHA256 checksums for ${TAG}"
+          git push -u origin "$BRANCH" --force
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore(homebrew): update SHA256 checksums for ${TAG}" \
+            --body "Automated SHA256 update from release ${TAG}. Checksums match \`homebrew-sha256.txt\`." || true
+      - name: Attach Homebrew manifests & publish GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
           draft: false
+          fail_on_unmatched_files: true
+          files: |
+            homebrew-sha256.txt
+            homebrew-bastion.rb
+            homebrew-cask-bastion.rb

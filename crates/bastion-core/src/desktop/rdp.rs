@@ -654,13 +654,14 @@ pub async fn connect_and_spawn(
     hooks.emit("authenticating", None);
     let server_name = ServerName::new(req.hostname.trim());
     // `ironrdp_async::connect_finalize` takes an optional `&mut dyn AsyncNetworkClient`
-    // whose boxed future is `!Send`, even when `None`. Run it on a single-threaded `LocalSet`
-    // inside `spawn_blocking` while preserving cancellation when the caller task is aborted.
+    // whose boxed future is `!Send`, even when `None`. Run it via `Handle::block_on`
+    // directly inside `spawn_blocking` (NO `LocalSet`, which disallows `block_in_place`
+    // and causes `sspi` CredSSP/NLA authentication to panic on Tokio) while preserving
+    // cancellation when the caller task is aborted.
     let rt_handle = tokio::runtime::Handle::current();
     let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let finalize_res = tokio::task::spawn_blocking(move || {
-        let local = tokio::task::LocalSet::new();
-        rt_handle.block_on(local.run_until(async move {
+        rt_handle.block_on(async move {
             let mut tls_framed = tls_framed;
             let res = tokio::select! {
                 _ = cancel_rx => Err(BastionError::Desktop("已取消连接".into())),
@@ -682,7 +683,7 @@ pub async fn connect_and_spawn(
                 }
             };
             (tls_framed, res)
-        }))
+        })
     })
     .await
     .map_err(|e| BastionError::Desktop(format!("RDP 认证线程异常: {e}")))?;
@@ -1381,5 +1382,58 @@ mod tests {
         paste.clear();
         assert!(!paste.is_armed());
         assert!(!paste.on_timeout(t1 + Duration::from_secs(5)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finalize_blocking_bridge_allows_non_send_future_and_block_in_place() {
+        // Regression test for RDP CredSSP/NLA panic: on macOS `sspi::dns` detects
+        // `RuntimeFlavor::MultiThread` and executes
+        // `tokio::task::block_in_place(|| handle.block_on(fut))` inside `!Send`
+        // `connect_finalize`. Wrapping `Handle::block_on` in a `LocalSet` flips
+        // `allow_block_in_place` to `false` and panics; calling `Handle::block_on`
+        // directly inside `spawn_blocking` supports both `!Send` futures and nested
+        // `block_in_place(|| handle.block_on(...))`.
+        let rt_handle = tokio::runtime::Handle::current();
+        let val = tokio::task::spawn_blocking(move || {
+            rt_handle.block_on(async move {
+                let non_send = std::rc::Rc::new(42usize);
+                tokio::task::yield_now().await;
+                let inner_handle = tokio::runtime::Handle::current();
+                let base = *non_send;
+                let computed = tokio::task::block_in_place(move || {
+                    inner_handle.block_on(async move {
+                        tokio::task::yield_now().await;
+                        base + 1
+                    })
+                });
+                tokio::task::yield_now().await;
+                computed
+            })
+        })
+        .await
+        .expect("spawn_blocking + Handle::block_on must allow sspi block_in_place");
+        assert_eq!(val, 43);
+    }
+
+    #[tokio::test]
+    async fn finalize_blocking_bridge_also_works_from_current_thread_runtime() {
+        let rt_handle = tokio::runtime::Handle::current();
+        let val = tokio::task::spawn_blocking(move || {
+            rt_handle.block_on(async move {
+                let non_send = std::rc::Rc::new(7usize);
+                tokio::task::yield_now().await;
+                let inner_handle = tokio::runtime::Handle::current();
+                let base = *non_send;
+                tokio::task::block_in_place(move || {
+                    inner_handle.block_on(async move {
+                        tokio::task::yield_now().await;
+                        base * 6
+                    })
+                })
+            })
+        })
+        .await
+        .expect("spawn_blocking + Handle::block_on must not panic from current_thread runtime");
+        assert_eq!(val, 42);
     }
 }

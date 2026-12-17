@@ -3,7 +3,7 @@ cask "bastion" do
   # SHA256 checksum is computed from the built DMG and rendered by
   # `.github/workflows/release.yml` (published as `homebrew-sha256.txt` and
   # ready-to-apply manifests on each GitHub Release).
-  sha256 "PLACEHOLDER_MACOS_ARM64_DMG_SHA256"
+  sha256 "d1b599913fd725cf527b1eba53cbfd6bef84829ddbc2cf63aaba395f79fdfaf4"
 
   url "https://github.com/JWJW000/cage/releases/download/v#{version}/Bastion-v#{version}-macos-arm64.dmg"
   name "Bastion"

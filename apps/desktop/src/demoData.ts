@@ -409,7 +409,7 @@ export class DemoBackend {
 
   checkForUpdates(): UpdateCheckResult {
     return {
-      current_version: "0.16.0",
+      current_version: "0.16.1",
       available: true,
       version: "0.2.0",
       date: new Date().toISOString(),

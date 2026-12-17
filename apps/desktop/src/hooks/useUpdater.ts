@@ -12,7 +12,7 @@ import {
 } from "../types";
 
 export function useUpdater(autoCheckUpdates?: boolean) {
-  const [appVersion, setAppVersion] = useState("0.16.0");
+  const [appVersion, setAppVersion] = useState("0.16.1");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);

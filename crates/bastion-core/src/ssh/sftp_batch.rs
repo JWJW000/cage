@@ -624,8 +624,8 @@ where
     let total_bytes = plan.total_bytes;
     let mut last_emit: Option<Instant> = None;
 
-    while let Some(next_chunk) = {
-        if let Some(ref mut crx) = cancel {
+    loop {
+        let maybe_chunk = if let Some(ref mut crx) = cancel {
             tokio::select! {
                 biased;
                 changed = crx.changed() => {
@@ -640,8 +640,10 @@ where
             }
         } else {
             chunk_rx.recv().await
-        }
-    } {
+        };
+        let Some(next_chunk) = maybe_chunk else {
+            break;
+        };
         let bytes = match next_chunk {
             Ok(b) => b,
             Err(err) => {
@@ -1107,8 +1109,8 @@ where
             }
         }
 
-        while let Some(res) = {
-            if let Some(ref mut crx) = cancel {
+        loop {
+            let next_res = if let Some(ref mut crx) = cancel {
                 tokio::select! {
                     biased;
                     changed = crx.changed() => {
@@ -1122,8 +1124,10 @@ where
                 }
             } else {
                 join_set.join_next().await
-            }
-        } {
+            };
+            let Some(res) = next_res else {
+                break;
+            };
             res.map_err(|e| BastionError::Sftp(format!("上传任务异常: {e}")))??;
             files_transferred += 1;
             if last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_THROTTLE) {
@@ -2296,8 +2300,8 @@ where
         }
     }
 
-    while let Some(res) = {
-        if let Some(ref mut crx) = cancel {
+    loop {
+        let next_res = if let Some(ref mut crx) = cancel {
             tokio::select! {
                 biased;
                 changed = crx.changed() => {
@@ -2311,8 +2315,10 @@ where
             }
         } else {
             join_set.join_next().await
-        }
-    } {
+        };
+        let Some(res) = next_res else {
+            break;
+        };
         res.map_err(|e| BastionError::Sftp(format!("下载任务异常: {e}")))??;
         files_transferred += 1;
         if last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_THROTTLE) {

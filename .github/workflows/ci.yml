@@ -119,7 +119,7 @@ jobs:
   desktop-tauri:
     name: macOS Workspace, Tauri Clippy, Tests & Packaging Lint
     needs: [desktop-frontend]
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

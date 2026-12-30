@@ -786,7 +786,7 @@ export async function subscribeMenuEvents(handlers: {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauriRuntime()) return "0.16.1";
+  if (!isTauriRuntime()) return "0.17.0";
   return invoke<string>("get_app_version");
 }
 

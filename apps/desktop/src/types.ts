@@ -236,15 +236,32 @@ export interface SftpDirListing {
   truncated?: boolean;
   has_more?: boolean;
   search_query?: string | null;
+  cursor_id?: string | null;
 }
 
 export interface SftpTransferProgress {
+  session_id?: string | null;
   transfer_id: string;
   direction: "upload" | "download" | string;
   file_name: string;
   transferred_bytes: number;
   total_bytes: number;
   done: boolean;
+}
+
+export type SftpBatchDirection = "upload" | "download";
+
+export interface SftpBatchItem {
+  local_path: string;
+  remote_path: string;
+}
+
+export interface SftpBatchResult {
+  files_transferred: number;
+  dirs_created: number;
+  bytes_transferred: number;
+  used_posix_tar: boolean;
+  entries: SftpEntry[];
 }
 
 export interface ServerTelemetry {

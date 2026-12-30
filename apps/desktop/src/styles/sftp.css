@@ -195,11 +195,6 @@
   display: flex;
   align-items: center;
   gap: 1px;
-  opacity: 0;
-  transition: opacity 90ms ease;
-}
-
-.sftp-row:hover .sftp-row-actions {
   opacity: 1;
 }
 

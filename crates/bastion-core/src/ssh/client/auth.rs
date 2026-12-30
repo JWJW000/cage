@@ -401,7 +401,7 @@ pub(super) async fn authenticate_handle(
                 &req.username,
                 &key_path,
                 req.passphrase.clone(),
-                false,
+                true,
                 &mut tried_pubkeys,
                 &mut explicit_pub_fps,
                 &mut rsa_hash_cache,

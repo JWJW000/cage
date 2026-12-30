@@ -30,6 +30,7 @@ pub(crate) type RemoteForwardMap = Arc<RwLock<HashMap<(String, u16), RemoteForwa
 
 pub(super) struct HostKeyDecisionSlot {
     pub(super) error: Option<BastionError>,
+    pub(super) verified_fingerprint: Option<String>,
 }
 
 pub struct BastionClientHandler {
@@ -140,7 +141,12 @@ impl client::Handler for BastionClientHandler {
         };
 
         match check {
-            HostKeyCheckResult::Verified { .. } => Ok(true),
+            HostKeyCheckResult::Verified { fingerprint, .. } => {
+                if let Ok(mut slot) = self.host_key_error.lock() {
+                    slot.verified_fingerprint = Some(fingerprint);
+                }
+                Ok(true)
+            }
             HostKeyCheckResult::Mismatch {
                 key_type,
                 expected_fingerprint,
@@ -194,6 +200,9 @@ impl client::Handler for BastionClientHandler {
                     }
 
                     if self.policy == HostKeyPolicy::AcceptOnce {
+                        if let Ok(mut slot) = self.host_key_error.lock() {
+                            slot.verified_fingerprint = Some(fingerprint);
+                        }
                         return Ok(true);
                     }
 
@@ -215,7 +224,12 @@ impl client::Handler for BastionClientHandler {
                             });
 
                     match save_res {
-                        Ok(()) => Ok(true),
+                        Ok(()) => {
+                            if let Ok(mut slot) = self.host_key_error.lock() {
+                                slot.verified_fingerprint = Some(fingerprint);
+                            }
+                            Ok(true)
+                        }
                         Err(err) => {
                             if let Ok(mut slot) = self.host_key_error.lock() {
                                 slot.error = Some(err);

@@ -3,6 +3,8 @@ use super::handler::{
     resolve_hop_host_key_policy, BastionClientHandler, HostKeyDecisionSlot, RemoteForwardMap,
 };
 use super::jump::{connect_tcp_fast, lazy_keychain_resolver, resolve_jump_spec};
+use crate::ssh::sftp::StoredDirCursor;
+use crate::ssh::sftp_wire::SftpWireSession;
 use crate::ssh::{
     ConnectHooks, ConnectRequest, HostKeyPolicy, TerminalExitEvent, TerminalOutputChunk,
 };
@@ -12,11 +14,13 @@ use russh::client::{self, Config, Handle};
 use russh::{ChannelMsg, Disconnect};
 use russh_sftp::client::rawsession::Limits;
 use russh_sftp::client::{Config as SftpConfig, RawSftpSession};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::task::JoinSet;
 
 const POST_EOF_GRACE: Duration = Duration::from_millis(500);
 const POST_EOF_EXIT_GRACE: Duration = Duration::from_millis(50);
@@ -25,6 +29,39 @@ const SHELL_OUTPUT_COALESCE_WINDOW: Duration = Duration::from_millis(4);
 const SHELL_OUTPUT_COALESCE_MAX: usize = 32 * 1024;
 const SFTP_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const SFTP_REQUEST_TIMEOUT_SECS: u64 = 20;
+const TCP_READ_BUF_BYTES: usize = 64 * 1024;
+const SSH_CHANNEL_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+const SSH_MAX_PACKET_BYTES: u32 = 65_535;
+const SSH_CHANNEL_BUFFER_SLOTS: usize = 512;
+const BULK_SESSION_IDLE_TTL: Duration = Duration::from_secs(30);
+const BULK_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const MAX_BULK_SFTP_CHANNELS: usize = 4;
+
+/// Prioritize hardware-accelerated AES-GCM ahead of software ChaCha20-Poly1305 while preserving
+/// full CTR fallback compatibility.
+const PREFERRED_CIPHERS: &[russh::cipher::Name] = &[
+    russh::cipher::AES_128_GCM,
+    russh::cipher::AES_256_GCM,
+    russh::cipher::CHACHA20_POLY1305,
+    russh::cipher::AES_256_CTR,
+    russh::cipher::AES_192_CTR,
+    russh::cipher::AES_128_CTR,
+];
+
+fn build_ssh_client_config(keepalive_secs: u64) -> Arc<Config> {
+    let mut preferred = russh::Preferred::DEFAULT;
+    preferred.cipher = Cow::Borrowed(PREFERRED_CIPHERS);
+    Arc::new(Config {
+        window_size: SSH_CHANNEL_WINDOW_BYTES,
+        maximum_packet_size: SSH_MAX_PACKET_BYTES,
+        channel_buffer_size: SSH_CHANNEL_BUFFER_SLOTS,
+        keepalive_interval: Some(Duration::from_secs(keepalive_secs)),
+        keepalive_max: 4,
+        nodelay: true,
+        preferred,
+        ..Default::default()
+    })
+}
 
 const STANDARD_PTY_MODES: &[(russh::Pty, u32)] = &[
     (russh::Pty::VINTR, 0x03),
@@ -122,17 +159,253 @@ impl SftpClient {
     }
 }
 
+pub(crate) struct WireSftpState {
+    handle: Arc<Handle<BastionClientHandler>>,
+    cache: StdMutex<Option<Arc<SftpWireSession>>>,
+    open_lock: Mutex<()>,
+    generation: AtomicU64,
+}
+
+impl WireSftpState {
+    fn new(handle: Arc<Handle<BastionClientHandler>>) -> Self {
+        Self {
+            handle,
+            cache: StdMutex::new(None),
+            open_lock: Mutex::new(()),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) async fn get_or_open(&self) -> Result<Arc<SftpWireSession>> {
+        if let Some(existing) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|s| !s.is_closed())
+            .cloned()
+        {
+            return Ok(existing);
+        }
+
+        let _guard = tokio::time::timeout(SFTP_OPEN_TIMEOUT, self.open_lock.lock())
+            .await
+            .map_err(|_| BastionError::Sftp("等待 SFTP 通道初始化超时".into()))?;
+
+        if let Some(existing) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|s| !s.is_closed())
+            .cloned()
+        {
+            return Ok(existing);
+        }
+
+        let start_gen = self.generation.load(Ordering::Acquire);
+        let wire = SftpWireSession::open_on_handle(&self.handle, SFTP_OPEN_TIMEOUT).await?;
+
+        let mut slot = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation.load(Ordering::Acquire) != start_gen {
+            wire.close_session();
+            return Err(BastionError::Sftp("SFTP 会话在初始化期间已重置".into()));
+        }
+        *slot = Some(Arc::clone(&wire));
+        Ok(wire)
+    }
+
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let old = self.cache.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(w) = old {
+            w.close_session();
+        }
+    }
+}
+
+pub(crate) struct BulkSessionPool {
+    req: ConnectRequest,
+    hooks: ConnectHooks,
+    secondary: StdMutex<Option<Arc<ConnectedSshSession>>>,
+    open_lock: Mutex<()>,
+    active_leases: AtomicUsize,
+    idle_epoch: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl BulkSessionPool {
+    fn new(mut req: ConnectRequest, hooks: &ConnectHooks, verified_fp: Option<String>) -> Self {
+        req.startup_command = None;
+        // Enforce strict TOFU / pinned fingerprint on lazy secondary sessions.
+        match req.host_key_policy {
+            HostKeyPolicy::TrustAndSave => {
+                // Primary connection already persisted the verified host key to `known_hosts`.
+                req.host_key_policy = HostKeyPolicy::Strict;
+                req.expected_host_key_fingerprint = None;
+                req.expected_host_key_host = None;
+                req.expected_host_key_port = None;
+            }
+            HostKeyPolicy::AcceptOnce => {
+                if let Some(fp) = verified_fp {
+                    req.expected_host_key_fingerprint = Some(fp);
+                    req.expected_host_key_host = None;
+                    req.expected_host_key_port = None;
+                }
+            }
+            HostKeyPolicy::Strict => {}
+        }
+        let silent_hooks = ConnectHooks {
+            on_phase: None,
+            resolve_password: hooks.resolve_password.clone(),
+        };
+        Self {
+            req,
+            hooks: silent_hooks,
+            secondary: StdMutex::new(None),
+            open_lock: Mutex::new(()),
+            active_leases: AtomicUsize::new(0),
+            idle_epoch: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    async fn get_or_connect_secondary(&self) -> Option<Arc<ConnectedSshSession>> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(existing) = self
+            .secondary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|s| !s.handle.is_closed())
+            .cloned()
+        {
+            return Some(existing);
+        }
+
+        let _guard = tokio::time::timeout(BULK_CONNECT_TIMEOUT, self.open_lock.lock())
+            .await
+            .ok()?;
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(existing) = self
+            .secondary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|s| !s.handle.is_closed())
+            .cloned()
+        {
+            return Some(existing);
+        }
+
+        let mut visited = HashSet::new();
+        let connected = tokio::time::timeout(
+            BULK_CONNECT_TIMEOUT,
+            ConnectedSshSession::connect_inner(&self.req, 0, &mut visited, &self.hooks, false),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let arc = Arc::new(connected);
+
+        let mut slot = self.secondary.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            let orphan = Arc::clone(&arc);
+            tokio::spawn(async move {
+                let _ = orphan.disconnect_hops().await;
+            });
+            return None;
+        }
+        *slot = Some(Arc::clone(&arc));
+        Some(arc)
+    }
+
+    async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.idle_epoch.fetch_add(1, Ordering::AcqRel);
+        let old = self
+            .secondary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(sec) = old {
+            let _ = sec.disconnect_hops().await;
+        }
+    }
+}
+
+pub(crate) struct BulkSessionLease<'a> {
+    primary: &'a ConnectedSshSession,
+    secondary: Option<Arc<ConnectedSshSession>>,
+    pool: Option<Arc<BulkSessionPool>>,
+}
+
+impl<'a> BulkSessionLease<'a> {
+    pub(crate) fn session(&self) -> &ConnectedSshSession {
+        match self.secondary.as_deref() {
+            Some(sec) => sec,
+            None => self.primary,
+        }
+    }
+
+    pub(crate) fn is_isolated(&self) -> bool {
+        self.secondary.is_some()
+    }
+}
+
+impl Drop for BulkSessionLease<'_> {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool.take() else {
+            return;
+        };
+        if pool.active_leases.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let epoch = pool.idle_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            tokio::spawn(async move {
+                tokio::time::sleep(BULK_SESSION_IDLE_TTL).await;
+                if pool.active_leases.load(Ordering::Acquire) != 0
+                    || pool.idle_epoch.load(Ordering::Acquire) != epoch
+                {
+                    return;
+                }
+                let to_close = {
+                    let mut slot = pool.secondary.lock().unwrap_or_else(|e| e.into_inner());
+                    if pool.active_leases.load(Ordering::Acquire) == 0
+                        && pool.idle_epoch.load(Ordering::Acquire) == epoch
+                    {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(sec) = to_close {
+                    let _ = sec.disconnect_hops().await;
+                }
+            });
+        }
+    }
+}
+
 pub struct ConnectedSshSession {
     pub handle: Arc<Handle<BastionClientHandler>>,
     pub(crate) remote_forwards: RemoteForwardMap,
     forward_agent: bool,
     _jump_guard: Option<Box<ConnectedSshSession>>,
-    /// Single cached `RawSftpSession` channel shared by all SFTP operations on this SSH session.
-    /// Locked ONLY for fast pointer reads/writes (never held across network I/O).
+    /// Zero-copy native `SftpWireSession` control channel shared by interactive SFTP ops.
+    wire_sftp: Arc<WireSftpState>,
+    /// Additional multiplexed `SftpWireSession` channels used for bulk striping / batching.
+    extra_wire_channels: Mutex<Vec<Arc<SftpWireSession>>>,
+    /// Lazy 30s-TTL secondary bulk `ConnectedSshSession` isolating bulk TCP/SSH queues from PTY/control.
+    bulk_pool: Option<Arc<BulkSessionPool>>,
+    /// Legacy `RawSftpSession` cache preserved for `get_or_open_sftp()` / `get_or_open_raw_sftp()` callers.
     raw_sftp_cache: StdMutex<Option<Arc<RawSftpSession>>>,
-    /// Serializes cold SFTP channel opens without blocking `invalidate_sftp()` or `disconnect()`.
     sftp_open_lock: Mutex<()>,
     sftp_generation: AtomicU64,
+    pub(crate) remote_home_dir: OnceLock<String>,
+    pub(crate) dir_cursors: StdMutex<HashMap<String, StoredDirCursor>>,
     pub(crate) prev_cpu_sample: StdMutex<Option<(u64, u64)>>,
     pub(crate) is_windows_remote: AtomicBool,
     remote_shell_kind: AtomicU8,
@@ -168,6 +441,15 @@ impl ConnectedSshSession {
         }
     }
 
+    /// Warms the primary control SFTP channel in the background so the first SFTP drawer open
+    /// or inline edit incurs 0 cold-channel setup RTTs.
+    pub fn spawn_prewarm_sftp(&self) {
+        let state = Arc::clone(&self.wire_sftp);
+        tokio::spawn(async move {
+            let _ = state.get_or_open().await;
+        });
+    }
+
     pub fn connect(
         req: &ConnectRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + '_>> {
@@ -180,7 +462,7 @@ impl ConnectedSshSession {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + '_>> {
         Box::pin(async move {
             let mut visited = HashSet::new();
-            Self::connect_inner(req, 0, &mut visited, &hooks).await
+            Self::connect_inner(req, 0, &mut visited, &hooks, true).await
         })
     }
 
@@ -189,6 +471,7 @@ impl ConnectedSshSession {
         depth: usize,
         visited: &'a mut HashSet<String>,
         hooks: &'a ConnectHooks,
+        allow_bulk_pool: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + 'a>> {
         Box::pin(async move {
             const MAX_JUMP_DEPTH: usize = 5;
@@ -215,16 +498,14 @@ impl ConnectedSshSession {
             }
 
             let keepalive = req.keepalive_secs.clamp(5, 300);
-            let cfg = Arc::new(Config {
-                keepalive_interval: Some(Duration::from_secs(keepalive)),
-                keepalive_max: 4,
-                nodelay: true,
-                ..Default::default()
-            });
+            let cfg = build_ssh_client_config(keepalive);
 
             let (effective_policy, effective_expected_fp) =
                 resolve_hop_host_key_policy(req, host, port, depth > 0);
-            let host_key_error = Arc::new(StdMutex::new(HostKeyDecisionSlot { error: None }));
+            let host_key_error = Arc::new(StdMutex::new(HostKeyDecisionSlot {
+                error: None,
+                verified_fingerprint: None,
+            }));
             let remote_forwards: RemoteForwardMap = Arc::new(RwLock::new(HashMap::new()));
             let handler = BastionClientHandler {
                 host: host.to_string(),
@@ -306,7 +587,8 @@ impl ConnectedSshSession {
                 };
                 let mut jump_hooks = hooks.for_jump();
                 jump_hooks.resolve_password = lazy_keychain_resolver(resolved.keychain_account);
-                let jump = Self::connect_inner(&jump_req, depth + 1, visited, &jump_hooks).await?;
+                let jump =
+                    Self::connect_inner(&jump_req, depth + 1, visited, &jump_hooks, false).await?;
                 hooks.emit("tcp_connecting", Some(format!("{host}:{port}")));
                 let tcpip_ch = match tokio::time::timeout(
                     Duration::from_secs(15),
@@ -342,10 +624,13 @@ impl ConnectedSshSession {
                 (res, Some(Box::new(jump)))
             } else {
                 let tcp = connect_tcp_fast(host, port, Duration::from_secs(12), hooks).await?;
+                // Wrap direct TcpStream in a 64 KiB read-only buffer (AsyncWrite passes straight
+                // through with 0 write-buffer overhead), halving `russh::cipher::read` syscalls.
+                let buffered_tcp = tokio::io::BufReader::with_capacity(TCP_READ_BUF_BYTES, tcp);
                 hooks.emit("handshake", Some(format!("{host}:{port}")));
                 let res = tokio::time::timeout(
                     Duration::from_secs(15),
-                    client::connect_stream(cfg, tcp, handler),
+                    client::connect_stream(cfg, buffered_tcp, handler),
                 )
                 .await
                 .map_err(|_| BastionError::Ssh(format!("连接 {host}:{port} 超时")))?;
@@ -379,14 +664,36 @@ impl ConnectedSshSession {
                 return Err(auth_err);
             }
 
+            let verified_fp = host_key_error
+                .lock()
+                .ok()
+                .and_then(|mut s| s.verified_fingerprint.take());
+
+            let handle_arc = Arc::new(handle);
+            let wire_sftp = Arc::new(WireSftpState::new(Arc::clone(&handle_arc)));
+            let bulk_pool = if allow_bulk_pool && depth == 0 {
+                Some(Arc::new(BulkSessionPool::new(
+                    req.clone(),
+                    hooks,
+                    verified_fp,
+                )))
+            } else {
+                None
+            };
+
             Ok(Self {
-                handle: Arc::new(handle),
+                handle: handle_arc,
                 remote_forwards,
                 forward_agent: req.forward_agent,
                 _jump_guard: jump_guard,
+                wire_sftp,
+                extra_wire_channels: Mutex::new(Vec::new()),
+                bulk_pool,
                 raw_sftp_cache: StdMutex::new(None),
                 sftp_open_lock: Mutex::new(()),
                 sftp_generation: AtomicU64::new(0),
+                remote_home_dir: OnceLock::new(),
+                dir_cursors: StdMutex::new(HashMap::new()),
                 prev_cpu_sample: StdMutex::new(None),
                 is_windows_remote: AtomicBool::new(false),
                 remote_shell_kind: AtomicU8::new(RemoteShellKind::Unknown as u8),
@@ -681,7 +988,101 @@ impl ConnectedSshSession {
         ))
     }
 
+    /// Returns the shared native zero-copy `SftpWireSession` for interactive control/metadata/editor ops.
+    pub(crate) async fn get_or_open_wire_sftp(&self) -> Result<Arc<SftpWireSession>> {
+        self.wire_sftp.get_or_open().await
+    }
+
+    /// Acquires a bulk-transfer lease backed by at most 1 lazy 30s-TTL secondary `ConnectedSshSession`,
+    /// falling back transparently to `self` if secondary connection setup is disallowed by the server.
+    pub(crate) async fn acquire_bulk_session(&self) -> BulkSessionLease<'_> {
+        let Some(ref pool) = self.bulk_pool else {
+            return BulkSessionLease {
+                primary: self,
+                secondary: None,
+                pool: None,
+            };
+        };
+
+        pool.active_leases.fetch_add(1, Ordering::AcqRel);
+        pool.idle_epoch.fetch_add(1, Ordering::AcqRel);
+        let secondary = pool.get_or_connect_secondary().await;
+        if let Some(ref sec) = secondary {
+            let kind = self.remote_shell_kind();
+            if kind != RemoteShellKind::Unknown {
+                sec.set_remote_shell_kind(kind);
+            }
+            if let Some(home) = self.remote_home_dir.get() {
+                let _ = sec.remote_home_dir.set(home.clone());
+            }
+        }
+        BulkSessionLease {
+            primary: self,
+            secondary,
+            pool: Some(Arc::clone(pool)),
+        }
+    }
+
+    /// Opens or reuses up to `desired` (`1..=4`) multiplexed `SftpWireSession` channels on `self`.
+    /// When `avoid_control_channel` is true (fallback onto primary session), leaves `self.wire_sftp`
+    /// dedicated to interactive metadata/editor traffic and draws strictly from `extra_wire_channels`.
+    pub(crate) async fn get_bulk_wire_channels(
+        &self,
+        desired: usize,
+        avoid_control_channel: bool,
+    ) -> Result<Vec<Arc<SftpWireSession>>> {
+        let target = desired.clamp(1, MAX_BULK_SFTP_CHANNELS);
+        let mut guard = self.extra_wire_channels.lock().await;
+        guard.retain(|c| !c.is_closed());
+
+        let mut out = Vec::with_capacity(target);
+        if !avoid_control_channel {
+            if let Ok(primary_ch) = self.get_or_open_wire_sftp().await {
+                out.push(primary_ch);
+            }
+        }
+        for ch in guard.iter() {
+            if out.len() >= target {
+                break;
+            }
+            out.push(Arc::clone(ch));
+        }
+
+        let needed = target.saturating_sub(out.len());
+        if needed > 0 {
+            let mut join_set = JoinSet::new();
+            for _ in 0..needed {
+                let h = Arc::clone(&self.handle);
+                join_set.spawn(async move {
+                    SftpWireSession::open_on_handle(&h, SFTP_OPEN_TIMEOUT).await
+                });
+            }
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(Ok(ch)) = res {
+                    guard.push(Arc::clone(&ch));
+                    out.push(ch);
+                }
+            }
+        }
+
+        if out.is_empty() {
+            out.push(self.get_or_open_wire_sftp().await?);
+        }
+        Ok(out)
+    }
+
     pub async fn invalidate_sftp(&self) {
+        self.wire_sftp.invalidate();
+        {
+            let mut cursors = self.dir_cursors.lock().unwrap_or_else(|e| e.into_inner());
+            cursors.clear();
+        }
+        {
+            let mut extra = self.extra_wire_channels.lock().await;
+            for ch in extra.drain(..) {
+                ch.close_session();
+            }
+        }
         self.sftp_generation.fetch_add(1, Ordering::AcqRel);
         let old = self
             .raw_sftp_cache
@@ -733,7 +1134,7 @@ impl ConnectedSshSession {
         let channel = tokio::time::timeout(SFTP_OPEN_TIMEOUT, self.handle.channel_open_session())
             .await
             .map_err(|_| BastionError::Sftp("打开 SFTP 通道超时".into()))?
-            .map_err(|e| BastionError::Sftp(format!("打开 SFTP 通道失败: {e}")))?;
+            .map_err(|e| BastionError::Ssh(format!("打开 SFTP 通道失败: {e}")))?;
         tokio::time::timeout(
             SFTP_OPEN_TIMEOUT,
             channel.request_subsystem(true, "sftp"),
@@ -781,8 +1182,25 @@ impl ConnectedSshSession {
     }
 
     pub async fn disconnect(&self) -> Result<()> {
+        if let Some(ref pool) = self.bulk_pool {
+            pool.shutdown().await;
+        }
+        self.disconnect_hops().await
+    }
+
+    async fn disconnect_hops(&self) -> Result<()> {
         let mut current: Option<&ConnectedSshSession> = Some(self);
         while let Some(sess) = current {
+            sess.wire_sftp.invalidate();
+            {
+                let mut cursors = sess.dir_cursors.lock().unwrap_or_else(|e| e.into_inner());
+                cursors.clear();
+            }
+            if let Ok(mut extra) = sess.extra_wire_channels.try_lock() {
+                for ch in extra.drain(..) {
+                    ch.close_session();
+                }
+            }
             sess.sftp_generation.fetch_add(1, Ordering::AcqRel);
             let old = sess
                 .raw_sftp_cache

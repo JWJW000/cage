@@ -22,6 +22,9 @@ import type {
   PeerRuntimeStatus,
   ServerTelemetry,
   SessionSummary,
+  SftpBatchDirection,
+  SftpBatchItem,
+  SftpBatchResult,
   SftpDirListing,
   SftpEntry,
   SftpTransferProgress,
@@ -464,16 +467,20 @@ export async function pollServerTelemetry(sessionId: string): Promise<ServerTele
   return invoke<ServerTelemetry>("poll_server_telemetry", { sessionId });
 }
 
+const sftpTextDecoder = new TextDecoder("utf-8");
+
 export async function sftpListDir(
   sessionId: string,
   path: string,
   limit?: number,
+  cursorId?: string | null,
 ): Promise<SftpDirListing> {
-  if (!isTauriRuntime()) return (await getDemoBackend()).sftpListDir(path, limit);
+  if (!isTauriRuntime()) return (await getDemoBackend()).sftpListDir(path, limit, cursorId);
   return invoke<SftpDirListing>("sftp_list_dir", {
     sessionId,
     path,
     limit: limit ?? null,
+    cursorId: cursorId ?? null,
   });
 }
 
@@ -500,9 +507,25 @@ export async function sftpStatEntry(
   return invoke<SftpEntry>("sftp_stat_entry", { sessionId, remotePath });
 }
 
-export async function sftpReadText(sessionId: string, remotePath: string): Promise<string> {
+export async function sftpReadText(
+  sessionId: string,
+  remotePath: string,
+  sizeHint?: number | null,
+): Promise<string> {
   if (!isTauriRuntime()) return (await getDemoBackend()).sftpReadText(remotePath);
-  return invoke<string>("sftp_read_text", { sessionId, remotePath });
+  const res = await invoke<ArrayBuffer | Uint8Array | number[] | string>("sftp_read_text", {
+    sessionId,
+    remotePath,
+    sizeHint: sizeHint ?? null,
+  });
+  if (typeof res === "string") return res;
+  const bytes =
+    res instanceof ArrayBuffer
+      ? new Uint8Array(res)
+      : res instanceof Uint8Array
+        ? res
+        : new Uint8Array(res);
+  return sftpTextDecoder.decode(bytes);
 }
 
 export async function sftpWriteText(
@@ -521,18 +544,66 @@ export async function sftpUpload(
   sessionId: string,
   localPath: string,
   remotePath: string,
+  onProgress?: (p: SftpTransferProgress) => void,
 ): Promise<number> {
-  if (!isTauriRuntime()) return 0;
-  return invoke<number>("sftp_upload", { sessionId, localPath, remotePath });
+  if (!isTauriRuntime()) {
+    return (await getDemoBackend()).sftpUpload(sessionId, localPath, remotePath, onProgress);
+  }
+  let ch: Channel<SftpTransferProgress> | null = null;
+  if (onProgress) {
+    ch = new Channel<SftpTransferProgress>();
+    ch.onmessage = onProgress;
+  }
+  return invoke<number>("sftp_upload", {
+    sessionId,
+    localPath,
+    remotePath,
+    onProgress: ch,
+  });
 }
 
 export async function sftpDownload(
   sessionId: string,
   remotePath: string,
   localPath: string,
+  onProgress?: (p: SftpTransferProgress) => void,
 ): Promise<number> {
-  if (!isTauriRuntime()) return 0;
-  return invoke<number>("sftp_download", { sessionId, remotePath, localPath });
+  if (!isTauriRuntime()) {
+    return (await getDemoBackend()).sftpDownload(sessionId, remotePath, localPath, onProgress);
+  }
+  let ch: Channel<SftpTransferProgress> | null = null;
+  if (onProgress) {
+    ch = new Channel<SftpTransferProgress>();
+    ch.onmessage = onProgress;
+  }
+  return invoke<number>("sftp_download", {
+    sessionId,
+    remotePath,
+    localPath,
+    onProgress: ch,
+  });
+}
+
+export async function sftpTransferBatch(
+  sessionId: string,
+  direction: SftpBatchDirection,
+  items: SftpBatchItem[],
+  onProgress?: (p: SftpTransferProgress) => void,
+): Promise<SftpBatchResult> {
+  if (!isTauriRuntime()) {
+    return (await getDemoBackend()).sftpTransferBatch(sessionId, direction, items, onProgress);
+  }
+  let ch: Channel<SftpTransferProgress> | null = null;
+  if (onProgress) {
+    ch = new Channel<SftpTransferProgress>();
+    ch.onmessage = onProgress;
+  }
+  return invoke<SftpBatchResult>("sftp_transfer_batch", {
+    sessionId,
+    direction,
+    items,
+    onProgress: ch,
+  });
 }
 
 export async function sftpMkdir(sessionId: string, remotePath: string): Promise<void> {
@@ -644,6 +715,11 @@ export async function pickLocalFiles(): Promise<string[]> {
   return invoke<string[]>("pick_local_files");
 }
 
+export async function pickLocalFolder(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_local_folder");
+}
+
 export async function listMonoFonts(): Promise<MonoFontOption[]> {
   if (!isTauriRuntime()) {
     return [
@@ -748,10 +824,26 @@ export async function subscribeUpdateProgress(
   };
 }
 
+export async function subscribeSftpProgress(
+  sessionId: string,
+  onProgress: (p: SftpTransferProgress) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const un = await listen<SftpTransferProgress>("bastion://sftp-progress", (e) => {
+    const p = e.payload;
+    if (!p.session_id || p.session_id === sessionId) {
+      onProgress(p);
+    }
+  });
+  return () => {
+    un();
+  };
+}
+
 export async function subscribeTerminalEvents(
   onData: (chunk: TerminalOutputChunk) => void,
   onExit: (evt: TerminalExitEvent) => void,
-  onProgress: (p: SftpTransferProgress) => void,
+  onProgress: ((p: SftpTransferProgress) => void) | null,
   onOpenLocal: () => void,
 ): Promise<() => void> {
   if (!isTauriRuntime()) {
@@ -762,12 +854,17 @@ export async function subscribeTerminalEvents(
       demoExitListeners.delete(onExit);
     };
   }
-  return registerTauriListeners([
+  const registrars: Array<() => Promise<() => void>> = [
     () => listen<TerminalOutputChunk>("bastion://term-data", (e) => onData(e.payload)),
     () => listen<TerminalExitEvent>("bastion://term-exit", (e) => onExit(e.payload)),
-    () => listen<SftpTransferProgress>("bastion://sftp-progress", (e) => onProgress(e.payload)),
     () => listen("bastion://open-local-shell", () => onOpenLocal()),
-  ]);
+  ];
+  if (onProgress) {
+    registrars.push(() =>
+      listen<SftpTransferProgress>("bastion://sftp-progress", (e) => onProgress(e.payload)),
+    );
+  }
+  return registerTauriListeners(registrars);
 }
 
 export async function getPeerStatus(checkPermissions = false): Promise<PeerRuntimeStatus> {

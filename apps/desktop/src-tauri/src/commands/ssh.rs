@@ -145,6 +145,10 @@ pub async fn connect_ssh(
         Err(e) => return Err(err_to_ipc(BastionError::Ssh(format!("连接任务异常: {e}")))),
     };
 
+    if let Ok(entry) = state.ssh.get(&summary.session_id).await {
+        entry.session.spawn_prewarm_sftp();
+    }
+
     if let Some((kid, pw)) = pending_keychain_save {
         let _ = tokio::task::spawn_blocking(move || keychain::save_host_password(&kid, &pw)).await;
     }

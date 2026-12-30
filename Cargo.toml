@@ -28,6 +28,8 @@ thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 base64 = "0.22"
+bytes = "1"
+flate2 = "1"
 uuid = { version = "1", features = ["v4"] }
 rand = "0.10"
 russh = { version = "0.66.1", default-features = false, features = [

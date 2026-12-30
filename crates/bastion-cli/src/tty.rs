@@ -1,5 +1,5 @@
 use base64::Engine as _;
-use bastion_core::ssh::{ConnectRequest, SshSessionRegistry};
+use bastion_core::ssh::{ConnectHooks, ConnectRequest, SshSessionRegistry};
 use bastion_core::Result;
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -16,7 +16,10 @@ enum InputMsg {
     Resize(u16, u16),
 }
 
-pub(crate) async fn run_interactive_ssh(mut req: ConnectRequest) -> Result<i32> {
+pub(crate) async fn run_interactive_ssh(
+    mut req: ConnectRequest,
+    hooks: ConnectHooks,
+) -> Result<i32> {
     let (cols, rows) = terminal::size().unwrap_or((120, 32));
     req.cols = u32::from(cols);
     req.rows = u32::from(rows);
@@ -25,7 +28,9 @@ pub(crate) async fn run_interactive_ssh(mut req: ConnectRequest) -> Result<i32> 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
 
-    let summary = registry.connect_with_shell(req, out_tx, exit_tx).await?;
+    let summary = registry
+        .connect_with_shell_with_hooks(req, out_tx, exit_tx, hooks)
+        .await?;
     let sid = summary.session_id.clone();
 
     struct RawModeGuard;

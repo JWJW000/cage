@@ -1579,3 +1579,263 @@ async fn sftp_single_channel_pipelined_atomic_download_cancel_and_symlink_dirs()
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn sftp_wire_dircursor_symlinks_atomic_write_striping_and_batch() {
+    let tmp = make_temp_dir("sftp-wire");
+    let sftp_root = tmp.join("remote_root");
+    std::fs::create_dir_all(sftp_root.join("real_dir")).unwrap();
+    std::fs::write(sftp_root.join("target_cfg.conf"), b"initial=1\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::symlink("real_dir", sftp_root.join("link_to_dir")).unwrap();
+        std::os::unix::fs::symlink("target_cfg.conf", sftp_root.join("link_to_file")).unwrap();
+        let secret_path = sftp_root.join("secret.cfg");
+        std::fs::write(&secret_path, b"token=old\n").unwrap();
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Create 550 entries in `/many` to test `DirCursor` `list_dir_page` O(N) pagination
+    let many_dir = sftp_root.join("many");
+    std::fs::create_dir_all(&many_dir).unwrap();
+    for idx in 0..550usize {
+        std::fs::write(
+            many_dir.join(format!("item_{idx:04}.txt")),
+            format!("v{idx}"),
+        )
+        .unwrap();
+    }
+
+    let srv = start_test_server(
+        "127.0.0.1:0",
+        TestServerConfig {
+            username: "alice".into(),
+            password: Some("wire-pass".into()),
+            authorized_keys: vec![],
+            sftp_root: sftp_root.clone(),
+            host_key: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Use `HostKeyPolicy::AcceptOnce` to also prove secondary bulk session pins verified host key!
+    let req = ConnectRequest {
+        hostname: "127.0.0.1".into(),
+        port: srv.addr.port(),
+        username: "alice".into(),
+        auth_kind: "password".into(),
+        password: Some("wire-pass".into()),
+        host_key_policy: HostKeyPolicy::AcceptOnce,
+        known_hosts_path: Some(tmp.join("known_hosts_unused")),
+        ..Default::default()
+    };
+    let session = Arc::new(ConnectedSshSession::connect(&req).await.unwrap());
+    session.spawn_prewarm_sftp();
+
+    // 1. `stat_entry` preserves `is_symlink == true` and resolves target `is_dir`
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let link_dir = sftp::stat_entry(&session, "/link_to_dir").await.unwrap();
+        assert_eq!(link_dir.name, "link_to_dir");
+        assert!(link_dir.is_symlink, "stat_entry must preserve is_symlink=true");
+        assert!(link_dir.is_dir, "symlink to dir must report is_dir=true");
+        assert!(link_dir.permissions_text.starts_with('l'));
+
+        let link_file = sftp::stat_entry(&session, "/link_to_file").await.unwrap();
+        assert_eq!(link_file.name, "link_to_file");
+        assert!(link_file.is_symlink, "stat_entry must preserve is_symlink=true");
+        assert!(!link_file.is_dir, "symlink to file must report is_dir=false");
+
+        // 2. `write_text_file` preserves `0600` mode across atomic posix-rename AND preserves symlinks
+        sftp::write_text_file(&session, "/secret.cfg", "token=rotated\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(sftp_root.join("secret.cfg")).unwrap(),
+            "token=rotated\n"
+        );
+        let secret_mode = std::fs::metadata(sftp_root.join("secret.cfg"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            secret_mode, 0o600,
+            "atomic write_text_file must preserve 0600 permissions"
+        );
+
+        sftp::write_text_file(&session, "/link_to_file", "initial=2\n")
+            .await
+            .unwrap();
+        assert!(
+            std::fs::symlink_metadata(sftp_root.join("link_to_file"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "write_text_file must not clobber symlinks"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sftp_root.join("target_cfg.conf")).unwrap(),
+            "initial=2\n"
+        );
+    }
+
+    // 3. `read_text_bytes_with_hint` multi-chunk pipelined read + UTF-8 check
+    let large_utf8 = "Bastion-UTF8-Line-测试-🚀\n".repeat(12_000); // ~336 KiB
+    std::fs::write(sftp_root.join("large_note.txt"), large_utf8.as_bytes()).unwrap();
+    let hinted = sftp::read_text_bytes_with_hint(
+        &session,
+        "/large_note.txt",
+        2 * 1024 * 1024,
+        Some(large_utf8.len() as u64),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hinted, large_utf8.as_bytes());
+    let unhinted =
+        sftp::read_text_bytes_with_hint(&session, "/large_note.txt", 2 * 1024 * 1024, None)
+            .await
+            .unwrap();
+    assert_eq!(unhinted, large_utf8.as_bytes());
+
+    std::fs::write(sftp_root.join("bad_utf8.bin"), [0xff, 0xfe, 0xfd, 0x00]).unwrap();
+    let utf8_err = sftp::read_text_bytes_with_hint(&session, "/bad_utf8.bin", 1024, Some(4))
+        .await
+        .unwrap_err();
+    assert!(matches!(utf8_err, BastionError::InvalidInput(_)));
+    assert!(utf8_err.to_string().contains("二进制"));
+
+    // 4. `list_dir_page` (`DirCursor`) paginates all 550 items without restarting from offset 0
+    let p1 = sftp::list_dir_page(&session, "/many", None, 200)
+        .await
+        .unwrap();
+    assert_eq!(p1.entries.len(), 200);
+    assert!(p1.has_more);
+    assert!(p1.cursor_id.is_some());
+
+    let p2 = sftp::list_dir_page(&session, "/many", p1.cursor_id.as_deref(), 200)
+        .await
+        .unwrap();
+    assert_eq!(p2.entries.len(), 200);
+    assert!(p2.has_more);
+    assert!(p2.cursor_id.is_some());
+
+    let p3 = sftp::list_dir_page(&session, "/many", p2.cursor_id.as_deref(), 200)
+        .await
+        .unwrap();
+    assert_eq!(p3.entries.len(), 150);
+    assert!(!p3.has_more);
+    assert!(p3.cursor_id.is_none());
+
+    let mut seen_names = std::collections::BTreeSet::new();
+    for e in p1
+        .entries
+        .into_iter()
+        .chain(p2.entries.into_iter())
+        .chain(p3.entries.into_iter())
+    {
+        seen_names.insert(e.name);
+    }
+    assert_eq!(seen_names.len(), 550);
+
+    // 5. >= 4 MiB upload exercises 4-channel `pwrite` striping + secondary bulk session
+    let striped_len: usize = 5 * 1024 * 1024 + 17_777; // ~5.01 MiB unaligned size
+    let striped_data: Vec<u8> = (0..striped_len)
+        .map(|i| ((i.wrapping_mul(73) ^ (i >> 9) ^ (i >> 17)) & 0xff) as u8)
+        .collect();
+    let striped_src = tmp.join("striped_5m.bin");
+    std::fs::write(&striped_src, &striped_data).unwrap();
+
+    let up_n = sftp::upload_file(
+        &session,
+        &striped_src,
+        "/striped_5m.bin",
+        "up-striped".into(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(up_n, striped_len as u64);
+    assert_eq!(
+        std::fs::read(sftp_root.join("striped_5m.bin")).unwrap(),
+        striped_data
+    );
+
+    let striped_dst = tmp.join("striped_5m_down.bin");
+    let down_n = sftp::download_file(
+        &session,
+        "/striped_5m.bin",
+        &striped_dst,
+        "down-striped".into(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(down_n, striped_len as u64);
+    assert_eq!(std::fs::read(&striped_dst).unwrap(), striped_data);
+
+    // 6. `transfer_batch` recursive directory upload & download roundtrip
+    let local_tree = tmp.join("project_tree");
+    std::fs::create_dir_all(local_tree.join("src/nested")).unwrap();
+    std::fs::create_dir_all(local_tree.join("assets")).unwrap();
+    let mut expected_bytes = 0u64;
+    for idx in 0..25usize {
+        let sub = if idx % 3 == 0 {
+            local_tree.join("src/nested")
+        } else if idx % 2 == 0 {
+            local_tree.join("assets")
+        } else {
+            local_tree.clone()
+        };
+        let body = format!("batch-file-{idx:02}-payload-{}\n", "x".repeat(idx * 37));
+        expected_bytes += body.len() as u64;
+        std::fs::write(sub.join(format!("f_{idx:02}.txt")), body).unwrap();
+    }
+
+    let up_batch = sftp::transfer_batch(
+        &session,
+        sftp::SftpBatchDirection::Upload,
+        vec![sftp::SftpBatchItem {
+            local_path: local_tree.clone(),
+            remote_path: "/uploaded_tree".into(),
+        }],
+        "batch-up".into(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(up_batch.files_transferred, 25);
+    assert!(up_batch.dirs_created >= 3);
+    assert_eq!(up_batch.bytes_transferred, expected_bytes);
+    assert_eq!(up_batch.entries.len(), 1);
+    assert_eq!(up_batch.entries[0].path, "/uploaded_tree");
+
+    let down_tree = tmp.join("downloaded_tree");
+    let down_batch = sftp::transfer_batch(
+        &session,
+        sftp::SftpBatchDirection::Download,
+        &[sftp::SftpBatchItem {
+            local_path: down_tree.clone(),
+            remote_path: "/uploaded_tree".into(),
+        }],
+        "batch-down".into(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(down_batch.files_transferred, 25);
+    assert_eq!(down_batch.bytes_transferred, expected_bytes);
+    assert_eq!(
+        std::fs::read_to_string(down_tree.join("src/nested/f_03.txt")).unwrap(),
+        std::fs::read_to_string(local_tree.join("src/nested/f_03.txt")).unwrap()
+    );
+
+    session.disconnect().await.unwrap();
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

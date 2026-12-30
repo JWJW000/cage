@@ -6,9 +6,10 @@ use crate::{BastionError, Result};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{self, Auth, ChannelOpenHandle, Handler, Msg, Server as _, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, Pty};
+use russh_sftp::extensions::{LimitsExtension, PosixRenameExtension, LIMITS, POSIX_RENAME};
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
-    StatusCode,
+    Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle,
+    SftpString, Status, StatusCode, Version,
 };
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -58,6 +59,10 @@ pub async fn start_test_server(bind_addr: &str, cfg: TestServerConfig) -> Result
         keys: vec![host_key],
         auth_rejection_time: std::time::Duration::from_millis(20),
         auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
+        window_size: 16 * 1024 * 1024,
+        maximum_packet_size: 65535,
+        channel_buffer_size: 512,
+        nodelay: true,
         ..Default::default()
     });
 
@@ -341,6 +346,7 @@ impl Handler for TestSshConnection {
             let _ = reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
+        let _ = upstream.set_nodelay(true);
         let _ = reply.accept().await;
         tokio::spawn(async move {
             let mut ssh_stream = channel.into_stream();
@@ -562,9 +568,12 @@ impl RootedSftpHandler {
                 atime: Some(meta.atime() as u32),
                 mtime: Some(meta.mtime() as u32),
             };
-            if meta.is_dir() {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                a.set_symlink(true);
+            } else if ft.is_dir() {
                 a.set_dir(true);
-            } else if meta.is_file() {
+            } else if ft.is_file() {
                 a.set_regular(true);
             }
             a
@@ -575,7 +584,10 @@ impl RootedSftpHandler {
                 size: Some(meta.len()),
                 ..Default::default()
             };
-            if meta.is_dir() {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                a.set_symlink(true);
+            } else if ft.is_dir() {
                 a.set_dir(true);
             } else {
                 a.set_regular(true);
@@ -599,6 +611,18 @@ impl russh_sftp::server::Handler for RootedSftpHandler {
 
     fn unimplemented(&self) -> Self::Error {
         StatusCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> std::result::Result<Version, Self::Error> {
+        let mut v = Version::new();
+        v.extensions.insert(LIMITS.to_string(), "1".to_string());
+        v.extensions
+            .insert(POSIX_RENAME.to_string(), "1".to_string());
+        Ok(v)
     }
 
     async fn realpath(&mut self, id: u32, path: SftpString) -> std::result::Result<Name, Self::Error> {
@@ -655,14 +679,35 @@ impl russh_sftp::server::Handler for RootedSftpHandler {
         Ok(Self::status_ok(id))
     }
 
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        attrs: FileAttributes,
+    ) -> std::result::Result<Status, Self::Error> {
+        let f = self.open_files.get(&handle).ok_or(StatusCode::Failure)?;
+        #[cfg(unix)]
+        if let Some(perms) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(perms & 0o7777));
+        }
+        let _ = f;
+        let _ = attrs;
+        Ok(Self::status_ok(id))
+    }
+
     async fn opendir(&mut self, id: u32, path: SftpString) -> std::result::Result<Handle, Self::Error> {
         let p = self.resolve_path(&path)?;
         let rd = std::fs::read_dir(&p).map_err(|_| StatusCode::NoSuchFile)?;
         let mut files = Vec::new();
         for item in rd.flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
-            if let Ok(meta) = item.metadata() {
-                files.push(File::new(name, Self::attrs_for(&meta)));
+            if let Ok(meta) = std::fs::symlink_metadata(item.path()) {
+                files.push(File {
+                    filename: name,
+                    longname: String::new(),
+                    attrs: Self::attrs_for(&meta),
+                });
             }
         }
         let handle = self.alloc_handle("dir");
@@ -689,16 +734,38 @@ impl russh_sftp::server::Handler for RootedSftpHandler {
         id: u32,
         filename: SftpString,
         pflags: OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> std::result::Result<Handle, Self::Error> {
         let p = self.resolve_path(&filename)?;
         let mut opts = OpenOptions::new();
         opts.read(pflags.contains(OpenFlags::READ) || !pflags.contains(OpenFlags::WRITE));
         opts.write(pflags.contains(OpenFlags::WRITE));
-        opts.create(pflags.contains(OpenFlags::CREATE));
-        opts.truncate(pflags.contains(OpenFlags::TRUNCATE));
+        if pflags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE) {
+            opts.create_new(true);
+        } else {
+            opts.create(pflags.contains(OpenFlags::CREATE));
+            opts.truncate(pflags.contains(OpenFlags::TRUNCATE));
+        }
         opts.append(pflags.contains(OpenFlags::APPEND));
-        let file = opts.open(&p).map_err(|_| StatusCode::NoSuchFile)?;
+        #[cfg(unix)]
+        if let Some(perms) = attrs.permissions {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(perms & 0o7777);
+        }
+        #[cfg(not(unix))]
+        let _ = attrs;
+        let file = opts.open(&p).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => StatusCode::NoSuchFile,
+            std::io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
+            _ => StatusCode::Failure,
+        })?;
+        #[cfg(unix)]
+        if pflags.contains(OpenFlags::CREATE) {
+            if let Some(perms) = attrs.permissions {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(perms & 0o7777));
+            }
+        }
         let handle = self.alloc_handle("file");
         self.open_files.insert(handle.clone(), file);
         Ok(Handle { id, handle })
@@ -783,5 +850,41 @@ impl russh_sftp::server::Handler for RootedSftpHandler {
         let new = self.resolve_path(&newpath)?;
         std::fs::rename(&old, &new).map_err(|_| StatusCode::Failure)?;
         Ok(Self::status_ok(id))
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        mut data: Vec<u8>,
+    ) -> std::result::Result<Packet, Self::Error> {
+        match request.as_str() {
+            LIMITS => {
+                let ext = LimitsExtension {
+                    max_packet_len: 262_144,
+                    max_read_len: 261_120,
+                    max_write_len: 261_120,
+                    max_open_handles: 65_536,
+                };
+                let bytes = russh_sftp::ser::to_bytes(&ext)
+                    .map_err(|_| StatusCode::BadMessage)?
+                    .to_vec();
+                Ok(Packet::ExtendedReply(ExtendedReply { id, data: bytes }))
+            }
+            POSIX_RENAME => {
+                let mut payload = bytes::Bytes::from(std::mem::take(&mut data));
+                let parsed: PosixRenameExtension =
+                    russh_sftp::de::from_bytes(&mut payload).map_err(|_| StatusCode::BadMessage)?;
+                let old = self.resolve_path(&parsed.oldpath)?;
+                let new = self.resolve_path(&parsed.newpath)?;
+                std::fs::rename(&old, &new).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => StatusCode::NoSuchFile,
+                    std::io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
+                    _ => StatusCode::Failure,
+                })?;
+                Ok(Packet::Status(Self::status_ok(id)))
+            }
+            _ => Err(StatusCode::OpUnsupported),
+        }
     }
 }

@@ -56,6 +56,23 @@ pub(crate) fn sanitize_save_filename(default_name: &str) -> String {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn normalize_picked_folder_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "/" {
+        return Some("/".to_string());
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
 #[cfg(target_os = "macos")]
 async fn spawn_and_reap_open(args: Vec<String>) -> Result<(), String> {
     let mut child = tokio::process::Command::new("/usr/bin/open")
@@ -364,6 +381,33 @@ pub async fn pick_local_file() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+pub async fn pick_local_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = tokio::task::spawn_blocking(|| {
+            Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    r#"POSIX path of (choose folder with prompt "选择文件夹")"#,
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        Ok(normalize_picked_folder_path(&raw))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
 pub async fn pick_local_save_path(default_name: String) -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
@@ -457,5 +501,21 @@ mod tests {
         assert_eq!(sanitize_save_filename("../etc/passwd"), "..etcpasswd");
         let long = "a".repeat(200);
         assert_eq!(sanitize_save_filename(&long).len(), 128);
+    }
+
+    #[test]
+    fn picked_folder_path_normalization_strips_trailing_slash_except_root() {
+        assert_eq!(normalize_picked_folder_path(""), None);
+        assert_eq!(normalize_picked_folder_path("  \n "), None);
+        assert_eq!(normalize_picked_folder_path("/\n").as_deref(), Some("/"));
+        assert_eq!(normalize_picked_folder_path("///").as_deref(), Some("/"));
+        assert_eq!(
+            normalize_picked_folder_path("/Users/ops/deploy/\n").as_deref(),
+            Some("/Users/ops/deploy")
+        );
+        assert_eq!(
+            normalize_picked_folder_path("/Users/ops/deploy").as_deref(),
+            Some("/Users/ops/deploy")
+        );
     }
 }

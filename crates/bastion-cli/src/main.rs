@@ -199,11 +199,15 @@ pub(crate) enum SftpAction {
         #[arg(long)]
         trust: bool,
     },
-    /// Download a remote file to a local path
+    /// Download one or more remote files or directories to a local path
     Get {
         target: String,
-        remote_path: String,
-        local_path: PathBuf,
+        /// One or more remote source paths followed by the local destination path
+        #[arg(required = true, num_args = 2..)]
+        paths: Vec<String>,
+        /// Transfer directories recursively
+        #[arg(short = 'r', short_alias = 'R', long)]
+        recursive: bool,
         #[arg(short = 'p', long)]
         port: Option<u16>,
         #[arg(short = 'i', long)]
@@ -213,11 +217,15 @@ pub(crate) enum SftpAction {
         #[arg(long)]
         trust: bool,
     },
-    /// Upload a local file to a remote path
+    /// Upload one or more local files or directories to a remote path
     Put {
         target: String,
-        local_path: PathBuf,
-        remote_path: String,
+        /// One or more local source paths followed by the remote destination path
+        #[arg(required = true, num_args = 2..)]
+        paths: Vec<String>,
+        /// Transfer directories recursively
+        #[arg(short = 'r', short_alias = 'R', long)]
+        recursive: bool,
         #[arg(short = 'p', long)]
         port: Option<u16>,
         #[arg(short = 'i', long)]
@@ -288,6 +296,26 @@ pub(crate) enum SftpAction {
     Stat {
         target: String,
         remote_path: String,
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+        #[arg(short = 'i', long)]
+        key: Option<String>,
+        #[arg(short = 'J', long)]
+        jump: Option<String>,
+        #[arg(long)]
+        trust: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute multiple SFTP commands over a single persistent SSH session
+    Batch {
+        target: String,
+        /// Read batch commands from a file instead of stdin ("-" reads stdin)
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        /// Continue executing remaining commands if a command fails
+        #[arg(short = 'k', long)]
+        keep_going: bool,
         #[arg(short = 'p', long)]
         port: Option<u16>,
         #[arg(short = 'i', long)]
@@ -398,6 +426,129 @@ async fn run(cli: Cli) -> Result<i32> {
                 allow_open,
             )
             .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sftp_get_put_and_batch_parse_legacy_and_multi_path_recursive_args() {
+        let legacy_put = Cli::try_parse_from([
+            "bastion",
+            "sftp",
+            "put",
+            "ops@127.0.0.1:2222",
+            "/tmp/local.conf",
+            "/app.conf",
+        ])
+        .unwrap();
+        match legacy_put.command {
+            Commands::Sftp {
+                action:
+                    SftpAction::Put {
+                        target,
+                        paths,
+                        recursive,
+                        ..
+                    },
+            } => {
+                assert_eq!(target, "ops@127.0.0.1:2222");
+                assert_eq!(paths, vec!["/tmp/local.conf", "/app.conf"]);
+                assert!(!recursive);
+            }
+            _ => panic!("expected SftpAction::Put"),
+        }
+
+        let multi_put = Cli::try_parse_from([
+            "bastion",
+            "sftp",
+            "put",
+            "-r",
+            "node-161",
+            "./a",
+            "./b",
+            "/remote/out",
+            "--trust",
+        ])
+        .unwrap();
+        match multi_put.command {
+            Commands::Sftp {
+                action:
+                    SftpAction::Put {
+                        target,
+                        paths,
+                        recursive,
+                        trust,
+                        ..
+                    },
+            } => {
+                assert_eq!(target, "node-161");
+                assert_eq!(paths, vec!["./a", "./b", "/remote/out"]);
+                assert!(recursive);
+                assert!(trust);
+            }
+            _ => panic!("expected recursive SftpAction::Put"),
+        }
+
+        let multi_get = Cli::try_parse_from([
+            "bastion",
+            "sftp",
+            "get",
+            "--recursive",
+            "node-161",
+            "/var/log/a",
+            "/var/log/b",
+            "./downloads",
+        ])
+        .unwrap();
+        match multi_get.command {
+            Commands::Sftp {
+                action:
+                    SftpAction::Get {
+                        target,
+                        paths,
+                        recursive,
+                        ..
+                    },
+            } => {
+                assert_eq!(target, "node-161");
+                assert_eq!(paths, vec!["/var/log/a", "/var/log/b", "./downloads"]);
+                assert!(recursive);
+            }
+            _ => panic!("expected recursive SftpAction::Get"),
+        }
+
+        let batch_cli = Cli::try_parse_from([
+            "bastion",
+            "sftp",
+            "batch",
+            "node-161",
+            "--file",
+            "deploy.sftp",
+            "--keep-going",
+            "--json",
+        ])
+        .unwrap();
+        match batch_cli.command {
+            Commands::Sftp {
+                action:
+                    SftpAction::Batch {
+                        target,
+                        file,
+                        keep_going,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(target, "node-161");
+                assert_eq!(file, Some(PathBuf::from("deploy.sftp")));
+                assert!(keep_going);
+                assert!(json);
+            }
+            _ => panic!("expected SftpAction::Batch"),
         }
     }
 }

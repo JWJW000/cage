@@ -18,8 +18,12 @@ import {
   type PeerRuntimeStatus,
   type ServerTelemetry,
   type SessionSummary,
+  type SftpBatchDirection,
+  type SftpBatchItem,
+  type SftpBatchResult,
   type SftpDirListing,
   type SftpEntry,
+  type SftpTransferProgress,
   type SshConfigHostInput,
   type SshConfigRawDoc,
   type TunnelSpec,
@@ -877,7 +881,7 @@ export class DemoBackend {
     };
   }
 
-  sftpListDir(path: string, limit = 2000): SftpDirListing {
+  sftpListDir(path: string, limit = 2000, cursorId?: string | null): SftpDirListing {
     const cwd = path === "." || path === "" ? "/srv/app" : path.replace(/\/+$/, "") || "/";
     const entries: SftpEntry[] = [];
     const prefix = cwd === "/" ? "/" : `${cwd}/`;
@@ -898,13 +902,27 @@ export class DemoBackend {
         modified_at: node.modified_at,
       });
     }
-    entries.sort((a, b) => (a.is_dir === b.is_dir ? a.name.localeCompare(b.name) : a.is_dir ? -1 : 1));
-    const truncated = entries.length > limit;
+    entries.sort((a, b) =>
+      a.is_dir === b.is_dir
+        ? a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+        : a.is_dir
+          ? -1
+          : 1,
+    );
+    const cursorPrefix = `demo:${cwd}:`;
+    const startOffset =
+      cursorId && cursorId.startsWith(cursorPrefix)
+        ? Math.max(0, Number.parseInt(cursorId.slice(cursorPrefix.length), 10) || 0)
+        : 0;
+    const slice = entries.slice(startOffset, startOffset + limit);
+    const nextOffset = startOffset + slice.length;
+    const hasMore = nextOffset < entries.length;
     return {
       cwd,
-      entries: truncated ? entries.slice(0, limit) : entries,
-      truncated,
-      has_more: truncated,
+      entries: slice,
+      truncated: hasMore || startOffset > 0,
+      has_more: hasMore,
+      cursor_id: hasMore ? `${cursorPrefix}${nextOffset}` : null,
     };
   }
 
@@ -984,7 +1002,131 @@ export class DemoBackend {
   sftpChmod(remotePath: string, mode: number) {
     const node = this.fs.get(remotePath);
     if (!node) return;
-    node.mode_octal = `0${(mode & 0o777).toString(8).padStart(3, "0")}`;
+    const masked = mode & 0o777;
+    node.mode_octal = `0${masked.toString(8).padStart(3, "0")}`;
+    const bits: Array<[number, string]> = [
+      [0o400, "r"],
+      [0o200, "w"],
+      [0o100, "x"],
+      [0o040, "r"],
+      [0o020, "w"],
+      [0o010, "x"],
+      [0o004, "r"],
+      [0o002, "w"],
+      [0o001, "x"],
+    ];
+    node.permissions = bits.map(([m, ch]) => ((masked & m) !== 0 ? ch : "-")).join("");
+  }
+
+  sftpUpload(
+    sessionId: string,
+    localPath: string,
+    remotePath: string,
+    onProgress?: (p: SftpTransferProgress) => void,
+  ): number {
+    const cleanRemote = remotePath.replace(/\/+$/, "") || "/srv/app/upload.bin";
+    const now = new Date().toISOString();
+    this.fs.set(cleanRemote, {
+      is_dir: false,
+      permissions: "rw-r--r--",
+      mode_octal: "0644",
+      content: "",
+      modified_at: now,
+    });
+    const fileName = localPath.replace(/\\/g, "/").split("/").pop() || "file";
+    onProgress?.({
+      session_id: sessionId,
+      transfer_id: `demo-up-${Date.now()}`,
+      direction: "upload",
+      file_name: fileName,
+      transferred_bytes: 0,
+      total_bytes: 0,
+      done: true,
+    });
+    return 0;
+  }
+
+  sftpDownload(
+    sessionId: string,
+    remotePath: string,
+    _localPath: string,
+    onProgress?: (p: SftpTransferProgress) => void,
+  ): number {
+    const node = this.fs.get(remotePath);
+    const bytes = node?.content ? new TextEncoder().encode(node.content).length : 0;
+    const fileName = remotePath.split("/").pop() || "file";
+    onProgress?.({
+      session_id: sessionId,
+      transfer_id: `demo-down-${Date.now()}`,
+      direction: "download",
+      file_name: fileName,
+      transferred_bytes: bytes,
+      total_bytes: bytes,
+      done: true,
+    });
+    return bytes;
+  }
+
+  sftpTransferBatch(
+    sessionId: string,
+    direction: SftpBatchDirection,
+    items: SftpBatchItem[],
+    onProgress?: (p: SftpTransferProgress) => void,
+  ): SftpBatchResult {
+    const now = new Date().toISOString();
+    const entries: SftpEntry[] = [];
+    let bytesTransferred = 0;
+    if (direction === "upload") {
+      for (const item of items) {
+        const cleanRemote = item.remote_path.replace(/\/+$/, "");
+        if (!cleanRemote) continue;
+        this.fs.set(cleanRemote, {
+          is_dir: false,
+          permissions: "rw-r--r--",
+          mode_octal: "0644",
+          content: "",
+          modified_at: now,
+        });
+        const name = cleanRemote.split("/").pop() || "upload.bin";
+        entries.push({
+          name,
+          path: cleanRemote,
+          is_dir: false,
+          is_symlink: false,
+          size: 0,
+          permissions: "rw-r--r--",
+          mode_octal: "0644",
+          modified_at: now,
+        });
+      }
+    } else {
+      for (const item of items) {
+        const node = this.fs.get(item.remote_path);
+        if (node?.content) {
+          bytesTransferred += new TextEncoder().encode(node.content).length;
+        }
+      }
+    }
+    const label =
+      items[0]?.remote_path.split("/").pop() ||
+      items[0]?.local_path.replace(/\\/g, "/").split("/").pop() ||
+      "batch";
+    onProgress?.({
+      session_id: sessionId,
+      transfer_id: `demo-batch-${Date.now()}`,
+      direction,
+      file_name: label,
+      transferred_bytes: bytesTransferred,
+      total_bytes: bytesTransferred,
+      done: true,
+    });
+    return {
+      files_transferred: items.length,
+      dirs_created: 0,
+      bytes_transferred: bytesTransferred,
+      used_posix_tar: false,
+      entries,
+    };
   }
 
   startTunnel(sessionId: string, spec: TunnelSpec): ActiveTunnelInfo {

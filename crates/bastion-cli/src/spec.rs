@@ -1,33 +1,117 @@
-use bastion_core::ssh::{parse_host_port, ConnectRequest, HostKeyPolicy};
+use bastion_core::keychain;
+use bastion_core::ssh::{
+    parse_host_port, ConnectHooks, ConnectRequest, HostKeyPolicy, LazyPasswordResolver,
+};
 use bastion_core::ssh_config::parse_default_ssh_config;
-use bastion_core::vault::{self, TunnelSpec};
+use bastion_core::vault::{self, HostProfile, TunnelSpec};
 use bastion_core::{BastionError, Result};
+use std::sync::Arc;
 
-pub(crate) fn resolve_connect_request(
+fn connect_request_from_profile_without_keychain(
+    h: &HostProfile,
+    cols: u32,
+    rows: u32,
+) -> ConnectRequest {
+    ConnectRequest {
+        host_id: Some(h.id.clone()),
+        name: Some(h.name.clone()),
+        hostname: h.hostname.clone(),
+        port: h.port,
+        username: h.username.clone(),
+        auth_kind: h.auth_kind.clone(),
+        password: None,
+        identity_file: h.identity_file.clone(),
+        identity_files: h.identity_files.clone(),
+        identities_only: h.identities_only,
+        passphrase: None,
+        proxy_jump: h.proxy_jump.clone(),
+        keepalive_secs: h.keepalive_secs,
+        forward_agent: h.forward_agent,
+        cols,
+        rows,
+        startup_command: h.startup_command.clone(),
+        host_key_policy: HostKeyPolicy::Strict,
+        expected_host_key_fingerprint: None,
+        expected_host_key_host: None,
+        expected_host_key_port: None,
+        known_hosts_path: None,
+    }
+}
+
+fn build_lazy_password_resolver(
+    account_key: Option<String>,
+    auth_kind: &str,
+    has_inline_password: bool,
+) -> Option<LazyPasswordResolver> {
+    if has_inline_password {
+        return None;
+    }
+    let kid = account_key?;
+    let auth_lower = auth_kind.trim().to_ascii_lowercase();
+    if auth_lower == "password" {
+        let prefetch = tokio::task::spawn_blocking(move || keychain::get_host_password(&kid));
+        let slot = Arc::new(tokio::sync::Mutex::new(Some(prefetch)));
+        Some(Arc::new(move || {
+            let slot = Arc::clone(&slot);
+            Box::pin(async move {
+                let handle = slot.lock().await.take();
+                match handle {
+                    Some(h) => h.await.ok().flatten(),
+                    None => None,
+                }
+            })
+        }))
+    } else if !matches!(auth_lower.as_str(), "key" | "agent") {
+        Some(Arc::new(move || {
+            let kid = kid.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || keychain::get_host_password(&kid))
+                    .await
+                    .ok()
+                    .flatten()
+            })
+        }))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn resolve_connect_request_with_hooks(
     target: &str,
     port_override: Option<u16>,
     key_override: Option<String>,
     jump_override: Option<String>,
     trust: bool,
-) -> Result<ConnectRequest> {
+) -> Result<(ConnectRequest, ConnectHooks)> {
     let v = vault::load_vault();
-    let ssh_cfg = parse_default_ssh_config();
-
-    let mut req = if let Some(h) = v
+    let matched_vault = v
         .hosts
         .iter()
         .find(|h| h.name == target || h.id == target)
-        .or_else(|| ssh_cfg.iter().find(|h| h.name == target))
-    {
-        ConnectRequest::from_host_profile(h, 120, 32)
+        .cloned();
+    let matched_host = match matched_vault {
+        Some(h) => Some(h),
+        None => parse_default_ssh_config()
+            .into_iter()
+            .find(|h| h.name == target),
+    };
+
+    let (mut req, account_key) = if let Some(ref h) = matched_host {
+        (
+            connect_request_from_profile_without_keychain(h, 120, 32),
+            Some(keychain::host_account_key(h)),
+        )
     } else {
         let (user, host, port) = parse_target_spec(target)?;
-        ConnectRequest {
-            hostname: host,
-            port,
-            username: user,
-            ..Default::default()
-        }
+        (
+            ConnectRequest {
+                hostname: host,
+                port,
+                username: user,
+                ..Default::default()
+            },
+            None,
+        )
     };
 
     if let Some(p) = port_override {
@@ -48,7 +132,14 @@ pub(crate) fn resolve_connect_request(
     if trust {
         req.host_key_policy = HostKeyPolicy::TrustAndSave;
     }
-    Ok(req)
+
+    let has_inline_pw = !req.password.as_deref().unwrap_or("").is_empty();
+    let resolve_password = build_lazy_password_resolver(account_key, &req.auth_kind, has_inline_pw);
+    let hooks = ConnectHooks {
+        on_phase: None,
+        resolve_password,
+    };
+    Ok((req, hooks))
 }
 
 pub(crate) fn parse_target_spec(spec: &str) -> Result<(String, String, u16)> {
@@ -223,5 +314,43 @@ mod tests {
         assert!(parse_octal_mode("888").is_err());
         assert!(parse_octal_mode("rwxr-xr-x").is_err());
         assert!(parse_octal_mode("").is_err());
+    }
+
+    #[test]
+    fn profile_connect_request_defers_keychain_lookup() {
+        let profile = HostProfile {
+            id: "sshcfg:prod-edge".into(),
+            name: "prod-edge".into(),
+            hostname: "10.0.0.8".into(),
+            port: 2222,
+            username: "deploy".into(),
+            auth_kind: "key".into(),
+            identity_file: Some("~/.ssh/id_ed25519".into()),
+            source: "ssh_config".into(),
+            ..Default::default()
+        };
+        let req = connect_request_from_profile_without_keychain(&profile, 120, 32);
+        assert!(req.password.is_none());
+        assert_eq!(req.hostname, "10.0.0.8");
+        assert_eq!(req.port, 2222);
+
+        // Key / agent / inline-password modes attach zero Keychain resolver
+        assert!(
+            build_lazy_password_resolver(Some("ssh-config::prod-edge".into()), "key", false)
+                .is_none()
+        );
+        assert!(
+            build_lazy_password_resolver(Some("ssh-config::prod-edge".into()), "agent", false)
+                .is_none()
+        );
+        assert!(
+            build_lazy_password_resolver(Some("ssh-config::prod-edge".into()), "auto", true)
+                .is_none()
+        );
+        // Auto mode attaches lazy resolver without invoking Keychain eagerly
+        assert!(
+            build_lazy_password_resolver(Some("ssh-config::prod-edge".into()), "auto", false)
+                .is_some()
+        );
     }
 }

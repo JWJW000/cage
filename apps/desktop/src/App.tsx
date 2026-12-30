@@ -73,6 +73,7 @@ import {
   type RightTool,
 } from "./hooks/sessionHelpers";
 import { useAppShortcuts } from "./hooks/useAppShortcuts";
+import { evictSftpSessionCache } from "./hooks/sftpCache";
 import { useDesktopFrames } from "./hooks/useDesktopFrames";
 import { useDrawerResize } from "./hooks/useDrawerResize";
 import { usePeerWorkspace } from "./hooks/usePeerWorkspace";
@@ -91,7 +92,6 @@ import {
   type PeerConnectRequest,
   type ServerTelemetry,
   type SessionSummary,
-  type SftpTransferProgress,
   type WorkspaceBootstrap,
 } from "./types";
 
@@ -171,7 +171,6 @@ export function App() {
   const [rightTool, setRightTool] = useState<RightTool>("none");
   const [activeTunnels, setActiveTunnels] = useState<ActiveTunnelInfo[]>([]);
   const [telemetryBySession, setTelemetryBySession] = useState<Record<string, ServerTelemetry>>({});
-  const [sftpProgress, setSftpProgress] = useState<SftpTransferProgress | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [reconnectPhaseBySession, setReconnectPhaseBySession] = useState<
     Record<string, ConnectPhase>
@@ -353,9 +352,7 @@ export function App() {
           };
         });
       },
-      (p) => {
-        setSftpProgress(p.done ? null : p);
-      },
+      null,
       () => {
         void handleOpenLocalShellRef.current();
       },
@@ -565,6 +562,7 @@ export function App() {
         }
 
         if (replaceSessionId) {
+          evictSftpSessionCache(replaceSessionId);
           connectReqsRef.current.delete(replaceSessionId);
           setReconnectBySession((prev) => omitKey(prev, replaceSessionId));
           setExitReasonBySession((prev) => omitKey(prev, replaceSessionId));
@@ -1299,6 +1297,7 @@ export function App() {
       connectReqsRef.current.delete(sessionId);
       desktopReqsRef.current.delete(sessionId);
       peerReqsRef.current.delete(sessionId);
+      evictSftpSessionCache(sessionId);
       cleanupDesktopSession(sessionId);
       setExitReasonBySession((prev) => omitKey(prev, sessionId));
       const nextSessions = sessionsRef.current.filter((s) => s.session_id !== sessionId);
@@ -1429,6 +1428,7 @@ export function App() {
           desktopReqsRef.current.delete(sessionId);
           desktopReqsRef.current.set(summary.session_id, { ...savedDesktopReq, password: null });
         } else {
+          evictSftpSessionCache(sessionId);
           connectReqsRef.current.delete(sessionId);
           connectReqsRef.current.set(summary.session_id, {
             ...savedReq!,
@@ -2733,7 +2733,6 @@ export function App() {
                   <SftpBrowser
                     key={activeSession.session_id}
                     sessionId={activeSession.session_id}
-                    progress={sftpProgress}
                     onCdInTerminal={handleSftpCdInTerminal}
                     onNotify={notify}
                     onClose={handleCloseRightDrawer}

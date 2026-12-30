@@ -1,5 +1,7 @@
 pub mod client;
 pub mod sftp;
+pub mod sftp_batch;
+pub mod sftp_wire;
 pub mod telemetry;
 pub mod tunnel;
 
@@ -12,7 +14,11 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
 
 pub use client::{ConnectedSshSession, SshShellSender};
-pub use sftp::{SftpDirListing, SftpEntry, SftpTransferProgress};
+pub use sftp::{
+    SftpBatchDirection, SftpBatchItem, SftpBatchResult, SftpDirListing, SftpEntry,
+    SftpTransferProgress,
+};
+pub use sftp_wire::SftpWireSession;
 pub use telemetry::ServerTelemetry;
 pub use tunnel::{ActiveTunnelInfo, TunnelManager};
 
